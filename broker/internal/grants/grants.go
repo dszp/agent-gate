@@ -98,6 +98,9 @@ func (s *State) Apply(u Unlock, tiers map[string]config.Tier, items map[string]c
 		if !ok {
 			return fmt.Errorf("unknown item %q", name)
 		}
+		if it.Mode == "per-use" {
+			return fmt.Errorf("item %q is per-use; approve each use", name)
+		}
 		if d <= 0 {
 			return fmt.Errorf("item %q: duration must be positive", name)
 		}

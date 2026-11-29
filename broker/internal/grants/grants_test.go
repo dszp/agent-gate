@@ -32,6 +32,7 @@ var items = map[string]config.Item{
 	"a":   {Name: "a", Max: 2 * time.Hour},
 	"b":   {Name: "b", Max: 2 * time.Hour},
 	"bud": {Name: "bud", Mode: "budget", Uses: 2, Max: time.Hour},
+	"pu":  {Name: "pu", Mode: "per-use", Max: time.Hour},
 }
 
 func newState() (*State, *fakeClock, *int32) {
@@ -345,5 +346,20 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestApplyRejectsPerUseItem(t *testing.T) {
+	s, _, n := newState()
+	err := s.Apply(Unlock{Arm: time.Hour, Items: map[string]time.Duration{"a": time.Hour, "pu": time.Hour}}, tiers, items)
+	if err == nil {
+		t.Fatal("want error for per-use item")
+	}
+	if s.Armed() || s.ItemUnlocked("a") || s.ItemUnlocked("pu") || *n != 0 {
+		t.Fatal("state changed after rejected Apply")
+	}
+	s.GrantOnce("once:r1")
+	if !s.UseOnce("once:r1") {
+		t.Fatal("per-use path is GrantOnce/UseOnce")
 	}
 }
