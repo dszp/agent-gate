@@ -6,6 +6,9 @@
 // single "F" payload byte), then the JSON request line on the same
 // connection. RecvFD reads exactly that one payload byte, so the request
 // line stays unread in the connection for the caller.
+//
+// RecvFD never times out: it blocks until the peer sends. The caller must set
+// a read deadline on the connection before calling it.
 package peer
 
 import (
@@ -92,7 +95,10 @@ func SendFD(c *net.UnixConn, f *os.File) error {
 	return werr
 }
 
-// RecvFD receives exactly one descriptor. Anything other than one fd is an
+// RecvFD receives exactly one descriptor. Blocks until the peer sends; the
+// caller must set a read deadline on c first.
+//
+// It accepts exactly one descriptor. Anything other than one fd is an
 // error and every received fd is closed. The fd is close-on-exec.
 func RecvFD(c *net.UnixConn) (*os.File, error) {
 	buf := make([]byte, 1)
