@@ -1,0 +1,36 @@
+#!/bin/sh
+# Test double for the 1Password CLI. Not used outside opcli tests.
+#   FAKE_OP_LOG     file that receives argv, env var names and token presence
+#   FAKE_OP_DIR     canned responses: vault-list[.<token>].json,
+#                   item-get.<item>.json, read.txt
+#   FAKE_OP_SLEEP   seconds to hang before answering
+#   FAKE_OP_STDERR  text to print on stderr; exits 1
+: "${FAKE_OP_LOG:?}"
+{
+	printf 'ARGV'
+	for a in "$@"; do printf ' [%s]' "$a"; done
+	printf '\n'
+	printf 'ENVNAMES %s\n' "$(env | cut -d= -f1 | sort | tr '\n' ' ')"
+	printf 'HOME=%s\nPATH=%s\nOP_CACHE=%s\nOP_BIOMETRIC_UNLOCK_ENABLED=%s\nLANG=%s\n' \
+		"$HOME" "$PATH" "$OP_CACHE" "$OP_BIOMETRIC_UNLOCK_ENABLED" "$LANG"
+	if [ -n "${OP_SERVICE_ACCOUNT_TOKEN+x}" ]; then
+		printf 'TOKEN_SET\nTOKEN_VALUE=%s\n' "$OP_SERVICE_ACCOUNT_TOKEN"
+	else
+		printf 'TOKEN_UNSET\n'
+	fi
+	printf -- '--\n'
+} >>"$FAKE_OP_LOG"
+
+if [ -n "$FAKE_OP_SLEEP" ]; then sleep "$FAKE_OP_SLEEP"; fi
+if [ -n "$FAKE_OP_STDERR" ]; then printf '%s\n' "$FAKE_OP_STDERR" >&2; exit 1; fi
+
+case "$1" in
+vault)
+	f="$FAKE_OP_DIR/vault-list.$OP_SERVICE_ACCOUNT_TOKEN.json"
+	[ -f "$f" ] || f="$FAKE_OP_DIR/vault-list.json"
+	;;
+item) f="$FAKE_OP_DIR/item-get.$3.json" ;;
+read) f="$FAKE_OP_DIR/read.txt" ;;
+*) echo "fake-op: unexpected subcommand $1" >&2; exit 2 ;;
+esac
+cat "$f" || exit 1

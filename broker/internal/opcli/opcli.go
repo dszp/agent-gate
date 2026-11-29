@@ -1,0 +1,258 @@
+// Package opcli runs the 1Password CLI (`op`) with a service-account token.
+// It is the only place the token meets a child process: the token goes into
+// the child's environment and nowhere else, and every error string is
+// scrubbed before it leaves this package.
+package opcli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/dszp/agent-gate/broker/internal/manifest"
+)
+
+const (
+	defaultBin  = "op"
+	defaultHome = "/var/lib/opgate/ophome"
+	maxErrLen   = 300
+	// waitDelay bounds how long Run waits for output pipes to close after the
+	// process group is killed. Kept well above any test slack so a failed
+	// group kill shows up as a slow return.
+	waitDelay = 2 * time.Second
+)
+
+// Runner invokes the op binary. The zero value is usable.
+type Runner struct {
+	Bin     string        // path to op; default "op"
+	Timeout time.Duration // per-call cap; 0 means the context alone governs
+	Home    string        // HOME for the child; default /var/lib/opgate/ophome
+
+	// ExtraEnv is appended to the child environment. Test-only: it lets the
+	// fake op receive FAKE_OP_* settings despite the otherwise empty env. The
+	// daemon never sets it.
+	ExtraEnv []string
+}
+
+var tokenRe = regexp.MustCompile(`ops_[A-Za-z0-9_\-.=+/]+`)
+
+// scrub removes token material from s: the literal token (when long enough to
+// be a real one) and anything shaped like a service-account token.
+func scrub(s string, token []byte) string {
+	if len(token) >= 8 {
+		s = strings.ReplaceAll(s, string(token), "[token]")
+	}
+	return tokenRe.ReplaceAllString(s, "[token]")
+}
+
+// firstLine returns the scrubbed first non-empty line of b, capped at
+// maxErrLen characters.
+func firstLine(b []byte, token []byte) string {
+	s := strings.TrimSpace(string(b))
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(scrub(s, token))
+	if utf8.RuneCountInString(s) > maxErrLen {
+		s = string([]rune(s)[:maxErrLen])
+	}
+	return s
+}
+
+func (r Runner) env(token []byte) []string {
+	home := r.Home
+	if home == "" {
+		home = defaultHome
+	}
+	env := []string{
+		"OP_SERVICE_ACCOUNT_TOKEN=" + string(token),
+		"PATH=/usr/bin:/bin",
+		"HOME=" + home,
+		"OP_CACHE=false",
+		"OP_BIOMETRIC_UNLOCK_ENABLED=false",
+		"LANG=C.UTF-8",
+	}
+	return append(env, r.ExtraEnv...)
+}
+
+// Run executes op with args and returns stdout. The token is passed only
+// through the child's environment. On timeout or cancellation the whole
+// process group is killed so grandchildren do not linger.
+func (r Runner) Run(ctx context.Context, token []byte, args []string, stdin []byte) ([]byte, error) {
+	if len(token) == 0 {
+		return nil, errors.New("op: no service-account token")
+	}
+	if r.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.Timeout)
+		defer cancel()
+	}
+	bin := r.Bin
+	if bin == "" {
+		bin = defaultBin
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = r.env(token)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = waitDelay
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	err := cmd.Run()
+	if err == nil {
+		return stdout.Bytes(), nil
+	}
+	sub := "op"
+	if len(args) > 0 {
+		sub = "op " + args[0]
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, fmt.Errorf("%s: %w", scrub(sub, token), cerr)
+	}
+	msg := firstLine(stderr.Bytes(), token)
+	if msg == "" {
+		msg = scrub(err.Error(), token)
+	}
+	return nil, fmt.Errorf("%s: %s", scrub(sub, token), msg)
+}
+
+// Read resolves one op:// reference and returns the raw value.
+func (r Runner) Read(ctx context.Context, token []byte, ref string) ([]byte, error) {
+	if !strings.HasPrefix(ref, "op://") {
+		return nil, errors.New("op read: reference must start with op://")
+	}
+	return r.Run(ctx, token, []string{"read", "--no-newline", ref}, nil)
+}
+
+// itemDoc is the subset of `op item get --format json` this package reads.
+// Only identifiers and display labels are declared; the JSON decoder drops
+// everything else, so a field "value" can never reach a return value or error.
+type itemDoc struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Vault struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"vault"`
+	Fields []struct {
+		ID      string `json:"id"`
+		Label   string `json:"label"`
+		Section *struct {
+			ID    string `json:"id"`
+			Label string `json:"label"`
+		} `json:"section"`
+	} `json:"fields"`
+}
+
+func (r Runner) getItem(ctx context.Context, token []byte, item, vault string) (*itemDoc, error) {
+	out, err := r.Run(ctx, token, []string{"item", "get", item, "--vault", vault, "--format", "json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var d itemDoc
+	// The decode error is replaced, not wrapped: it can quote input bytes.
+	if json.Unmarshal(out, &d) != nil {
+		return nil, errors.New("op item get: unparseable response")
+	}
+	return &d, nil
+}
+
+// findField picks the single field matching name (by ID or label) and, when
+// section is non-empty, that section (by ID or label). Zero or several
+// matches are errors; several means the ref is ambiguous.
+func (d *itemDoc) findField(section, name string) (id, secID, label string, err error) {
+	type hit struct{ id, sec, label string }
+	var hits []hit
+	for _, f := range d.Fields {
+		if f.ID != name && f.Label != name {
+			continue
+		}
+		sec := ""
+		if f.Section != nil {
+			sec = f.Section.ID
+			if section != "" && f.Section.ID != section && f.Section.Label != section {
+				continue
+			}
+		} else if section != "" {
+			continue
+		}
+		hits = append(hits, hit{f.ID, sec, f.Label})
+	}
+	// An exact ID match beats label matches on other fields.
+	if len(hits) > 1 {
+		var byID []hit
+		for _, h := range hits {
+			if h.id == name {
+				byID = append(byID, h)
+			}
+		}
+		if len(byID) == 1 {
+			hits = byID
+		}
+	}
+	switch len(hits) {
+	case 0:
+		return "", "", "", fmt.Errorf("field %q not found", name)
+	case 1:
+		return hits[0].id, hits[0].sec, hits[0].label, nil
+	}
+	return "", "", "", fmt.Errorf("field %q is ambiguous (%d matches); use a section or the field ID", name, len(hits))
+}
+
+// Describe returns display names for an approval page: the vault name, the
+// item title and the field label. It never returns field values.
+func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (vault, item, field string, err error) {
+	d, err := r.getItem(ctx, token, ref.Item, ref.Vault)
+	if err != nil {
+		return "", "", "", err
+	}
+	if ref.Field != "" {
+		_, _, field, err = d.findField(ref.Section, ref.Field)
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	return d.Vault.Name, d.Title, field, nil
+}
+
+// ToIDRef rewrites op://<vault>/<item>[/<section>]/<field> by name into the
+// same reference by ID. Built-in fields keep their fixed IDs (password,
+// username, ...). The section appears in the output only when the input named
+// one.
+func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (string, error) {
+	ref, err := manifest.ParseRef(nameRef)
+	if err != nil {
+		return "", err
+	}
+	d, err := r.getItem(ctx, token, ref.Item, ref.Vault)
+	if err != nil {
+		return "", err
+	}
+	if d.Vault.ID == "" || d.ID == "" {
+		return "", errors.New("op item get: response lacks vault or item ID")
+	}
+	out := "op://" + d.Vault.ID + "/" + d.ID
+	if ref.Field == "" {
+		return out, nil
+	}
+	fid, sec, _, err := d.findField(ref.Section, ref.Field)
+	if err != nil {
+		return "", err
+	}
+	if ref.Section != "" {
+		out += "/" + sec
+	}
+	return out + "/" + fid, nil
+}
