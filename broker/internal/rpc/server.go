@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
@@ -184,11 +185,11 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 		return // protocol violation or silent client: nothing worth answering
 	}
 	if mf != nil {
-		defer mf.Close()
-		if !admit(mf) {
+		if !admit(mf) { // admit owns mf on failure
 			reply(c, Resp{Word: "unsupported", Detail: "manifest unreadable"})
 			return
 		}
+		defer mf.Close()
 	}
 	line, err := readLine(bufio.NewReader(c))
 	if err != nil {
@@ -242,18 +243,63 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	}
 }
 
+// maxAdmitInFlight caps fstat calls that are still running, abandoned ones
+// included. Each holds a descriptor open until the stat returns, so without a
+// cap a hostile client could accumulate them up to RLIMIT_NOFILE.
+const maxAdmitInFlight = 8
+
+var admitInFlight atomic.Int32
+
 // admit reports whether fstat on the client-supplied descriptor completes
-// promptly. A stuck fstat is abandoned in its goroutine; the connection cap
-// bounds how many can pile up.
+// promptly. It takes ownership of f: on false, f is (or will be) closed and
+// the caller must not touch it; on true the caller owns and closes it.
+//
+// On timeout the stat goroutine inherits f and closes it when the stat
+// finally returns. Closing inline instead could block forever: a pollable fd
+// (O_NONBLOCK on FUSE, say) makes os.File.Close wait for the stuck Fstat's
+// reference, which would pin the connection, its slots and shutdown.
 func admit(f *os.File) bool {
-	done := make(chan error, 1)
-	go func() { done <- statFD(f) }()
-	select {
-	case err := <-done:
-		return err == nil
-	case <-time.After(admitTimeout):
+	if admitInFlight.Add(1) > maxAdmitInFlight {
+		admitInFlight.Add(-1)
+		f.Close() // no goroutine holds a reference, so this cannot block
 		return false
 	}
+	var mu sync.Mutex
+	abandoned := false
+	done := make(chan error, 1)
+	go func() {
+		err := statFD(f)
+		admitInFlight.Add(-1)
+		mu.Lock()
+		defer mu.Unlock()
+		if abandoned {
+			f.Close()
+			return
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return finishAdmit(f, err)
+	case <-time.After(admitTimeout):
+		mu.Lock()
+		defer mu.Unlock()
+		select {
+		case err := <-done: // finished in the instant before we took the lock
+			return finishAdmit(f, err)
+		default:
+		}
+		abandoned = true
+		return false
+	}
+}
+
+func finishAdmit(f *os.File, err error) bool {
+	if err != nil {
+		f.Close()
+		return false
+	}
+	return true
 }
 
 func handle(ctx context.Context, h Handler, caller audit.Caller, req Req, mf *os.File) (resp Resp, commit func(bool)) {

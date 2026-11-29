@@ -433,3 +433,86 @@ func TestStuckManifestFstatBounded(t *testing.T) {
 	default:
 	}
 }
+
+// The stat goroutine, not the connection, owns an abandoned descriptor; the
+// connection's slots free up while the stat is still stuck.
+func TestStuckStatReleasesSlotAndClosesLater(t *testing.T) {
+	oldA, oldS := admitTimeout, statFD
+	admitTimeout = 100 * time.Millisecond
+	block := make(chan struct{})
+	seen := make(chan *os.File, 1)
+	statFD = func(f *os.File) error { seen <- f; <-block; return nil }
+	defer func() { admitTimeout, statFD = oldA, oldS }()
+
+	sock := startLim(t, &fakeHandler{}, Limits{MaxPerUID: 1})
+	c := dial(t, sock)
+	f, _ := os.Open("/dev/null")
+	defer f.Close()
+	peer.SendFD(c, f)
+	c.Write([]byte(`{"Op":"read"}` + "\n"))
+	if r := readResp(t, c); r.Detail != "manifest unreadable" {
+		t.Fatalf("resp = %+v", r)
+	}
+	got := <-seen
+	// Slot is free although the stat is still stuck.
+	c2 := dial(t, sock)
+	peer.SendNoFD(c2)
+	c2.Write([]byte(`{"Op":"whoami"}` + "\n"))
+	if r := readResp(t, c2); !r.OK {
+		t.Fatalf("slot not released: %+v", r)
+	}
+	// The abandoned fd stays open until the stat returns, then is closed.
+	if _, err := got.Stat(); err != nil {
+		t.Fatalf("fd closed while stat still running: %v", err)
+	}
+	close(block)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := got.Stat(); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("abandoned fd never closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAdmitInFlightCap(t *testing.T) {
+	oldA, oldS := admitTimeout, statFD
+	admitTimeout = 600 * time.Millisecond
+	block := make(chan struct{})
+	statFD = func(*os.File) error { <-block; return nil }
+	defer func() { admitTimeout, statFD = oldA, oldS }()
+
+	sock := startLim(t, &fakeHandler{}, Limits{})
+	f, _ := os.Open("/dev/null")
+	defer f.Close()
+	var held []*net.UnixConn
+	for i := 0; i < maxAdmitInFlight; i++ {
+		c := dial(t, sock)
+		peer.SendFD(c, f)
+		held = append(held, c)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for admitInFlight.Load() < maxAdmitInFlight {
+		if time.Now().After(deadline) {
+			t.Fatal("stats never reached the cap")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c := dial(t, sock)
+	peer.SendFD(c, f)
+	start := time.Now()
+	if r := readResp(t, c); r.Word != "unsupported" || r.Detail != "manifest unreadable" {
+		t.Fatalf("resp = %+v", r)
+	}
+	if time.Since(start) > 300*time.Millisecond {
+		t.Fatalf("over-cap request waited %v instead of being refused at once", time.Since(start))
+	}
+	close(block)
+	_ = held
+	for admitInFlight.Load() != 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
