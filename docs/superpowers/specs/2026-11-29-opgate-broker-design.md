@@ -670,8 +670,8 @@ earlier section disagree, this section wins.
    The service-account tokens remain the only things that need an unlock.
 7. **Limits on what agents can put in front of the owner.** Global limits:
    at most 10 notifications per 10 minutes and 3 concurrent waiting clients
-   (excess waits fail at once as `not_approved`). Deny sets a 30-minute
-   cooldown per (project, ref) during which requests are refused without
+   (excess waits fail at once as `not_approved`). Deny sets a 5-minute
+   cooldown (`deny_cooldown`, owner chose 3–5 minutes; default 5m) per (project, ref) during which requests are refused without
    notifying. Reasons are limited to 300 characters and shown escaped. On
    the page nothing is pre-ticked except the single request a `/r/<id>` link
    points to; a URL never pre-ticks an unlock. Sensitive requests are listed
