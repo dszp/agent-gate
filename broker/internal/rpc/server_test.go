@@ -201,6 +201,23 @@ func TestBadJSONRejected(t *testing.T) {
 	}
 }
 
+func TestProjectLabelIntakeLimit(t *testing.T) {
+	sock := start(t, &fakeHandler{})
+	for _, n := range []int{64, 65} {
+		c := dial(t, sock)
+		if err := peer.SendNoFD(c); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(c).Encode(Req{Op: "whoami", ProjectLabel: strings.Repeat("é", n)}); err != nil {
+			t.Fatal(err)
+		}
+		r := readResp(t, c)
+		if n == 64 && !r.OK || n == 65 && (r.OK || r.Word != "bad_request" || r.Detail != "project label exceeds 64 runes") {
+			t.Fatalf("%d runes: %+v", n, r)
+		}
+	}
+}
+
 func TestSilentClientDropped(t *testing.T) {
 	old := readTimeout
 	readTimeout = 200 * time.Millisecond
@@ -234,7 +251,7 @@ func TestHandlerPanicIsInternal(t *testing.T) {
 
 func TestExitCodes(t *testing.T) {
 	table := map[string]int{
-		"unsupported": 64, "no_reason": 65, "no_manifest": 66, "not_found": 67,
+		"unsupported": 64, "no_reason": 65, "no_manifest": 66, "not_found": 67, "bad_request": 67,
 		"name_ref": 68, "locked": 69, "internal": 70, "unavailable": 71,
 		"ambiguous": 72, "expired": 75, "not_approved": 77, "denied": 78,
 	}

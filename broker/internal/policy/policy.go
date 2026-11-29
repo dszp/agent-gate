@@ -15,6 +15,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
 // Machine words returned in Decision.Word.
@@ -148,6 +149,9 @@ func (r resolved) allow(mode string, sensitive bool) Decision {
 
 // Decide applies the rules in order; the first refusal wins.
 func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now time.Time) Decision {
+	if req.Ref != nil && len(req.Ref.String()) > 256 {
+		return refuse(rpc.WordBadRequest, "reference exceeds 256 bytes")
+	}
 	if utf8.RuneCountInString(req.Reason) > cfg.ReasonMax {
 		return refuse(WordNoReason, "reason too long")
 	}

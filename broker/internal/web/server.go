@@ -17,6 +17,7 @@
 package web
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
@@ -53,10 +54,11 @@ var staticFS embed.FS
 const (
 	maxBody      = 64 << 10
 	displayMax   = 300 // runes of agent text shown before truncating
-	projectMax   = 80
-	refMax       = 200
+	projectMax   = 120
+	refMax       = 320
 	nameMax      = 120
 	denyMax      = 50
+	denyIDMax    = 64 // bytes per ID in a failed deny audit
 	labelMax     = 64
 	prfMax       = 64
 	rateN        = 10
@@ -99,13 +101,16 @@ type Deps struct {
 	// Action "admin" with Admin "remove-passkey <id>" (remove the passkey and
 	// its seal wrap). Approval.Passkey is left empty in the payload because
 	// the signing key is not known when it is issued; record pk.ID.
+	// Apply is all-or-nothing and must error if any referenced pending ID
+	// is no longer pending.
 	//
 	// add-passkey payloads are not passed to Apply: only this package holds
 	// the new credential, and it stores it after checking it against the
 	// signed NewPasskey.
 	Apply func(p approve.Payload, pk store.Passkey, prf []byte, platform string) error
 	// Deny answers waiters with denied, starts the cooldown and removes the
-	// pending rows. It runs without a passkey assertion.
+	// pending rows. It runs without a passkey assertion. Deny is all-or-nothing
+	// and must error if any ID is no longer pending.
 	Deny func(ids []string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
@@ -129,6 +134,7 @@ type server struct {
 	mux     *http.ServeMux
 
 	beginRate, regRate, refusedRate limiter
+	decisionMu                      sync.Mutex
 
 	mu   sync.Mutex
 	regs map[string]regEntry // registration challenge -> how it was authorized
@@ -240,21 +246,23 @@ func apiError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-// decode reads one JSON value. strict rejects unknown fields and trailing data.
+// decode reads one JSON value. Strict decoding also rejects unknown fields,
+// trailing data and duplicate object members.
 func decode(w http.ResponseWriter, r *http.Request, into any, strict bool) bool {
-	dec := json.NewDecoder(r.Body)
+	var err error
 	if strict {
-		dec.DisallowUnknownFields()
-	}
-	err := dec.Decode(into)
-	if err == nil && strict {
-		err = dec.Decode(new(json.RawMessage))
-		if err == io.EOF {
-			return true
+		var body []byte
+		body, err = io.ReadAll(r.Body)
+		if err == nil {
+			err = scanJSON(body)
 		}
 		if err == nil {
-			err = errors.New("multiple JSON values")
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.DisallowUnknownFields()
+			err = dec.Decode(into)
 		}
+	} else {
+		err = json.NewDecoder(r.Body).Decode(into)
 	}
 	if err != nil {
 		var mbe *http.MaxBytesError
@@ -266,6 +274,66 @@ func decode(w http.ResponseWriter, r *http.Request, into any, strict bool) bool 
 		return false
 	}
 	return true
+}
+
+// scanJSON checks member uniqueness at every object depth and rejects trailing
+// values. Fold each key the same way Go matches JSON names to struct fields.
+func scanJSON(body []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	type container struct {
+		keys   map[string]struct{} // nil for an array
+		hasKey bool
+	}
+	var stack []container
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if n := len(stack); n > 0 {
+			top := &stack[n-1]
+			if top.keys != nil {
+				if !top.hasKey {
+					if name, ok := tok.(string); ok {
+						key := strings.Map(foldRune, name)
+						if _, dup := top.keys[key]; dup {
+							return errors.New("duplicate JSON member")
+						}
+						top.keys[key] = struct{}{}
+						top.hasKey = true
+						continue
+					}
+				}
+				top.hasKey = false
+			}
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, container{keys: map[string]struct{}{}})
+		case json.Delim('['):
+			stack = append(stack, container{})
+		case json.Delim('}'), json.Delim(']'):
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			_, err := dec.Token()
+			if err == io.EOF {
+				return nil
+			}
+			return errors.New("trailing JSON data")
+		}
+	}
+}
+
+func foldRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
 }
 
 // limiter allows rateN events per rateWindow across all callers.
@@ -326,26 +394,28 @@ func hidden(r rune) bool {
 
 // visible marks hidden runs and limits general text such as reasons and audit details.
 func visible(s string) string {
-	return renderVisible(s, displayMax, 0)
+	out, _ := renderVisible(s, displayMax, 0, false)
+	return out
 }
 
 // renderVisible applies either a source limit or a rendered limit. A hidden
-// run is rendered as a single marker and is never cut in the middle.
-func renderVisible(s string, sourceMax, outputMax int) string {
+// run is never cut in the middle. Exact rendering preserves each code point
+// and escapes literal marker delimiters so signed fields remain distinguishable.
+func renderVisible(s string, sourceMax, outputMax int, exact bool) (string, bool) {
 	var b strings.Builder
 	source, output := 0, 0
 	for len(s) > 0 {
 		if sourceMax > 0 && source >= sourceMax {
 			fmt.Fprintf(&b, "… (%d more characters)", utf8.RuneCountInString(s))
-			break
+			return b.String(), true
 		}
 		r, size := utf8.DecodeRuneInString(s)
 		part, count, width := string(r), 1, 1
-		if hidden(r) {
+		if hidden(r) || (exact && (r == '⟦' || r == '⟧')) {
 			mixed := false
 			for size < len(s) {
 				next, n := utf8.DecodeRuneInString(s[size:])
-				if !hidden(next) {
+				if !hidden(next) || (exact && next != r) {
 					break
 				}
 				mixed = mixed || next != r
@@ -365,13 +435,13 @@ func renderVisible(s string, sourceMax, outputMax int) string {
 		s = s[size:]
 		if outputMax > 0 && (output+width > outputMax || (output+width == outputMax && len(s) > 0)) {
 			b.WriteRune('…')
-			break
+			return b.String(), true
 		}
 		b.WriteString(part)
 		source += count
 		output += width
 	}
-	return b.String()
+	return b.String(), false
 }
 
 func label(s string) string {
@@ -412,11 +482,18 @@ type refFields struct {
 	Display string `json:"display,omitempty"`
 }
 
-func refText(project, ref, display string) refFields {
-	return refFields{
-		Project: renderVisible(project, 0, projectMax),
-		Ref:     renderVisible(ref, 0, refMax),
-		Display: renderVisible(display, 0, nameMax),
+func refText(project, ref, display string) (refFields, string) {
+	p, cutProject := renderVisible(project, 0, projectMax, true)
+	r, cutRef := renderVisible(ref, 0, refMax, true)
+	d, _ := renderVisible(display, 0, nameMax, false)
+	fields := refFields{Project: p, Ref: r, Display: d}
+	switch {
+	case cutProject:
+		return fields, "project"
+	case cutRef:
+		return fields, "ref"
+	default:
+		return fields, ""
 	}
 }
 
@@ -494,6 +571,7 @@ type pendingView struct {
 	Count     int    `json:"count"`
 	Waiting   int    `json:"waiting"`
 	Selected  bool   `json:"selected"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type itemView struct {
@@ -621,11 +699,13 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	v.PRF = map[string]bool{"ios": ev.IOS, "macos": ev.MacOS}
 
 	for _, p := range sortedPending(s.d.Store.Pending()) {
+		fields, cut := refText(p.Project, p.Ref, displayName(p.Ref, names))
 		v.Pending = append(v.Pending, pendingView{
-			refFields: refText(p.Project, p.Ref, displayName(p.Ref, names)),
+			refFields: fields,
 			ID:        p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
-			Selected: selected != "" && p.ID == selected,
+			Selected:  selected != "" && p.ID == selected && cut == "",
+			Truncated: cut != "",
 		})
 	}
 
@@ -780,6 +860,11 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	summary, err := s.summarize(p, extra)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	challenge, stored, err := s.d.Challenges.Issue(p)
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "the selection cannot be approved: "+err.Error())
@@ -793,7 +878,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"challenge": challenge,
 		"payload":   string(approve.Canonical(stored)),
-		"summary":   s.summarize(stored, extra),
+		"summary":   summary,
 		"allow":     allow,
 		"expires":   stamp(stored.Exp),
 	}
@@ -992,10 +1077,19 @@ func (s *server) buildUnlock(sel selection) (*grants.Unlock, error) {
 
 // summarize describes the stored payload, not the selection, so what the
 // owner reads is what the challenge covers.
-func (s *server) summarize(p approve.Payload, x buildExtra) []line {
+func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 	out := []line{}
+	var err error
 	add := func(kind string, sensitive bool, project, ref, display string) {
-		out = append(out, line{kind, sensitive, refText(project, ref, display)})
+		if err != nil {
+			return
+		}
+		fields, cut := refText(project, ref, display)
+		if cut != "" {
+			err = bad("cannot display %s", cut)
+			return
+		}
+		out = append(out, line{kind, sensitive, fields})
 	}
 	names := s.d.Store.Names()
 	if u := p.Unlock; u != nil {
@@ -1048,7 +1142,7 @@ func (s *server) summarize(p approve.Payload, x buildExtra) []line {
 		}
 		return kindOrder[out[i].Kind] < kindOrder[out[j].Kind]
 	})
-	return out
+	return out, err
 }
 
 // --- finish ---
@@ -1103,6 +1197,8 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusForbidden, "the passkey assertion did not verify")
 		return
 	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
 	p, err := s.d.Challenges.Take(challenge)
 	if err != nil {
 		s.audit(audit.Event{Type: "web-approve", Result: "refused", Passkey: pk.ID, Detail: visible(err.Error())})
@@ -1172,35 +1268,75 @@ func (s *server) storeNewPasskey(p approve.Payload) error {
 
 func (s *server) deny(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		IDs []string `json:"ids"`
+		IDs []json.RawMessage `json:"ids"`
 	}
+	var ids, samples []string
+	omitted := 0
 	result := "failed"
 	defer func() {
-		ids, _ := json.Marshal(req.IDs)
-		s.audit(audit.Event{Type: "web-deny", Result: result, Detail: "ids: " + string(ids)})
+		logIDs := ids
+		if result == "failed" {
+			logIDs = samples
+		}
+		encoded, _ := json.Marshal(logIDs)
+		detail := "ids: " + string(encoded)
+		if result == "failed" {
+			detail += fmt.Sprintf("; omitted/invalid: %d", omitted)
+		}
+		s.audit(audit.Event{Type: "web-deny", Result: result, Detail: detail})
 	}()
 	if !decode(w, r, &req, true) {
+		omitted = len(req.IDs)
 		return
+	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
+	live := map[string]bool{}
+	for _, p := range s.d.Store.Pending() {
+		live[p.ID] = true
+	}
+	seen := map[string]bool{}
+	var invalid string
+	for i, raw := range req.IDs {
+		if i >= denyMax {
+			omitted += len(req.IDs) - i
+			break
+		}
+		var id *string
+		if err := json.Unmarshal(raw, &id); err != nil || id == nil {
+			omitted++
+			invalid = "bad request body"
+			continue
+		}
+		sample := (*id)[:min(len(*id), denyIDMax)]
+		// Keep a valid UTF-8 prefix so JSON encoding cannot expand a split rune.
+		for !utf8.ValidString(sample) {
+			sample = sample[:len(sample)-1]
+		}
+		samples = append(samples, sample)
+		switch {
+		case seen[*id]:
+			invalid = "a request listed twice"
+		case *id == "" || !live[*id]:
+			invalid = "a request is no longer pending; reload"
+		default:
+			ids = append(ids, *id)
+			seen[*id] = true
+			if sample == *id {
+				continue
+			}
+		}
+		omitted++
 	}
 	if len(req.IDs) < 1 || len(req.IDs) > denyMax {
 		apiError(w, http.StatusBadRequest, "select 1 to 50 requests to deny")
 		return
 	}
-	if err := uniq(req.IDs, "a request"); err != nil {
-		apiError(w, http.StatusBadRequest, err.Error())
+	if invalid != "" {
+		apiError(w, http.StatusBadRequest, invalid)
 		return
 	}
-	live := map[string]bool{}
-	for _, p := range s.d.Store.Pending() {
-		live[p.ID] = true
-	}
-	for _, id := range req.IDs {
-		if id == "" || !live[id] {
-			apiError(w, http.StatusBadRequest, "a request is no longer pending; reload")
-			return
-		}
-	}
-	if err := s.d.Deny(slices.Clone(req.IDs)); err != nil {
+	if err := s.d.Deny(slices.Clone(ids)); err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

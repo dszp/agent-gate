@@ -22,6 +22,9 @@ import (
 // WaitServerMax in Req.Wait asks the server to wait up to its own cap.
 const WaitServerMax time.Duration = -1
 
+// WordBadRequest reports an intake limit violation using the not_found exit status.
+const WordBadRequest = "bad_request"
+
 // Req is a client request. Secrets travel only in the response; Env holds
 // op:// references to resolve, never values.
 type Req struct {
@@ -55,6 +58,7 @@ var exitCodes = map[string]int{
 	"no_reason":    65,
 	"no_manifest":  66,
 	"not_found":    67,
+	WordBadRequest: 67,
 	"name_ref":     68,
 	"locked":       69,
 	"internal":     70,

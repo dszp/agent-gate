@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -639,10 +640,10 @@ func TestDenyAnswersWaiter(t *testing.T) {
 	if len(e.applied) != 0 || len(e.st.Pending()) != 0 {
 		t.Fatal("denial should remove the pending row without calling Apply")
 	}
-	checkDenyAudit(t, e.au, "ok", []string{p.ID})
+	checkDenyAudit(t, e.au, "ok", []string{p.ID}, 0)
 }
 
-func checkDenyAudit(t *testing.T, log *audit.Log, result string, ids []string) {
+func checkDenyAudit(t *testing.T, log *audit.Log, result string, ids []string, omitted int) {
 	t.Helper()
 	events, err := log.Tail(1)
 	if err != nil {
@@ -652,7 +653,11 @@ func checkDenyAudit(t *testing.T, log *audit.Log, result string, ids []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || events[0].Type != "web-deny" || events[0].Result != result || events[0].Detail != "ids: "+string(encoded) {
+	detail := "ids: " + string(encoded)
+	if result == "failed" {
+		detail += fmt.Sprintf("; omitted/invalid: %d", omitted)
+	}
+	if len(events) != 1 || events[0].Type != "web-deny" || events[0].Result != result || events[0].Detail != detail {
 		t.Fatalf("unexpected deny audit: %+v", events)
 	}
 }
@@ -661,17 +666,19 @@ func TestDenyRejectsInvalidRequests(t *testing.T) {
 	e := newEnv(t)
 	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
 	for _, tc := range []struct {
-		name string
-		ids  []string
+		name    string
+		ids     []string
+		logged  []string
+		omitted int
 	}{
-		{"unknown ID", []string{p.ID, "unknown"}},
-		{"duplicate ID", []string{p.ID, p.ID}},
-		{"empty list", []string{}},
-		{"too many IDs", make([]string, 51)},
+		{"unknown ID", []string{p.ID, "unknown"}, []string{p.ID, "unknown"}, 1},
+		{"duplicate ID", []string{p.ID, p.ID}, []string{p.ID, p.ID}, 1},
+		{"empty list", []string{}, nil, 0},
+		{"too many IDs", make([]string, 51), make([]string, 50), 51},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": tc.ids}), http.StatusBadRequest, nil)
-			checkDenyAudit(t, e.au, "failed", tc.ids)
+			checkDenyAudit(t, e.au, "failed", tc.logged, tc.omitted)
 		})
 	}
 	e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": []string{p.ID}, "extra": true}), http.StatusBadRequest, nil)
@@ -703,7 +710,120 @@ func TestDenyHookError(t *testing.T) {
 	if body["error"] != "could not deny request" {
 		t.Fatalf("unexpected error: %v", body)
 	}
-	checkDenyAudit(t, e.au, "failed", []string{p.ID})
+	checkDenyAudit(t, e.au, "failed", []string{p.ID}, 0)
+}
+
+func TestFailedDenyAuditBounds(t *testing.T) {
+	e := newEnv(t)
+	long := "a" + strings.Repeat("é", 700)
+	ids := []any{long, 42, nil}
+	for range 50 {
+		ids = append(ids, "unknown")
+	}
+	e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": ids[:3]}), http.StatusBadRequest, nil)
+	prefix := "a" + strings.Repeat("é", 31)
+	checkDenyAudit(t, e.au, "failed", []string{prefix}, 3)
+	samples := []string{prefix}
+	for range 47 {
+		samples = append(samples, "unknown")
+	}
+	e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": ids}), http.StatusBadRequest, nil)
+	checkDenyAudit(t, e.au, "failed", samples, 53)
+}
+
+func TestStrictRoutesRejectDuplicateMembers(t *testing.T) {
+	e := newEnv(t)
+	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+	ids, err := json.Marshal([]string{p.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range []string{`"ids"`, `"IDS"`, `"\u0069ds"`} {
+		body := fmt.Sprintf(`{"ids":["stale"],%s:%s}`, member, ids)
+		e.json(e.do(http.MethodPost, "/api/deny", json.RawMessage(body)), http.StatusBadRequest, nil)
+	}
+	for _, body := range []string{
+		`{"arm":"2h","arm":"1h"}`,
+		`{"arm":"2h","ARM":"1h"}`,
+		`{"open":{"duration":"2h","Duration":"1h","sets":["shared"]}}`,
+		`{"items":{"backup":"2h","backup":"1h"}}`,
+		`{"items":{"backup":"2h","bacKup":"1h"}}`,
+	} {
+		e.json(e.do(http.MethodPost, "/api/begin", json.RawMessage(body)), http.StatusBadRequest, nil)
+	}
+	e.begin(json.RawMessage(`{"items":{"backup":"1h","deploy-ssh":"2h"}}`))
+}
+
+func TestPendingDecisionsAreSerialized(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  string
+		second string
+		want   int
+		calls  int32
+	}{
+		{"deny and deny", "/api/deny", "/api/deny", http.StatusBadRequest, 1},
+		{"deny before finish", "/api/deny", "/api/finish", http.StatusInternalServerError, 2},
+		{"finish before deny", "/api/finish", "/api/deny", http.StatusBadRequest, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			a := e.withPasskey()
+			p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+			b := e.begin(map[string]any{"approve": []string{p.ID}})
+			bodies := map[string]any{
+				"/api/deny":   map[string]any{"ids": []string{p.ID}},
+				"/api/finish": a.finishBody(b.Challenge),
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls, decisions atomic.Int32
+			resolve := func(ids []string) error {
+				mu := &e.h.(*server).decisionMu
+				if mu.TryLock() {
+					mu.Unlock()
+					t.Error("decision hook ran without the decision mutex")
+				}
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				if !slices.Equal(ids, []string{p.ID}) {
+					return fmt.Errorf("unexpected pending IDs: %v", ids)
+				}
+				pending := e.st.Pending()
+				if !slices.ContainsFunc(pending, func(row store.Pending) bool { return row.ID == p.ID }) {
+					return errors.New("already resolved")
+				}
+				if err := e.st.RemovePending(p.ID); err != nil {
+					return err
+				}
+				decisions.Add(1)
+				return nil
+			}
+			e.denyFn = resolve
+			e.applyFn = func(p approve.Payload) error { return resolve(p.Pending) }
+
+			first, second := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+			go func() { first <- e.do(http.MethodPost, tc.first, bodies[tc.first]) }()
+			select {
+			case <-entered:
+			case w := <-first:
+				t.Fatalf("first request did not enter its hook: %d %s", w.Code, w.Body)
+			}
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				second <- e.do(http.MethodPost, tc.second, bodies[tc.second])
+			}()
+			<-started
+			close(release)
+			e.json(<-first, http.StatusOK, nil)
+			e.json(<-second, tc.want, nil)
+			if calls.Load() != tc.calls || decisions.Load() != 1 || len(e.st.Pending()) != 0 {
+				t.Fatalf("calls=%d, decisions=%d, pending=%v", calls.Load(), decisions.Load(), e.st.Pending())
+			}
+		})
+	}
 }
 
 func TestBeginRejectsDeny(t *testing.T) {
@@ -752,6 +872,7 @@ type stateResp struct {
 		Reason    string `json:"reason"`
 		Sensitive bool   `json:"sensitive"`
 		Selected  bool   `json:"selected"`
+		Truncated bool   `json:"truncated"`
 	} `json:"pending"`
 	Unlock struct {
 		Arm struct {
@@ -939,23 +1060,62 @@ func TestStructuredSummaryKeepsRefVisible(t *testing.T) {
 	}
 }
 
-func TestSummaryEscapesMixedRunsBeforeLimiting(t *testing.T) {
+func TestSummaryPreservesMixedHiddenRuns(t *testing.T) {
 	e := newEnv(t)
 	project := "a\u200b\u202e\ufe0f\u034fb"
 	p := e.addPending(refPending(project, ref(itemID, "password"), "reason"))
-	long := strings.Repeat("a\u200b", 40)
-	q := e.addPending(refPending(long, ref(itemID, strings.Repeat("a\u200b", 60)), "reason"))
+	q := e.addPending(refPending("a⟦U+200B⟧b", ref(itemID, "password"), "reason"))
 	b := e.begin(map[string]any{"approve": []string{p.ID, q.ID}})
-	if got := b.Summary[0].Project; got != "a⟦4 hidden⟧b" {
+	if got := b.Summary[0].Project; got != "a⟦U+200B⟧⟦U+202E⟧⟦U+FE0F⟧⟦U+034F⟧b" {
 		t.Fatalf("mixed run: %q", got)
 	}
-	for _, field := range []struct {
-		value string
-		limit int
-	}{{b.Summary[1].Project, 80}, {b.Summary[1].Ref, 200}} {
-		if utf8.RuneCountInString(field.value) > field.limit || !strings.HasSuffix(field.value, "…") || strings.Count(field.value, "⟦") != strings.Count(field.value, "⟧") {
-			t.Fatalf("field exceeds %d runes or truncates a marker: %q", field.limit, field.value)
-		}
+	if got := b.Summary[1].Project; got != "a⟦U+27E6⟧U+200B⟦U+27E7⟧b" {
+		t.Fatalf("literal marker: %q", got)
+	}
+}
+
+func TestLongRefSummariesRemainDistinct(t *testing.T) {
+	e := newEnv(t)
+	base := ref(itemID, "")
+	common := base + strings.Repeat("a", 250-len(base))
+	p := e.addPending(refPending("/p", common+"first", "reason"))
+	q := e.addPending(refPending("/p", common+"second", "reason"))
+	b := e.begin(map[string]any{"approve": []string{p.ID, q.ID}})
+	if len(b.Summary) != 2 || b.Summary[0].Ref != p.Ref || b.Summary[1].Ref != q.Ref {
+		t.Fatalf("summary did not preserve both refs: %+v", b.Summary)
+	}
+}
+
+func TestBeginRejectsSignedFieldsOverRenderedCap(t *testing.T) {
+	for _, tc := range []struct {
+		field   string
+		project string
+		ref     string
+		cap     int
+	}{
+		{"project", strings.Repeat("a\u200b", 14), ref(itemID, "password"), projectMax},
+		{"ref", "/p", ref(itemID, strings.Repeat("a\u200b", 30)), refMax},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.addPending(refPending(tc.project, tc.ref, "reason"))
+			var body map[string]string
+			e.json(e.do(http.MethodPost, "/api/begin", map[string]any{"approve": []string{p.ID}}), http.StatusBadRequest, &body)
+			if body["error"] != "cannot display "+tc.field || body["challenge"] != "" {
+				t.Fatalf("begin response: %v", body)
+			}
+			s, _ := e.state("/api/state?r=" + p.ID)
+			if len(s.Pending) != 1 || !s.Pending[0].Truncated || s.Pending[0].Selected {
+				t.Fatalf("pending: %+v", s.Pending)
+			}
+			cut := s.Pending[0].Ref
+			if tc.field == "project" {
+				cut = s.Pending[0].Project
+			}
+			if utf8.RuneCountInString(cut) > tc.cap || !strings.HasSuffix(cut, "…") || strings.Count(cut, "⟦") != strings.Count(cut, "⟧") {
+				t.Fatalf("bad state preview for %s: %q", tc.field, cut)
+			}
+		})
 	}
 }
 

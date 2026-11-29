@@ -44,11 +44,12 @@ function field(tag, className, text) {
   return n;
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
-  const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin' });
+  const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin', signal });
   let j = {};
   try { j = await r.json(); } catch { /* non-JSON error */ }
+  if (signal?.aborted) throw signal.reason;
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
 }
@@ -156,10 +157,12 @@ function renderPending() {
   }
   for (const p of S.pending) {
     const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
+    box.disabled = !!p.truncated;
     box.checked = sel.approve.has(p.id);
     box.addEventListener('change', () => { box.checked ? sel.approve.add(p.id) : sel.approve.delete(p.id); updateReview(); });
     const kind = p.kind === 'action' ? `One-time ${p.action || 'use'}` : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
+    if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
     if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);
     if (p.waiting > 0) meta.push(p.waiting === 1 ? 'an agent is waiting' : `${p.waiting} agents waiting`);
     const card = el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
@@ -453,20 +456,21 @@ async function addPasskey(labelText) {
 const reload = $('reload');
 let activeRefresh = null;
 async function refresh() {
-  const request = activeRefresh = Symbol();
-  reload.disabled = true;
+  activeRefresh?.abort();
+  const request = activeRefresh = new AbortController();
+  const timer = setTimeout(() => request.abort(), 15000);
   reload.textContent = 'Refreshing…';
   try {
-    const state = await api('/api/state' + (linkID ? '?r=' + encodeURIComponent(linkID) : ''));
+    const state = await api('/api/state' + (linkID ? '?r=' + encodeURIComponent(linkID) : ''), undefined, request.signal);
     if (request !== activeRefresh) return;
     S = state;
     if (firstLoad) {
       firstLoad = false;
       // Only the single row a /r/<id> link names starts ticked; nothing else.
-      for (const p of S.pending) if (p.selected) sel.approve.add(p.id);
+      for (const p of S.pending) if (p.selected && !p.truncated) sel.approve.add(p.id);
     }
-    const live = new Set(S.pending.map((p) => p.id));
-    for (const id of sel.approve) if (!live.has(id)) sel.approve.delete(id);
+    const approvable = new Set(S.pending.filter((p) => !p.truncated).map((p) => p.id));
+    for (const id of sel.approve) if (!approvable.has(id)) sel.approve.delete(id);
     render();
     if (linkID && !refresh.scrolled) {
       refresh.scrolled = true;
@@ -475,11 +479,11 @@ async function refresh() {
     }
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
   } catch (e) {
-    if (request === activeRefresh) notice('bad', e.message);
+    if (request === activeRefresh) notice('bad', request.signal.aborted ? 'Refresh timed out' : e.message);
   } finally {
+    clearTimeout(timer);
     if (request === activeRefresh) {
       activeRefresh = null;
-      reload.disabled = false;
       reload.textContent = 'Refresh';
     }
   }

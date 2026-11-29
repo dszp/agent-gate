@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/peer"
@@ -204,6 +205,10 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	var req Req
 	if err := json.Unmarshal(line, &req); err != nil {
 		reply(c, Resp{Word: "unsupported", Detail: "request is not valid JSON"})
+		return
+	}
+	if utf8.RuneCountInString(req.ProjectLabel) > 64 {
+		reply(c, Resp{Word: WordBadRequest, Detail: "project label exceeds 64 runes"})
 		return
 	}
 	caller.Cwd = req.CwdLabel

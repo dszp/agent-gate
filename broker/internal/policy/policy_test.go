@@ -170,6 +170,26 @@ func TestUnapprovedPends(t *testing.T) {
 	}
 }
 
+func TestRefIntakeLimit(t *testing.T) {
+	field := strings.Repeat("é", (256-len(str(ref(vShared, itemID, "x"))))/2) + "x"
+	r := ref(vShared, itemID, field)
+	if n := len(r.String()); n != 256 {
+		t.Fatalf("boundary fixture is %d bytes", n)
+	}
+	f := projReq(r)
+	f.cfg.RequireIDRefs = false
+	f.ap = fakeApprovals{}
+	check(t, "256 bytes", f.decide(), false, "not_approved", true)
+
+	f.req.Ref = ref(vShared, itemID, field+"x")
+	f.req.Project.Refs = []manifest.Ref{*f.req.Ref}
+	d := f.decide()
+	check(t, "257 bytes", d, false, "bad_request", false)
+	if d.Detail != "reference exceeds 256 bytes" {
+		t.Fatalf("detail: %q", d.Detail)
+	}
+}
+
 func TestNameRefRefused(t *testing.T) {
 	r := ref("Shared", "My Item", "password")
 	f := projReq(r)
