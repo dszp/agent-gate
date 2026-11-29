@@ -1,0 +1,492 @@
+// Package seal encrypts opgate's long-lived secrets at rest.
+//
+// Layout under the store directory (dirs 0700, files 0600):
+//
+//	machine.key          32 random bytes; KEK for wraps/machine.bin; removed by RequirePRF
+//	machine-always.key   32 random bytes; permanent; seals always/* only, never the data key
+//	require-prf          empty marker; once present Open never recreates machine.key
+//	wraps/machine.bin    data key sealed under machine.key
+//	wraps/<credID>.bin   data key sealed under HKDF(PRF output) for one passkey credential
+//	values/<name>.bin    secrets sealed under the data key
+//	always/<name>.bin    secrets sealed under machine-always.key (readable while locked)
+//
+// Every ciphertext is AES-256-GCM with a fresh random 12-byte nonce prefixed
+// to the output. The additional data is a fixed context string plus the
+// logical name of the file, so a file moved onto another name or into another
+// directory fails authentication. Random 96-bit nonces are safe here because
+// each key seals a small number of messages (far below 2^32).
+package seal
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sync"
+)
+
+const (
+	dirMode  = 0o700
+	fileMode = 0o600
+	keyLen   = 32
+
+	machineKeyFile  = "machine.key"
+	alwaysKeyFile   = "machine-always.key"
+	requirePRFFile  = "require-prf"
+	machineWrapName = "machine"
+	prfKEKInfo      = "opgate prf kek v1"
+
+	adWrap   = "opgate wrap v1|"
+	adValue  = "opgate value v1|"
+	adAlways = "opgate always v1|"
+)
+
+var (
+	// ErrLocked means the data key is not loaded.
+	ErrLocked = errors.New("seal: locked")
+	// ErrNotFound means no sealed file exists under that name.
+	ErrNotFound = errors.New("seal: not found")
+	// ErrInvalidName means a value name failed validation.
+	ErrInvalidName = errors.New("seal: invalid name")
+	// ErrInvalidCredID means a credential ID failed validation.
+	ErrInvalidCredID = errors.New("seal: invalid credential id")
+	// ErrUnlockFailed covers an unknown credential and a wrong key alike.
+	ErrUnlockFailed = errors.New("seal: unlock failed")
+	// ErrRequirePRF means RequirePRF refused to remove the machine wrap.
+	ErrRequirePRF = errors.New("seal: require-prf refused")
+
+	nameRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	credIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+)
+
+// PRFEvidence records which platforms have shown a working PRF unlock.
+type PRFEvidence struct{ IOS, MacOS bool }
+
+// Store is a directory of sealed secrets. It is safe for concurrent use.
+type Store struct {
+	dir string
+
+	mu        sync.RWMutex
+	dataKey   []byte // nil while locked
+	alwaysKey []byte
+}
+
+// Open prepares dir, creating it on first use. A fresh store gets a data key
+// and a machine wrap, then starts locked. Once require-prf is set, Open never
+// recreates machine.key.
+func Open(dir string) (*Store, error) {
+	s := &Store{dir: dir}
+	for _, d := range []string{dir, s.path("wraps"), s.path("values"), s.path("always")} {
+		if err := os.MkdirAll(d, dirMode); err != nil {
+			return nil, fmt.Errorf("seal: create %s: %w", filepath.Base(d), err)
+		}
+		if err := os.Chmod(d, dirMode); err != nil {
+			return nil, fmt.Errorf("seal: chmod %s: %w", filepath.Base(d), err)
+		}
+	}
+
+	ak, err := s.loadOrCreateKey(alwaysKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	s.alwaysKey = ak
+
+	required := exists(s.path(requirePRFFile))
+	if required {
+		// Finish a RequirePRF that crashed part-way.
+		if err := s.removeMachine(); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+
+	fresh, err := s.noWraps()
+	if err != nil {
+		return nil, err
+	}
+	if fresh {
+		if err := s.initFresh(); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// initFresh creates the data key and the machine wrap. The data key never
+// leaves this function; the store stays locked.
+func (s *Store) initFresh() error {
+	mk := make([]byte, keyLen)
+	dk := make([]byte, keyLen)
+	defer zero(mk)
+	defer zero(dk)
+	if _, err := rand.Read(mk); err != nil {
+		return fmt.Errorf("seal: random: %w", err)
+	}
+	if _, err := rand.Read(dk); err != nil {
+		return fmt.Errorf("seal: random: %w", err)
+	}
+	// machine.key first: a crash before the wrap lands leaves a store that
+	// looks fresh and is simply re-initialised.
+	if err := writeAtomic(s.path(machineKeyFile), mk); err != nil {
+		return err
+	}
+	blob, err := encrypt(mk, dk, adWrap+machineWrapName)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.wrapPath(machineWrapName), blob)
+}
+
+// Unlock loads the data key. prf == nil with credID == "" uses the machine
+// wrap; otherwise the KEK is derived from prf and the wrap for credID opens.
+// On failure the previous lock state is unchanged.
+func (s *Store) Unlock(prf []byte, credID string) error {
+	var kek []byte
+	var wrapName string
+	if prf == nil && credID == "" {
+		mk, err := os.ReadFile(s.path(machineKeyFile))
+		if err != nil {
+			return ErrUnlockFailed
+		}
+		kek, wrapName = mk, machineWrapName
+	} else {
+		if !credIDRE.MatchString(credID) {
+			return ErrInvalidCredID
+		}
+		if len(prf) == 0 {
+			return ErrUnlockFailed
+		}
+		k, err := deriveKEK(prf)
+		if err != nil {
+			return err
+		}
+		kek, wrapName = k, credID
+	}
+	defer zero(kek)
+
+	blob, err := os.ReadFile(s.wrapPath(wrapName))
+	if err != nil {
+		return ErrUnlockFailed
+	}
+	dk, err := decrypt(kek, blob, adWrap+wrapName)
+	if err != nil || len(dk) != keyLen {
+		zero(dk)
+		return ErrUnlockFailed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	zero(s.dataKey)
+	s.dataKey = dk
+	return nil
+}
+
+// Lock zeroes and drops the data key. It is safe to call repeatedly.
+func (s *Store) Lock() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	zero(s.dataKey)
+	s.dataKey = nil
+}
+
+// Put seals value under the data key as values/<name>.bin.
+func (s *Store) Put(name string, value []byte) error {
+	if !nameRE.MatchString(name) {
+		return ErrInvalidName
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.dataKey == nil {
+		return ErrLocked
+	}
+	blob, err := encrypt(s.dataKey, value, adValue+name)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.path("values", name+".bin"), blob)
+}
+
+// Get returns the value stored under name, or ErrLocked.
+func (s *Store) Get(name string) ([]byte, error) {
+	if !nameRE.MatchString(name) {
+		return nil, ErrInvalidName
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.dataKey == nil {
+		return nil, ErrLocked
+	}
+	return openFile(s.path("values", name+".bin"), s.dataKey, adValue+name)
+}
+
+// PutAlways seals value under machine-always.key as always/<name>.bin. It
+// works while locked and survives RequirePRF; use it only for material the
+// daemon must reach unattended (the Pushover token).
+func (s *Store) PutAlways(name string, value []byte) error {
+	if !nameRE.MatchString(name) {
+		return ErrInvalidName
+	}
+	blob, err := encrypt(s.alwaysKey, value, adAlways+name)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.path("always", name+".bin"), blob)
+}
+
+// GetAlways reads a value written by PutAlways.
+func (s *Store) GetAlways(name string) ([]byte, error) {
+	if !nameRE.MatchString(name) {
+		return nil, ErrInvalidName
+	}
+	return openFile(s.path("always", name+".bin"), s.alwaysKey, adAlways+name)
+}
+
+// AddPRFWrap seals the loaded data key under a KEK derived from prf, as
+// wraps/<credID>.bin. The store must be unlocked.
+func (s *Store) AddPRFWrap(credID string, prf []byte) error {
+	if !credIDRE.MatchString(credID) {
+		return ErrInvalidCredID
+	}
+	if len(prf) == 0 {
+		return errors.New("seal: empty prf")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.dataKey == nil {
+		return ErrLocked
+	}
+	kek, err := deriveKEK(prf)
+	if err != nil {
+		return err
+	}
+	defer zero(kek)
+	blob, err := encrypt(kek, s.dataKey, adWrap+credID)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.wrapPath(credID), blob)
+}
+
+// RequirePRF removes the machine wrap and machine.key so only a PRF wrap can
+// unlock the store. It refuses unless both iOS and macOS have shown PRF
+// working, and unless at least one PRF wrap exists. The marker is written
+// first so a crash part-way cannot bring machine.key back.
+func (s *Store) RequirePRF(ev PRFEvidence) error {
+	if !ev.IOS || !ev.MacOS {
+		return fmt.Errorf("%w: need PRF evidence from both iOS and macOS", ErrRequirePRF)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	has, err := s.hasPRFWrap()
+	if err != nil {
+		return err
+	}
+	if !has {
+		return fmt.Errorf("%w: no PRF wrap exists", ErrRequirePRF)
+	}
+	if err := writeAtomic(s.path(requirePRFFile), nil); err != nil {
+		return err
+	}
+	return s.removeMachine()
+}
+
+func (s *Store) removeMachine() error {
+	for _, p := range []string{s.wrapPath(machineWrapName), s.path(machineKeyFile)} {
+		if err := shred(p); err != nil {
+			return err
+		}
+	}
+	return syncDir(s.dir)
+}
+
+func (s *Store) hasPRFWrap() (bool, error) {
+	ents, err := os.ReadDir(s.path("wraps"))
+	if err != nil {
+		return false, fmt.Errorf("seal: read wraps: %w", err)
+	}
+	for _, e := range ents {
+		if e.Type().IsRegular() && filepath.Ext(e.Name()) == ".bin" && e.Name() != machineWrapName+".bin" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) noWraps() (bool, error) {
+	ents, err := os.ReadDir(s.path("wraps"))
+	if err != nil {
+		return false, fmt.Errorf("seal: read wraps: %w", err)
+	}
+	for _, e := range ents {
+		if filepath.Ext(e.Name()) == ".bin" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (s *Store) loadOrCreateKey(file string) ([]byte, error) {
+	p := s.path(file)
+	if b, err := os.ReadFile(p); err == nil {
+		if len(b) != keyLen {
+			return nil, fmt.Errorf("seal: %s has wrong length", file)
+		}
+		return b, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("seal: read %s: %w", file, err)
+	}
+	k := make([]byte, keyLen)
+	if _, err := rand.Read(k); err != nil {
+		return nil, fmt.Errorf("seal: random: %w", err)
+	}
+	if err := writeAtomic(p, k); err != nil {
+		zero(k)
+		return nil, err
+	}
+	return k, nil
+}
+
+func (s *Store) path(parts ...string) string {
+	return filepath.Join(append([]string{s.dir}, parts...)...)
+}
+
+func (s *Store) wrapPath(name string) string { return s.path("wraps", name+".bin") }
+
+func deriveKEK(prf []byte) ([]byte, error) {
+	k, err := hkdf.Key(sha256.New, prf, nil, prfKEKInfo, keyLen)
+	if err != nil {
+		return nil, fmt.Errorf("seal: hkdf: %w", err)
+	}
+	return k, nil
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	b, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("seal: cipher: %w", err)
+	}
+	return cipher.NewGCM(b)
+}
+
+// encrypt returns nonce || ciphertext||tag.
+func encrypt(key, plaintext []byte, ad string) ([]byte, error) {
+	g, err := newGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, g.NonceSize(), g.NonceSize()+len(plaintext)+g.Overhead())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("seal: random: %w", err)
+	}
+	return g.Seal(nonce, nonce, plaintext, []byte(ad)), nil
+}
+
+func decrypt(key, blob []byte, ad string) ([]byte, error) {
+	g, err := newGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) < g.NonceSize()+g.Overhead() {
+		return nil, errors.New("seal: ciphertext too short")
+	}
+	pt, err := g.Open(nil, blob[:g.NonceSize()], blob[g.NonceSize():], []byte(ad))
+	if err != nil {
+		return nil, errors.New("seal: authentication failed")
+	}
+	return pt, nil
+}
+
+func openFile(path string, key []byte, ad string) ([]byte, error) {
+	blob, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("seal: read: %w", err)
+	}
+	return decrypt(key, blob, ad)
+}
+
+// writeAtomic writes data to a 0600 temp file in path's directory, fsyncs it,
+// renames it into place and fsyncs the directory.
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("seal: temp file: %w", err)
+	}
+	tmp := f.Name()
+	fail := func(err error) error {
+		f.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("seal: write %s: %w", filepath.Base(path), err)
+	}
+	if err := f.Chmod(fileMode); err != nil {
+		return fail(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("seal: write %s: %w", filepath.Base(path), err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("seal: write %s: %w", filepath.Base(path), err)
+	}
+	return syncDir(dir)
+}
+
+// shred overwrites a file with zeros, fsyncs and removes it. A missing file
+// is not an error.
+func shred(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("seal: open %s: %w", filepath.Base(path), err)
+	}
+	fi, err := f.Stat()
+	if err == nil {
+		_, err = f.Write(make([]byte, fi.Size()))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("seal: wipe %s: %w", filepath.Base(path), err)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("seal: remove %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("seal: open dir: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("seal: sync dir: %w", err)
+	}
+	return nil
+}
+
+func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func zero(b []byte) { clear(b) }
