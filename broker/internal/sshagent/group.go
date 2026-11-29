@@ -4,11 +4,14 @@
 package sshagent
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
@@ -16,9 +19,6 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
-
-// idleTimeout bounds how long Serve waits on a silent connection.
-const idleTimeout = 60 * time.Second
 
 var (
 	errLocked       = errors.New("locked")
@@ -28,39 +28,40 @@ var (
 // Group is a read-only ssh agent for one key group.
 type Group struct {
 	name     string
+	pub      ssh.PublicKey
+	listable func() bool
+	acquire  func() (string, error)
 	key      func() (ssh.Signer, error)
-	unlocked func() bool
 	log      func(audit.Event)
 }
 
 var _ agent.ExtendedAgent = (*Group)(nil)
 
-// NewGroup builds the agent for group name.
+// NewGroup builds the agent for group name, which holds the key whose public
+// half is pub.
 //
-// key is called once per List or Sign and its signer is dropped when that call
-// returns; the daemon implements it by unsealing the key while the group is
-// unlocked. unlocked reports the group's current grant state.
+// listable reports whether List should advertise pub (the group is unlocked);
+// it never touches the private key. acquire is the daemon's single gate for
+// one signature: it checks the grant, decrements any budget atomically, and
+// may block for per-use approval. On refusal it returns a short audit word
+// (such as "locked" or "budget") and an error. Only after acquire succeeds is
+// key called, and its signer is dropped when that Sign returns.
 //
 // log receives each signing event (Type "ssh-sign", Item = group name). The
 // group does not know who is on the other end of the socket, so events carry
 // no Caller; the daemon's log wrapper fills it from the connection's peer
 // credentials.
-func NewGroup(name string, key func() (ssh.Signer, error), unlocked func() bool, log func(audit.Event)) *Group {
-	return &Group{name: name, key: key, unlocked: unlocked, log: log}
+func NewGroup(name string, pub ssh.PublicKey, listable func() bool, acquire func() (string, error), key func() (ssh.Signer, error), log func(audit.Event)) *Group {
+	return &Group{name: name, pub: pub, listable: listable, acquire: acquire, key: key, log: log}
 }
 
-// List returns the group's key, or an empty list while locked so ssh moves on
-// to its next identity instead of failing.
+// List advertises the group's public key, or nothing while not listable so
+// ssh moves on to its next identity instead of failing.
 func (g *Group) List() ([]*agent.Key, error) {
-	if !g.unlocked() {
+	if !g.listable() {
 		return nil, nil
 	}
-	s, err := g.key()
-	if err != nil {
-		return nil, err
-	}
-	pub := s.PublicKey()
-	return []*agent.Key{{Format: pub.Type(), Blob: pub.Marshal(), Comment: g.name}}, nil
+	return []*agent.Key{{Format: g.pub.Type(), Blob: g.pub.Marshal(), Comment: g.name}}, nil
 }
 
 // Sign signs data with the group's key.
@@ -68,31 +69,91 @@ func (g *Group) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 	return g.SignWithFlags(key, data, 0)
 }
 
-// SignWithFlags signs data, honoring rsa-sha2-256/512 flags for RSA keys.
+func (g *Group) refuse(word string, err error) (*ssh.Signature, error) {
+	g.log(audit.Event{Type: "ssh-sign", Item: g.name, Result: "refused", Word: word})
+	return nil, err
+}
+
+// SignWithFlags signs an SSH userauth request, honoring rsa-sha2-256/512
+// flags for RSA keys. Order: key match, payload check, acquire, key fetch.
 func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
-	if !g.unlocked() {
-		g.log(audit.Event{Type: "ssh-sign", Item: g.name, Result: "refused", Word: "locked"})
-		return nil, errLocked
+	if !bytes.Equal(key.Marshal(), g.pub.Marshal()) {
+		return g.refuse("unknown-key", errors.New("unknown key"))
+	}
+	user, err := parseUserauth(data, g.pub)
+	if err != nil {
+		return g.refuse("not-userauth", err)
+	}
+	if word, err := g.acquire(); err != nil {
+		return g.refuse(word, err)
 	}
 	s, err := g.key()
 	if err != nil {
-		return nil, err
-	}
-	pub := s.PublicKey()
-	if string(pub.Marshal()) != string(key.Marshal()) {
-		return nil, errors.New("unknown key")
+		return g.refuse("key-unavailable", err)
 	}
 	sig, err := signWith(s, data, flags)
 	if err != nil {
-		return nil, err
+		return g.refuse("sign-failed", err)
 	}
 	g.log(audit.Event{
 		Type:   "ssh-sign",
 		Item:   g.name,
 		Result: "served",
-		Detail: fmt.Sprintf("fp=%s alg=%s data=%d bytes", ssh.FingerprintSHA256(pub), sig.Format, len(data)),
+		Detail: fmt.Sprintf("fp=%s alg=%s data=%d bytes user=%s", ssh.FingerprintSHA256(g.pub), sig.Format, len(data), user),
 	})
 	return sig, nil
+}
+
+// parseUserauth checks that data is an SSH_MSG_USERAUTH_REQUEST (RFC 4252
+// section 7) for the publickey method with a signature, naming pub, and
+// returns the remote user. Anything else (git commit signing, SSHSIG, an
+// arbitrary blob) is refused so the agent cannot be used as a signing oracle.
+func parseUserauth(data []byte, pub ssh.PublicKey) (string, error) {
+	bad := errors.New("not an ssh userauth request")
+	r := data
+	str := func() ([]byte, bool) {
+		if len(r) < 4 {
+			return nil, false
+		}
+		n := binary.BigEndian.Uint32(r)
+		if uint64(n) > uint64(len(r)-4) {
+			return nil, false
+		}
+		v := r[4 : 4+n]
+		r = r[4+n:]
+		return v, true
+	}
+	if _, ok := str(); !ok { // session id
+		return "", bad
+	}
+	if len(r) < 1 || r[0] != 50 {
+		return "", bad
+	}
+	r = r[1:]
+	user, ok := str()
+	if !ok {
+		return "", bad
+	}
+	service, ok := str()
+	if !ok || string(service) != "ssh-connection" {
+		return "", bad
+	}
+	method, ok := str()
+	if !ok || string(method) != "publickey" {
+		return "", bad
+	}
+	if len(r) < 1 || r[0] != 1 {
+		return "", bad
+	}
+	r = r[1:]
+	if alg, ok := str(); !ok || len(alg) == 0 {
+		return "", bad
+	}
+	blob, ok := str()
+	if !ok || !bytes.Equal(blob, pub.Marshal()) || len(r) != 0 {
+		return "", bad
+	}
+	return string(user), nil
 }
 
 func signWith(s ssh.Signer, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
@@ -165,31 +226,107 @@ func ParseImport(pem, passphrase []byte) (crypto.Signer, error) {
 	return nil, fmt.Errorf("unsupported key type %T", raw)
 }
 
+// Limits on agent connections. Package vars so tests can shrink them.
+var (
+	idleTimeout    = 60 * time.Second
+	maxLifetime    = 5 * time.Minute
+	maxConns       = 32
+	maxFrame       = uint32(64 << 10)
+	acceptBackoff0 = 5 * time.Millisecond
+	acceptBackoffN = time.Second
+)
+
 // Serve answers agent requests on l, one goroutine per connection, until l is
-// closed. A connection idle for 60 seconds is dropped.
+// closed. At most maxConns connections run at once; extras are closed at
+// once. Accept errors other than a closed listener (EMFILE, say) are retried
+// with backoff, so one bad moment does not kill the agent.
 func Serve(l net.Listener, g *Group) {
+	sem := make(chan struct{}, maxConns)
+	delay := time.Duration(0)
 	for {
 		c, err := l.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if delay == 0 {
+				delay = acceptBackoff0
+			} else if delay *= 2; delay > acceptBackoffN {
+				delay = acceptBackoffN
+			}
+			time.Sleep(delay)
+			continue
+		}
+		delay = 0
+		select {
+		case sem <- struct{}{}:
+		default:
+			c.Close()
+			continue
 		}
 		go func() {
-			defer c.Close()
-			_ = agent.ServeAgent(g, &idleConn{Conn: c})
+			defer func() { <-sem; c.Close() }()
+			ic := &idleConn{Conn: c, end: time.Now().Add(maxLifetime)}
+			_ = agent.ServeAgent(g, struct {
+				io.Reader
+				io.Writer
+			}{&frameReader{r: ic}, ic})
 		}()
 	}
 }
 
-// idleConn pushes the deadline out before every read and write, so the
-// timeout measures inactivity rather than connection age.
-type idleConn struct{ net.Conn }
-
-func (c *idleConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetDeadline(time.Now().Add(idleTimeout))
-	return c.Conn.Read(p)
+// idleConn pushes the deadline out before every read and write, capped at an
+// absolute connection lifetime, so a client trickling bytes cannot hold a
+// slot forever.
+type idleConn struct {
+	net.Conn
+	end time.Time
 }
 
-func (c *idleConn) Write(p []byte) (int, error) {
-	_ = c.Conn.SetDeadline(time.Now().Add(idleTimeout))
-	return c.Conn.Write(p)
+func (c *idleConn) arm() {
+	d := time.Now().Add(idleTimeout)
+	if d.After(c.end) {
+		d = c.end
+	}
+	_ = c.Conn.SetDeadline(d)
+}
+
+func (c *idleConn) Read(p []byte) (int, error)  { c.arm(); return c.Conn.Read(p) }
+func (c *idleConn) Write(p []byte) (int, error) { c.arm(); return c.Conn.Write(p) }
+
+var errFrameTooBig = errors.New("agent request too large")
+
+// frameReader tracks agent framing (uint32 length, then payload) and fails the
+// stream when a request announces more than maxFrame bytes, before
+// ServeAgent allocates a buffer of that size.
+type frameReader struct {
+	r      io.Reader
+	hdr    [4]byte
+	hdrN   int
+	remain uint32
+}
+
+func (f *frameReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if f.remain > 0 {
+		if uint32(len(p)) > f.remain {
+			p = p[:f.remain]
+		}
+		n, err := f.r.Read(p)
+		f.remain -= uint32(n)
+		return n, err
+	}
+	n, err := f.r.Read(p[:min(len(p), 4-f.hdrN)])
+	copy(f.hdr[f.hdrN:], p[:n])
+	f.hdrN += n
+	if f.hdrN == 4 {
+		f.hdrN = 0
+		f.remain = binary.BigEndian.Uint32(f.hdr[:])
+		if f.remain > maxFrame {
+			return 0, errFrameTooBig
+		}
+	}
+	return n, err
 }
