@@ -85,3 +85,16 @@ func (r Ref) Covers(o Ref) bool {
 	}
 	return r == o
 }
+
+// String returns the canonical op:// text for r. It is the key approvals are
+// recorded under, so it must not vary for equal refs.
+func (r Ref) String() string {
+	parts := []string{r.Vault, r.Item}
+	if r.Section != "" {
+		parts = append(parts, r.Section)
+	}
+	if r.Field != "" {
+		parts = append(parts, r.Field)
+	}
+	return "op://" + strings.Join(parts, "/")
+}

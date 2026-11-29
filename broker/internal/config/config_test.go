@@ -135,6 +135,9 @@ func TestOpgateValidation(t *testing.T) {
 		"bad duration":     `wait_max = "abc"`,
 		"tier default>max": "[tier.arm]\ndefault = \"5h\"\nmax = \"1h\"",
 		"unknown key":      `wait_mx = "1m"`,
+		"reason_max zero":  `reason_max = 0`,
+		"max_waiters zero": `max_waiters = 0`,
+		"notify_max zero":  `notify_max = -1`,
 		"origin no rp_id":  "[[origin]]\norigin = \"https://x\"",
 	}
 	for name, body := range cases {
@@ -164,6 +167,9 @@ func TestItemValidation(t *testing.T) {
 		{"unknown mode", "[item.c]\nkind=\"ssh-group\"\nlabel=\"C\"\nmode=\"forever\"\ndefault=\"1h\"\nmax=\"2h\"", "mode"},
 		{"budget without uses", "[item.d]\nkind=\"ssh-group\"\nlabel=\"D\"\nmode=\"budget\"\ndefault=\"1h\"\nmax=\"2h\"", "uses"},
 		{"op-ref without ref", "[item.e]\nkind=\"op-ref\"\nlabel=\"E\"\ndefault=\"1h\"\nmax=\"2h\"", "ref"},
+		{"op-ref name ref", "[item.f]\nkind=\"op-ref\"\nlabel=\"F\"\nref=\"op://Vault/Item/password\"\ndefault=\"1h\"\nmax=\"2h\"", "ID"},
+		{"op-ref unparseable", "[item.g]\nkind=\"op-ref\"\nlabel=\"G\"\nref=\"nonsense\"\ndefault=\"1h\"\nmax=\"2h\"", "ref"},
+		{"op-ref duplicate identity", "[item.h]\nkind=\"op-ref\"\nlabel=\"H\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password\"\ndefault=\"1h\"\nmax=\"2h\"\n[item.i]\nkind=\"op-ref\"\nlabel=\"I\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/username\"\ndefault=\"1h\"\nmax=\"2h\"", "same vault and item"},
 		{"preset missing item", "[preset.p]\nlabel=\"P\"\nitems=[\"ghost\"]", "ghost"},
 	}
 	for _, c := range cases {

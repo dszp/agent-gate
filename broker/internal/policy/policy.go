@@ -1,7 +1,8 @@
 // Package policy decides whether a request is served. Decide is a pure
 // function of the request and the state handed to it: it reads no clock,
 // performs no I/O and consumes no grants. The daemon applies the decision
-// (including Decision.UseBudget) after serving.
+// (redeeming a one-time grant when NeedsOnce, decrementing UseBudget) around
+// serving.
 package policy
 
 import (
@@ -18,23 +19,28 @@ import (
 
 // Machine words returned in Decision.Word.
 const (
-	WordNoReason     = "no_reason"
-	WordNotApproved  = "not_approved"
-	WordLocked       = "locked"
-	WordNameRef      = "name_ref"
-	WordNotFound     = "not_found"
-	WordAmbiguous    = "ambiguous"
-	WordUnsupported  = "unsupported"
-	ModeProject      = "project"
-	ModeOpen         = "open"
-	ModeSensitive    = "sensitive"
-	ModeOnce         = "once"
-	PendRef          = "ref"
-	PendAction       = "action"
-	setShared        = "shared"
-	setProject       = "project"
-	setSensitive     = "sensitive"
-	wildcardProjects = "*"
+	WordNoReason    = "no_reason"
+	WordNotApproved = "not_approved"
+	WordLocked      = "locked"
+	WordNameRef     = "name_ref"
+	WordNotFound    = "not_found"
+	WordAmbiguous   = "ambiguous"
+	WordUnsupported = "unsupported"
+
+	ModeProject   = "project"
+	ModeOpen      = "open"
+	ModeSensitive = "sensitive"
+	ModeOnce      = "once"
+
+	PendRef    = "ref"
+	PendAction = "action"
+
+	setShared    = "shared"
+	setProject   = "project"
+	setSensitive = "sensitive"
+	wildcard     = "*"
+
+	detailLocked = "not unlocked"
 )
 
 type verbClass int
@@ -53,24 +59,32 @@ var verbClasses = map[string]verbClass{
 	"item.list": classList, "item.get": classList, "document.get": classList, "whoami": classList,
 }
 
+// Approvals is keyed by the project root and the canonical ref text
+// (Decision.Key, i.e. manifest.Ref.String()).
 type Approvals interface {
 	IsApproved(project, ref string) bool
 }
 
+// Denies is keyed by the project root and Decision.DenyKey
+// ("<vaultID>/<item segment>"). The daemon records a denial under the DenyKey
+// of the pending decision it denied, so both sides always agree.
 type Denies interface {
-	DeniedUntil(project, ref string) time.Time
+	DeniedUntil(project, key string) time.Time
 }
 
+// Vaults resolves a ref's vault segment. ByName returns the vault ID so item
+// identity can be compared; a non-empty account restricts candidates to that
+// account's vaults. It returns opcli.ErrNotFound or opcli.ErrAmbiguous.
 type Vaults interface {
-	ByID(string) (opcli.TokenKey, bool)
-	ByName(string) (opcli.TokenKey, error)
+	ByID(id string) (opcli.TokenKey, bool)
+	ByName(name, account string) (vaultID string, tok opcli.TokenKey, err error)
 }
 
 type Grants interface {
 	Armed() bool
-	OpenFor(string) bool
-	ItemUnlocked(string) bool
-	BudgetLeft(string) int
+	OpenFor(set string) bool
+	ItemUnlocked(item string) bool
+	BudgetLeft(item string) int
 }
 
 type Deps struct {
@@ -81,198 +95,259 @@ type Deps struct {
 }
 
 type Request struct {
-	Verb      string
-	Project   *manifest.Project // nil: no project
-	Ref       *manifest.Ref     // nil for verbs that take no ref
-	RefString string            // canonical op:// text; the approval key
-	Reason    string
-	OnceOK    bool // daemon already redeemed a one-time grant bound to this request
-	Account   string
+	Verb    string
+	Project *manifest.Project // nil: no project
+	Ref     *manifest.Ref     // nil for verbs that take no ref
+	Reason  string
+	// OnceAvailable: the daemon holds an unredeemed one-time grant bound to
+	// this request. Decide never consumes it; see Decision.NeedsOnce.
+	OnceAvailable bool
+	Account       string // optional: restrict vault resolution to this account
 }
 
 type Decision struct {
 	Allow     bool
-	Mode      string
+	Mode      string // project | open | sensitive | once
 	Token     opcli.TokenKey
 	Word      string
 	Detail    string
 	Pend      bool
-	PendKind  string
+	PendKind  string // ref | action
 	Sensitive bool
-	UseBudget string // item whose budget the daemon decrements after serving
+	UseBudget string // item to decrement after serving
+	// NeedsOnce: the only path to Allow is the one-time grant. The daemon
+	// must redeem it and refuse if redemption fails.
+	NeedsOnce bool
+	// Key is the canonical ref text approvals are recorded under; DenyKey is
+	// the deny-cooldown key. Both are set once the vault has resolved.
+	Key, DenyKey string
 }
 
 func refuse(word, detail string) Decision { return Decision{Word: word, Detail: detail} }
 
-func pend(kind, detail string, sensitive bool) Decision {
-	return Decision{Word: WordNotApproved, Detail: detail, Pend: true, PendKind: kind, Sensitive: sensitive}
+type resolved struct {
+	vaultID string
+	tok     opcli.TokenKey
+	key     string
+	denyKey string
+}
+
+func (r resolved) refuse(word, detail string) Decision {
+	return Decision{Word: word, Detail: detail, Key: r.key, DenyKey: r.denyKey}
+}
+
+func (r resolved) pend(kind, detail string, sensitive bool) Decision {
+	d := r.refuse(WordNotApproved, detail)
+	d.Pend, d.PendKind, d.Sensitive = true, kind, sensitive
+	return d
+}
+
+func (r resolved) allow(mode string, sensitive bool) Decision {
+	return Decision{Allow: true, Mode: mode, Token: r.tok, Sensitive: sensitive, Key: r.key, DenyKey: r.denyKey}
 }
 
 // Decide applies the rules in order; the first refusal wins.
 func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now time.Time) Decision {
-	// 1. Reason length.
-	if cfg.ReasonMax > 0 && utf8.RuneCountInString(req.Reason) > cfg.ReasonMax {
+	if utf8.RuneCountInString(req.Reason) > cfg.ReasonMax {
 		return refuse(WordNoReason, "reason too long")
 	}
-
 	class := verbClasses[req.Verb]
 	if class == classUnknown {
-		return refuse(WordUnsupported, "unknown verb "+req.Verb)
+		return refuse(WordUnsupported, "unknown verb")
 	}
 	if req.Ref == nil {
-		return refuse(WordUnsupported, req.Verb+" needs a reference")
+		return refuse(WordUnsupported, "verb needs a reference")
 	}
 
-	// 2. Deny cooldown.
+	// Without a project, only open access or a one-time grant can serve
+	// anything. Say so before resolving, so a locked broker answers every
+	// ref identically.
+	if req.Project == nil && !req.OnceAvailable && !d.Grants.OpenFor(setShared) && !d.Grants.OpenFor(setProject) {
+		return refuse(WordLocked, detailLocked)
+	}
+
+	idx, err := indexItems(items)
+	if err != nil {
+		return refuse(WordLocked, "item configuration is invalid")
+	}
+
+	if req.Project != nil {
+		if !inManifest(req.Project, *req.Ref) {
+			return refuse(WordNotApproved, "reference is not in the project manifest")
+		}
+		if class != classRead {
+			return refuse(WordUnsupported, "projects may only read, inject or run")
+		}
+		if cfg.RequireIDRefs && !req.Ref.IsIDOnly() {
+			return refuse(WordNameRef, "use IDs, not names")
+		}
+	}
+
+	res, rerr := resolve(d.Vaults, *req.Ref, req.Account)
+	if rerr != nil {
+		return *rerr
+	}
+
+	// Item segments given by name cannot be compared with configured IDs, so
+	// where an item could be sensitive they are not accepted at all.
+	if !req.Ref.IsIDOnly() && (res.tok.Set == setSensitive || idx.hasVault(res.vaultID)) {
+		return res.refuse(WordNameRef, "use IDs, not names")
+	}
+
+	item := idx.lookup(res.vaultID, req.Ref.Item)
+	if item == nil && res.tok.Set == setSensitive {
+		return res.refuse(WordLocked, detailLocked)
+	}
+
 	root := ""
 	if req.Project != nil {
 		root = req.Project.Root
 	}
-	if now.Before(d.Denies.DeniedUntil(root, req.RefString)) {
-		return refuse(WordNotApproved, "recently denied")
-	}
+	cooling := func() bool { return now.Before(d.Denies.DeniedUntil(root, res.denyKey)) }
+	needReason := strings.TrimSpace(req.Reason) == ""
 
-	// 3. Reason required once a project or sensitive item is involved.
-	item := matchItem(items, *req.Ref)
-	if (req.Project != nil || item != nil) && strings.TrimSpace(req.Reason) == "" {
-		return refuse(WordNoReason, "a reason is required")
-	}
-
-	// 4. Resolve the vault to a token.
-	tok, rerr := resolve(d.Vaults, *req.Ref, req.Account)
-
-	// 5. Sensitive tier.
 	if item != nil {
-		return decideSensitive(req, d, *item, class, tok, rerr, cfg)
-	}
-	if rerr == nil && tok.Set == setSensitive {
-		return refuse(WordLocked, "sensitive vault item is not configured")
+		return decideSensitive(req, d, res, *item, class, cfg, cooling, needReason)
 	}
 
-	// 6. Project tier.
 	if req.Project != nil {
-		return decideProject(req, d, class, tok, rerr, cfg)
-	}
-
-	// 7. Open access.
-	if rerr != nil {
-		return rerr.decision()
-	}
-	if tok.Set != setShared && tok.Set != setProject {
-		return refuse(WordLocked, "vault set is not open-accessible")
-	}
-	if !d.Grants.OpenFor(tok.Set) {
-		return refuse(WordLocked, "open access is not unlocked for set "+tok.Set)
-	}
-	return Decision{Allow: true, Mode: ModeOpen, Token: tok}
-}
-
-func decideProject(req Request, d Deps, class verbClass, tok opcli.TokenKey, rerr *resolveErr, cfg *config.Config) Decision {
-	if !inManifest(req.Project, *req.Ref) {
-		return refuse(WordNotApproved, "reference is not in the project manifest")
-	}
-	if cfg.RequireIDRefs && !req.Ref.IsIDOnly() {
-		return refuse(WordNameRef, "use the vault, item and section IDs, not names")
-	}
-	if !d.Approvals.IsApproved(req.Project.Root, req.RefString) {
-		return pend(PendRef, "reference awaits approval", false)
-	}
-	if !d.Grants.Armed() {
-		return refuse(WordLocked, "broker is not armed")
-	}
-	if rerr != nil {
-		return rerr.decision()
-	}
-	if tok.Set != setShared && tok.Set != setProject {
-		return refuse(WordNotFound, "vault is not in a project-accessible set")
-	}
-	if class != classRead {
-		return refuse(WordUnsupported, "projects may only read, inject or run")
-	}
-	return Decision{Allow: true, Mode: ModeProject, Token: tok}
-}
-
-func decideSensitive(req Request, d Deps, item config.Item, class verbClass, tok opcli.TokenKey, rerr *resolveErr, cfg *config.Config) Decision {
-	if rerr != nil {
-		return rerr.decision()
-	}
-	if class != classRead {
-		return refuse(WordUnsupported, "sensitive items may only be read, injected or run")
-	}
-	if req.OnceOK {
-		return Decision{Allow: true, Mode: ModeOnce, Token: tok, Sensitive: true}
-	}
-	// Without a one-time grant a sensitive item is reachable only from a
-	// project the item names; open access never reaches it.
-	if req.Project == nil {
-		return refuse(WordLocked, "sensitive item needs a project or a one-time grant")
-	}
-	if !projectListed(item, req.Project.Root) {
-		return refuse(WordNotApproved, "project is not listed for this item")
-	}
-	if !inManifest(req.Project, *req.Ref) {
-		return refuse(WordNotApproved, "reference is not in the project manifest")
-	}
-	if cfg.RequireIDRefs && !req.Ref.IsIDOnly() {
-		return refuse(WordNameRef, "use the vault, item and section IDs, not names")
-	}
-	if item.Mode == "per-use" {
-		return pend(PendAction, "per-use item needs approval for this action", true)
-	}
-	if !d.Grants.ItemUnlocked(item.Name) {
-		return refuse(WordLocked, "item is locked")
-	}
-	if !d.Approvals.IsApproved(req.Project.Root, req.RefString) {
-		return pend(PendRef, "reference awaits approval", true)
-	}
-	if !d.Grants.Armed() {
-		return refuse(WordLocked, "broker is not armed")
-	}
-	out := Decision{Allow: true, Mode: ModeSensitive, Token: tok, Sensitive: true}
-	switch item.Mode {
-	case "window":
-	case "budget":
-		if d.Grants.BudgetLeft(item.Name) <= 0 {
-			return refuse(WordLocked, "item budget is spent")
+		if cooling() {
+			return res.refuse(WordNotApproved, "recently denied")
 		}
-		out.UseBudget = item.Name
-	default:
-		return refuse(WordLocked, "item has an unknown mode")
+		if needReason {
+			return res.refuse(WordNoReason, "a reason is required")
+		}
+		if res.tok.Set != setShared && res.tok.Set != setProject {
+			return res.refuse(WordNotFound, "vault not available to projects")
+		}
+		if !d.Approvals.IsApproved(req.Project.Root, res.key) {
+			return res.pend(PendRef, "reference awaits approval", false)
+		}
+		if !d.Grants.Armed() {
+			return res.refuse(WordLocked, detailLocked)
+		}
+		return res.allow(ModeProject, false)
+	}
+
+	// Open access.
+	if res.tok.Set != setShared && res.tok.Set != setProject {
+		return res.refuse(WordLocked, detailLocked)
+	}
+	if !d.Grants.OpenFor(res.tok.Set) {
+		return res.refuse(WordLocked, detailLocked)
+	}
+	return res.allow(ModeOpen, false)
+}
+
+func decideSensitive(req Request, d Deps, res resolved, item config.Item, class verbClass, cfg *config.Config, cooling func() bool, noReason bool) Decision {
+	listed := req.Project != nil && projectListed(item, req.Project.Root)
+	if !listed && !req.OnceAvailable {
+		if req.Project == nil {
+			return res.refuse(WordLocked, detailLocked)
+		}
+		return res.refuse(WordNotApproved, "project is not listed for this item")
+	}
+	// The item is reachable for this request; the remaining checks may now
+	// say why it is refused.
+	if cooling() {
+		return res.refuse(WordNotApproved, "recently denied")
+	}
+	if noReason {
+		return res.refuse(WordNoReason, "a reason is required")
+	}
+	if class != classRead {
+		return res.refuse(WordUnsupported, "sensitive items may only be read, injected or run")
+	}
+
+	out := sensitiveChain(req, d, res, item, listed)
+	if !out.Allow && req.OnceAvailable && (out.Word == WordLocked || out.Word == WordNotApproved) {
+		o := res.allow(ModeOnce, true)
+		o.NeedsOnce = true
+		return o
 	}
 	return out
 }
 
-// matchItem returns the op-ref item whose configured ref equals or covers
-// ref. Items are visited in name order so a tie resolves the same way every
-// time.
-func matchItem(items config.Items, ref manifest.Ref) *config.Item {
+// sensitiveChain is the path that needs no one-time grant: the item must be
+// listed for the project, unlocked and approved.
+func sensitiveChain(req Request, d Deps, res resolved, item config.Item, listed bool) Decision {
+	if !listed {
+		return res.refuse(WordNotApproved, "project is not listed for this item")
+	}
+	if item.Mode == "per-use" {
+		return res.pend(PendAction, "per-use item needs approval for this action", true)
+	}
+	if !d.Grants.ItemUnlocked(item.Name) {
+		return res.refuse(WordLocked, detailLocked)
+	}
+	if !d.Approvals.IsApproved(req.Project.Root, res.key) {
+		return res.pend(PendRef, "reference awaits approval", true)
+	}
+	if !d.Grants.Armed() {
+		return res.refuse(WordLocked, detailLocked)
+	}
+	out := res.allow(ModeSensitive, true)
+	switch item.Mode {
+	case "window":
+	case "budget":
+		if d.Grants.BudgetLeft(item.Name) <= 0 {
+			return res.refuse(WordLocked, detailLocked)
+		}
+		out.UseBudget = item.Name
+	default:
+		return res.refuse(WordLocked, detailLocked)
+	}
+	return out
+}
+
+// itemIndex maps (vault ID, item ID) to the op-ref item that owns it.
+type itemIndex map[string]map[string]config.Item
+
+func (x itemIndex) hasVault(vaultID string) bool { return len(x[vaultID]) > 0 }
+
+func (x itemIndex) lookup(vaultID, itemID string) *config.Item {
+	if it, ok := x[vaultID][itemID]; ok {
+		return &it
+	}
+	return nil
+}
+
+var errItemConfig = errors.New("invalid op-ref item")
+
+// indexItems fails closed on any op-ref item that is not an ID-only ref, or
+// that shares a (vault, item) pair with another; config.Load rejects both,
+// so this only catches hand-built values.
+func indexItems(items config.Items) (itemIndex, error) {
 	names := make([]string, 0, len(items.Items))
 	for n := range items.Items {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	idx := itemIndex{}
 	for _, n := range names {
 		it := items.Items[n]
 		if it.Kind != "op-ref" {
 			continue
 		}
-		cfgRef, err := manifest.ParseRef(it.Ref)
-		if err != nil {
-			continue
+		r, err := manifest.ParseRef(it.Ref)
+		if err != nil || !r.IsIDOnly() {
+			return nil, errItemConfig
 		}
-		if cfgRef == ref || cfgRef.Covers(ref) {
-			if it.Name == "" {
-				it.Name = n
-			}
-			return &it
+		if _, dup := idx[r.Vault][r.Item]; dup {
+			return nil, errItemConfig
 		}
+		if idx[r.Vault] == nil {
+			idx[r.Vault] = map[string]config.Item{}
+		}
+		it.Name = n
+		idx[r.Vault][r.Item] = it
 	}
-	return nil
+	return idx, nil
 }
 
 func projectListed(item config.Item, root string) bool {
 	for _, p := range item.Projects {
-		if p == wildcardProjects || p == root {
+		if p == wildcard || p == root {
 			return true
 		}
 	}
@@ -288,27 +363,35 @@ func inManifest(p *manifest.Project, ref manifest.Ref) bool {
 	return false
 }
 
-type resolveErr struct{ word, detail string }
-
-func (e *resolveErr) decision() Decision { return refuse(e.word, e.detail) }
-
-func resolve(v Vaults, ref manifest.Ref, account string) (opcli.TokenKey, *resolveErr) {
-	if ref.IsIDOnly() {
-		tok, ok := v.ByID(ref.Vault)
-		if !ok {
-			return opcli.TokenKey{}, &resolveErr{WordNotFound, "vault not found"}
-		}
-		return tok, nil
+// resolve maps the ref's vault segment to a vault ID and token. A vault ID
+// is tried first; a ref that is not ID-only may then fall back to the name.
+func resolve(v Vaults, ref manifest.Ref, account string) (resolved, *Decision) {
+	fail := func(word, detail string) (resolved, *Decision) {
+		d := refuse(word, detail)
+		return resolved{}, &d
 	}
-	tok, err := v.ByName(ref.Vault)
+	var vaultID string
+	tok, ok := v.ByID(ref.Vault)
 	switch {
-	case errors.Is(err, opcli.ErrAmbiguous):
-		return opcli.TokenKey{}, &resolveErr{WordAmbiguous, "vault name matches more than one account"}
-	case err != nil:
-		return opcli.TokenKey{}, &resolveErr{WordNotFound, "vault not found"}
+	case ok:
+		vaultID = ref.Vault
+	case ref.IsIDOnly():
+		return fail(WordNotFound, "vault not found")
+	default:
+		var err error
+		vaultID, tok, err = v.ByName(ref.Vault, account)
+		if errors.Is(err, opcli.ErrAmbiguous) {
+			return fail(WordAmbiguous, "vault name matches more than one account")
+		}
+		if err != nil {
+			return fail(WordNotFound, "vault not found")
+		}
 	}
 	if account != "" && tok.Account != account {
-		return opcli.TokenKey{}, &resolveErr{WordAmbiguous, "vault name does not resolve to the requested account"}
+		return fail(WordNotFound, "vault not found")
 	}
-	return tok, nil
+	return resolved{
+		vaultID: vaultID, tok: tok,
+		key: ref.String(), denyKey: vaultID + "/" + ref.Item,
+	}, nil
 }

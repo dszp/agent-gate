@@ -10,7 +10,7 @@ storage = "sealed"
 [item.example-vault-password]
 kind = "op-ref"
 label = "Example vault password"
-ref = "op://<sensitive-vault>/<item>/vault-pass"
+ref = "op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password"
 default = "4h"
 max = "12h"
 projects = ["/home/<owner>/workspace/<playbooks-repo>"]
@@ -18,7 +18,7 @@ projects = ["/home/<owner>/workspace/<playbooks-repo>"]
 [item.example-api-token]
 kind = "op-ref"
 label = "Example API token"
-ref = "op://<sensitive-vault>/<item>/credential"
+ref = "op://aaaaaaaaaaaaaaaaaaaaaaaaaa/cccccccccccccccccccccccccc/credential"
 mode = "budget"
 uses = 3
 default = "1h"

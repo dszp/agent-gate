@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/dszp/agent-gate/broker/internal/manifest"
 )
 
 type Origin struct{ Origin, RPID string }
@@ -187,6 +189,11 @@ func loadConfig(path string) (*Config, error) {
 	if r.ReasonMax != nil {
 		c.ReasonMax = *r.ReasonMax
 	}
+	for name, v := range map[string]int{"max_waiters": c.MaxWaiters, "notify_max": c.NotifyMax, "reason_max": c.ReasonMax} {
+		if v < 1 {
+			return nil, fmt.Errorf("%s must be at least 1", name)
+		}
+	}
 	var err error
 	if c.WaitMax, err = durOr("wait_max", r.WaitMax, 10*time.Minute); err != nil {
 		return nil, err
@@ -254,6 +261,26 @@ func loadItems(path string) (*Items, error) {
 		}
 		out.Items[name] = it
 	}
+	// Two op-ref items for one 1Password item would make classification
+	// ambiguous, so identity must be unique.
+	seen := map[[2]string]string{}
+	names := make([]string, 0, len(out.Items))
+	for n := range out.Items {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		it := out.Items[n]
+		if it.Kind != "op-ref" {
+			continue
+		}
+		r, _ := manifest.ParseRef(it.Ref) // validated in validateItem
+		id := [2]string{r.Vault, r.Item}
+		if other, dup := seen[id]; dup {
+			return nil, fmt.Errorf("item %q: same vault and item as %q", n, other)
+		}
+		seen[id] = n
+	}
 	for name, rp := range r.Preset {
 		for _, in := range rp.Items {
 			if _, ok := out.Items[in]; !ok {
@@ -271,6 +298,13 @@ func validateItem(it Item) error {
 	case "op-ref":
 		if it.Ref == "" {
 			return fmt.Errorf("kind op-ref needs ref")
+		}
+		r, err := manifest.ParseRef(it.Ref)
+		if err != nil {
+			return fmt.Errorf("ref: %w", err)
+		}
+		if !r.IsIDOnly() {
+			return fmt.Errorf("ref must name the vault and item by ID, not by name")
 		}
 	default:
 		return fmt.Errorf("unknown kind %q (want ssh-group or op-ref)", it.Kind)
