@@ -96,7 +96,8 @@ it behind a user boundary.
   the socket (`SO_PEERCRED`). The project is the manifest path the client
   sends, checked to exist and to be owned by the caller's UID. An agent that
   wants project B's secrets can claim to be project B. The log records every
-  claim with the PID and its working directory as read by opgate; per-project
+  claim with the PID (from the socket) and the client-supplied path and
+  working directory, which are labels, not evidence; per-project
   scoping limits accidents and confused agents, and anything that must hold
   against a hostile agent goes in the sensitive tier, where every unlock is a
   fresh owner decision.
@@ -163,7 +164,7 @@ The owner chose Go.
   `tsnet` state, audit log).
 - A systemd system unit `opgate.service`, `User=opgate`, with sandboxing
   (`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true`,
-  `PrivateTmp`, `ReadWritePaths=/var/lib/opgate /run/opgate`,
+  `PrivateTmp`, `ReadWritePaths=/var/lib/opgate /run/opgate /var/log/opgate`,
   `CapabilityBoundingSet=` empty, `MemoryDenyWriteExecute` if `op` tolerates
   it, `LockPersonality`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
   AF_NETLINK`). `ProtectHome=true` matters: opgate must not even read the
@@ -285,9 +286,14 @@ a breach; it is logged.
     is to be confirmed in the first build step; if it does not, opgate
     resolves the field ID itself from `op item get --format json`.
 - **Project identity:** the canonical absolute path of the repo root (the
-  directory containing `.agents/`). The client sends it; opgate checks that
-  the manifest exists and is owned by the caller's UID, reads it itself, and
-  records the path and the caller's PID and cwd in the log. Renaming a project
+  directory containing `.agents/`). opgate runs with `ProtectHome=true` and
+  a different UID, so it cannot open files under `/home` or read the
+  caller's `/proc/<pid>/cwd`. The client therefore opens the manifest itself
+  and passes the open file descriptor over the socket (`SCM_RIGHTS`) with the
+  path as a label. opgate `fstat`s the descriptor (regular file, owned by the
+  caller's UID, not group- or world-writable) and reads from it. The path and
+  cwd are recorded as client-supplied labels; PID and UID come from the
+  socket, and the command line from `/proc/<pid>/cmdline`. Renaming a project
   directory means its approvals don't apply until re-approved (acceptable;
   the log shows why a ref was refused).
 - **Approval list:** `/var/lib/opgate/approvals.json`, written only by
@@ -376,7 +382,18 @@ Removing an item locks it.
 
 - Served by opgate over HTTPS on its own `tsnet` node, for example
   `https://opgate.<tailnet>.ts.net`, with the certificate `tsnet` obtains.
-  Tailnet ACLs restrict who can reach that node to the owner's devices.
+  Two layers decide which devices can even see the page (and so the pending
+  requests and the agents' reasons):
+  - **Tailnet policy:** `tag:opgate` gets one grant, `tcp:443` from a
+    `hosts` alias or device list naming only the owner's chosen devices (or
+    a custom posture attribute such as `custom:opgateApprover` set on those
+    devices through the Tailscale API). Personal devices are not tagged.
+  - **opgate itself:** every HTTP request is checked with tsnet's `WhoIs`
+    on the remote address; the node's stable ID must be in
+    `allowed_nodes` in `opgate.toml`, otherwise 403 and an audit event.
+    This keeps the page closed even if the tailnet policy is later loosened.
+  The passkey still decides every approval; these layers only control who
+  can view.
 - Works on phone and desktop, standalone home-screen app included
   (`manifest.webmanifest`, an icon, `display: standalone`). Static assets are
   embedded in the binary.
@@ -535,12 +552,13 @@ small hand-written verifier matching the test page, the builder's call.
 
 ### Audit log
 
-- `/var/lib/opgate/audit.jsonl`, appended by opgate only; directory 0750
+- `/var/log/opgate/audit.jsonl` (added to `ReadWritePaths`), appended by
+  opgate only; directory 0750
   `opgate:opgate-clients`, file 0640, so the owner's user can read but not
   write or delete it.
 - One line per event: time, event type, tier or item, project, ref, reason,
-  caller UID/PID/cwd/command line (read by opgate from `/proc` at request
-  time), passkey id and label for approvals, result (served, refused + word),
+  caller UID and PID (from the socket), command line (from
+  `/proc/<pid>/cmdline`), client-supplied cwd and project path (labels), passkey id and label for approvals, result (served, refused + word),
   duration for unlocks. Never a secret value.
 - Events: unlock, lock, expiry, approve, revoke, dismiss, served, refused,
   ssh-sign, config-reload, passkey-add/remove, key-generate, startup/shutdown,
@@ -603,6 +621,83 @@ them.
   `ansible vault password` plus the parent's command line, and is otherwise
   an ordinary client.
 
+## Changes from the second review (2026-11-29)
+
+An independent review found the problems below. Where this section and an
+earlier section disagree, this section wins.
+
+1. **Installs are bound to a commit, built by root.** The agent supplies the
+   commit, subject and binary, so approving a hash it also supplied proves
+   nothing. Instead `opgate-admin install <commit>` fetches that commit by
+   hash into a root-owned clone (`/var/lib/opgate-build/agent-gate`, from
+   the owner's working copy or the public remote; the hash makes the source
+   irrelevant), reads the subject and diff stat from root's own copy, and
+   builds with a root-owned Go toolchain (`/usr/local/go`, pinned version)
+   using `-trimpath`. The one-time approval shows the commit hash, the
+   subject and the diff stat as read by root, and the built SHA-256. The
+   binary installed is the one root built. No agent-written file is ever
+   copied into place.
+2. **Every admin verb except `status` needs a page approval once opgate
+   runs.** That includes `enroll-code`, which is refused outright while any
+   passkey is registered unless approved. `ssh-import` reads only from
+   stdin, never a caller-chosen path. The forwarded Mac SSH agent is the
+   bootstrap path only; break-glass is a separate root login (VM console or
+   a key that is not in the forwarded agent). The owner sets 1Password's
+   SSH agent to ask for approval on every use (no remembered approvals) for
+   the admin key.
+3. **The manifest is read through a passed file descriptor** (fixed inline
+   under Project gate): `ProtectHome=true` and a different UID mean opgate
+   cannot open the manifest path or read the caller's cwd.
+4. **One-time grants are bound to the request that asked.** Creating a
+   pending request returns a random request secret to the requesting client
+   only. A one-time grant is redeemable only with that secret, and is
+   delivered on the held-open `--wait` connection when there is one.
+   Another process of the same user cannot redeem it. `install` grants are
+   consumed atomically inside `opgate-admin` (via the admin socket).
+5. **Sensitive unlocks are host-wide; the doc now says so.** While an item is
+   unlocked, any agent on the host can use it, and an item's `projects` list
+   is a filter against mistakes, not a control (the project is claimed).
+   Items gain an optional `mode`: `window` (default; as before), `budget`
+   (`uses = N` reads or signatures, then it locks), and `per-use` (every read
+   or signature is a one-time approval bound to its request). Defaults in the
+   example config: SSH groups `window`, 4h; Vultr token `per-use`.
+6. **What must work while locked is not sealed under PRF.** The Pushover
+   application token is sealed under a separate, permanent machine key,
+   since it is low value and notifications must work while locked. Vault
+   names, the vault → account map and ID → display-name lookups are a
+   non-secret cache in `/var/lib/opgate/state/names.json`, refreshed at each
+   arm or open; a ref not in the cache shows "name unresolved until armed".
+   The service-account tokens remain the only things that need an unlock.
+7. **Limits on what agents can put in front of the owner.** Global limits:
+   at most 10 notifications per 10 minutes and 3 concurrent waiting clients
+   (excess waits fail at once as `not_approved`). Deny sets a 30-minute
+   cooldown per (project, ref) during which requests are refused without
+   notifying. Reasons are limited to 300 characters and shown escaped. On
+   the page nothing is pre-ticked except the single request a `/r/<id>` link
+   points to; a URL never pre-ticks an unlock. Sensitive requests are listed
+   first and styled distinctly, and the confirmation before Face ID groups
+   the payload by kind with sensitive items first.
+8. **The approval passkey must not be extractable through paths agents can
+   reach.** The owner's Mac `op` proxy is reachable by agents (a known
+   exception). Before building, test whether `op item get <passkey item>
+   --format json --reveal` returns private key material. If it does, the
+   approval passkey moves to a credential agents cannot reach that way (an
+   iCloud Keychain passkey, which also supports PRF on iOS 18+ and macOS 15+,
+   or a vault the proxy's account cannot read), and the spec records which.
+   The relying-party ID is the full opgate hostname
+   (`opgate.<tailnet>.ts.net`), never the tailnet domain.
+9. **Audit log moves to `/var/log/opgate/`** (fixed inline under Audit log),
+   so `/var/lib/opgate` stays 0700.
+10. **Configuration changes go through an approval, and the page is not the
+    only unlock path in phase 1.** `opgate-admin config <file>` (stdin)
+    stages a new `opgate.toml` or `items.toml`; the page shows the diff as a
+    one-time approval, and only then is it written and reloaded. A plain
+    SIGHUP reloads the file already in `/etc/opgate`, which root alone can
+    write. The old agent-gate gates stay installed and usable until the page
+    has survived a certificate renewal, a Tailscale outage and a restart.
+    They are the phase-1 fallback when the page is unreachable. No second
+    approval channel (such as an SSH unlock) is added in phase 1.
+
 ## Phase 2 (designed for now, built later)
 
 - **Cloudflare tokens.** A token-minting Cloudflare token (permission to
@@ -622,6 +717,35 @@ them.
 - **Log shipping** to journald/syslog and R2.
 - **Unlock over SSH** (`ForceCommand` to an `opgate` login) as a fallback if
   the page is unreachable. Not needed while the page works from both devices.
+
+## Future option: Cloudflare Tunnel with Access (not built now)
+
+Keep the listener pluggable so the page can also be served through a
+Cloudflare Tunnel with Cloudflare Access in front, for owners who do not use
+Tailscale and to give a future iOS app a public associated domain.
+
+- A `Listener` implementation `CFTunnel` alongside `TSNet` and `Local`. opgate
+  serves on a Unix socket owned by `opgate`; `cloudflared`, running as
+  `opgate` (or a dedicated user in the same group), points its ingress at
+  `unix:/run/opgate/web.sock`. Never a loopback TCP port, which the owner's
+  user could reach or squat.
+- The tunnel token is sealed in opgate and only ever used by opgate's
+  `cloudflared`. Anyone holding a tunnel token can run another connector for
+  the same tunnel and receive part of its traffic, so an agent-readable
+  token would let an agent serve the page.
+- Origin and relying-party ID become the public hostname (for example
+  `approve.example.com`); a passkey registered for the tailnet hostname does
+  not work there, so each origin has its own registered passkeys. opgate
+  must accept a configured list of origins, each with its own RP ID.
+- Access adds an identity check in front (owner's IdP, device posture). The
+  passkey is still the approval; Access is an outer gate.
+- `/.well-known/apple-app-site-association` is served publicly (an Access
+  bypass for that path only) so the phase-3 app can use the owner's passkey
+  through associated domains.
+- The sensitive-credentials rule extends to Cloudflare: any credential that
+  can edit the zone, the tunnel or the Access application (including the
+  owner's wrangler OAuth login) must be out of agents' reach before this
+  listener is trusted, for the same reason as the Tailscale admin key.
 
 ## Phase 3 (only if the web flow proves annoying)
 
