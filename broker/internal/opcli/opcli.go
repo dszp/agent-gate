@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	defaultBin  = "op"
+	defaultBin  = "/usr/bin/op"
 	defaultHome = "/var/lib/opgate/ophome"
 	maxErrLen   = 300
 	// waitDelay bounds how long Run waits for output pipes to close after the
@@ -32,14 +33,15 @@ const (
 
 // Runner invokes the op binary. The zero value is usable.
 type Runner struct {
-	Bin     string        // path to op; default "op"
+	Bin     string        // absolute path to op; default /usr/bin/op
 	Timeout time.Duration // per-call cap; 0 means the context alone governs
 	Home    string        // HOME for the child; default /var/lib/opgate/ophome
 
-	// ExtraEnv is appended to the child environment. Test-only: it lets the
-	// fake op receive FAKE_OP_* settings despite the otherwise empty env. The
-	// daemon never sets it.
-	ExtraEnv []string
+	// extraEnv is test-only (unexported, so the daemon cannot set it): it lets
+	// the fake op receive FAKE_OP_* settings despite the otherwise empty env.
+	// Entries not named FAKE_OP_* are dropped, and the fixed variables are
+	// placed after the extras so they always win.
+	extraEnv []string
 }
 
 var tokenRe = regexp.MustCompile(`ops_[A-Za-z0-9_\-.=+/]+`)
@@ -72,15 +74,21 @@ func (r Runner) env(token []byte) []string {
 	if home == "" {
 		home = defaultHome
 	}
-	env := []string{
+	var env []string
+	for _, e := range r.extraEnv {
+		if strings.HasPrefix(e, "FAKE_OP_") {
+			env = append(env, e)
+		}
+	}
+	env = append(env, []string{
 		"OP_SERVICE_ACCOUNT_TOKEN=" + string(token),
 		"PATH=/usr/bin:/bin",
 		"HOME=" + home,
 		"OP_CACHE=false",
 		"OP_BIOMETRIC_UNLOCK_ENABLED=false",
 		"LANG=C.UTF-8",
-	}
-	return append(env, r.ExtraEnv...)
+	}...)
+	return env
 }
 
 // Run executes op with args and returns stdout. The token is passed only
@@ -98,6 +106,9 @@ func (r Runner) Run(ctx context.Context, token []byte, args []string, stdin []by
 	bin := r.Bin
 	if bin == "" {
 		bin = defaultBin
+	}
+	if !filepath.IsAbs(bin) {
+		return nil, errors.New("op: binary path must be absolute")
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = r.env(token)
@@ -156,8 +167,21 @@ type itemDoc struct {
 	} `json:"fields"`
 }
 
+// checkSegments rejects ref segments that op could parse as flags.
+func checkSegments(segs ...string) error {
+	for _, s := range segs {
+		if strings.HasPrefix(s, "-") {
+			return errors.New("op: reference segment may not start with '-'")
+		}
+	}
+	return nil
+}
+
 func (r Runner) getItem(ctx context.Context, token []byte, item, vault string) (*itemDoc, error) {
-	out, err := r.Run(ctx, token, []string{"item", "get", item, "--vault", vault, "--format", "json"}, nil)
+	if err := checkSegments(item, vault); err != nil {
+		return nil, err
+	}
+	out, err := r.Run(ctx, token, []string{"item", "get", item, "--vault=" + vault, "--format", "json"}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +238,9 @@ func (d *itemDoc) findField(section, name string) (id, secID, label string, err 
 // Describe returns display names for an approval page: the vault name, the
 // item title and the field label. It never returns field values.
 func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (vault, item, field string, err error) {
+	if err := checkSegments(ref.Vault, ref.Item, ref.Section, ref.Field); err != nil {
+		return "", "", "", err
+	}
 	d, err := r.getItem(ctx, token, ref.Item, ref.Vault)
 	if err != nil {
 		return "", "", "", err
@@ -234,6 +261,9 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (string, error) {
 	ref, err := manifest.ParseRef(nameRef)
 	if err != nil {
+		return "", err
+	}
+	if err := checkSegments(ref.Vault, ref.Item, ref.Section, ref.Field); err != nil {
 		return "", err
 	}
 	d, err := r.getItem(ctx, token, ref.Item, ref.Vault)

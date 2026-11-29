@@ -33,7 +33,7 @@ func newFixture(t *testing.T) *fixture {
 		Bin:     bin,
 		Timeout: 5 * time.Second,
 		Home:    filepath.Join(dir, "ophome"),
-		ExtraEnv: []string{
+		extraEnv: []string{
 			"FAKE_OP_LOG=" + f.log,
 			"FAKE_OP_DIR=" + dir,
 		},
@@ -140,7 +140,7 @@ func TestScrubTokenInError(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
-			f.r.ExtraEnv = append(f.r.ExtraEnv, "FAKE_OP_STDERR="+tc.stderr)
+			f.r.extraEnv = append(f.r.extraEnv, "FAKE_OP_STDERR="+tc.stderr)
 			_, err := f.r.Run(context.Background(), []byte(tc.token), []string{"vault", "list"}, nil)
 			if err == nil {
 				t.Fatal("expected error")
@@ -166,7 +166,7 @@ func TestScrubTokenInError(t *testing.T) {
 
 func TestErrorTruncated(t *testing.T) {
 	f := newFixture(t)
-	f.r.ExtraEnv = append(f.r.ExtraEnv, "FAKE_OP_STDERR="+strings.Repeat("x", 2000))
+	f.r.extraEnv = append(f.r.extraEnv, "FAKE_OP_STDERR="+strings.Repeat("x", 2000))
 	_, err := f.r.Run(context.Background(), []byte("ops_abcdefgh1234"), []string{"vault", "list"}, nil)
 	if err == nil {
 		t.Fatal("expected error")
@@ -236,7 +236,7 @@ func TestDiscoverAndRoute(t *testing.T) {
 
 func TestDiscoverErrorNamesTokenKeyNotToken(t *testing.T) {
 	f := newFixture(t)
-	f.r.ExtraEnv = append(f.r.ExtraEnv, "FAKE_OP_STDERR=boom")
+	f.r.extraEnv = append(f.r.extraEnv, "FAKE_OP_STDERR=boom")
 	_, err := Discover(context.Background(), f.r, map[TokenKey][]byte{{"acme", "ro"}: []byte("ops_secretvalue1234")})
 	if err == nil || !strings.Contains(err.Error(), "acme") || strings.Contains(err.Error(), "ops_") {
 		t.Errorf("err = %v", err)
@@ -246,7 +246,7 @@ func TestDiscoverErrorNamesTokenKeyNotToken(t *testing.T) {
 func TestTimeout(t *testing.T) {
 	f := newFixture(t)
 	f.r.Timeout = 300 * time.Millisecond
-	f.r.ExtraEnv = append(f.r.ExtraEnv, "FAKE_OP_SLEEP=30")
+	f.r.extraEnv = append(f.r.extraEnv, "FAKE_OP_SLEEP=30")
 	start := time.Now()
 	_, err := f.r.Run(context.Background(), []byte("ops_abcdefgh1234"), []string{"vault", "list"}, nil)
 	el := time.Since(start)
@@ -263,7 +263,7 @@ func TestTimeout(t *testing.T) {
 func TestContextShorterThanTimeout(t *testing.T) {
 	f := newFixture(t)
 	f.r.Timeout = time.Minute
-	f.r.ExtraEnv = append(f.r.ExtraEnv, "FAKE_OP_SLEEP=30")
+	f.r.extraEnv = append(f.r.extraEnv, "FAKE_OP_SLEEP=30")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -318,7 +318,7 @@ func TestToIDRef(t *testing.T) {
 			t.Errorf("error leaks value: %v", err)
 		}
 	}
-	if !strings.Contains(f.logText(), "ARGV [item] [get] [Example Service] [--vault] [Example Vault] [--format] [json]") {
+	if !strings.Contains(f.logText(), "ARGV [item] [get] [Example Service] [--vault=Example Vault] [--format] [json]") {
 		t.Errorf("unexpected argv:\n%s", f.logText())
 	}
 }
@@ -336,7 +336,7 @@ func TestDescribeReturnsLabelsOnly(t *testing.T) {
 	if vault != "Example Vault" || item != "Example Service" || field != "token" {
 		t.Errorf("got %q %q %q", vault, item, field)
 	}
-	if !strings.Contains(f.logText(), "ARGV [item] [get] [item-id-1] [--vault] [v-1] [--format] [json]") {
+	if !strings.Contains(f.logText(), "ARGV [item] [get] [item-id-1] [--vault=v-1] [--format] [json]") {
 		t.Errorf("unexpected argv:\n%s", f.logText())
 	}
 	for _, s := range []string{vault, item, field} {
@@ -375,5 +375,64 @@ func TestRead(t *testing.T) {
 	}
 	if _, err := f.r.Read(context.Background(), []byte("ops_abcdefgh1234"), "--help"); err == nil {
 		t.Error("non op:// ref accepted")
+	}
+}
+
+func TestExtraEnvCannotOverrideFixed(t *testing.T) {
+	f := newFixture(t)
+	f.put("vault-list.json", `[]`)
+	f.r.extraEnv = append(f.r.extraEnv,
+		"OP_SERVICE_ACCOUNT_TOKEN=ops_attackerattacker", "PATH=/tmp/evil", "HOME=/tmp/evil",
+		"LD_PRELOAD=/tmp/evil.so")
+	token := "ops_realtokenrealtoken"
+	if _, err := f.r.Run(context.Background(), []byte(token), []string{"vault", "list"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	log := f.logText()
+	for _, bad := range []string{"ops_attacker", "/tmp/evil", "LD_PRELOAD"} {
+		if strings.Contains(log, bad) {
+			t.Errorf("%q reached child:\n%s", bad, log)
+		}
+	}
+	if !strings.Contains(log, "TOKEN_VALUE="+token+"\n") || !strings.Contains(log, "PATH=/usr/bin:/bin\n") {
+		t.Errorf("fixed env not authoritative:\n%s", log)
+	}
+}
+
+func TestBinMustBeAbsolute(t *testing.T) {
+	f := newFixture(t)
+	f.r.Bin = "fake-op"
+	if _, err := f.r.Run(context.Background(), []byte("ops_abcdefgh1234"), []string{"vault", "list"}, nil); err == nil {
+		t.Error("relative Bin accepted")
+	}
+	if f.logText() != "" {
+		t.Error("relative Bin was executed")
+	}
+	if defaultBin != "/usr/bin/op" {
+		t.Errorf("defaultBin = %q", defaultBin)
+	}
+}
+
+func TestFlagLikeSegmentsRejected(t *testing.T) {
+	f := newFixture(t)
+	f.put("item-get.--reveal.json", itemJSON)
+	tok := []byte("ops_abcdefgh1234")
+	ctx := context.Background()
+	for _, in := range []string{
+		"op://V/--reveal", "op://--vault/item", "op://V/item/--reveal", "op://V/item/-s/field", "op://V/item/-f",
+	} {
+		if _, err := f.r.ToIDRef(ctx, tok, in); err == nil {
+			t.Errorf("ToIDRef(%q) accepted", in)
+		}
+		ref, perr := manifest.ParseRef(in)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if _, _, _, err := f.r.Describe(ctx, tok, ref); err == nil {
+			t.Errorf("Describe(%q) accepted", in)
+		}
+	}
+	if f.logText() != "" {
+		t.Errorf("op was executed:\n%s", f.logText())
 	}
 }
