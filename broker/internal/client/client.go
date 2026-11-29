@@ -8,7 +8,8 @@ package client
 
 import (
 	"bufio"
-	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -38,8 +40,16 @@ const (
 // A variable so tests can shorten it.
 var baseDeadline = 30 * time.Second
 
+// onceBudget is how long the client holds a --once connection that has no
+// explicit --wait: the server's wait_max (default 10m) plus the base budget.
+const onceBudget = 10 * time.Minute
+
 // deadlineFor is the client's overall deadline for a request that may wait.
+// rpc.WaitServerMax means "as long as the server waits".
 func deadlineFor(wait time.Duration) time.Duration {
+	if wait == rpc.WaitServerMax {
+		return baseDeadline + onceBudget
+	}
 	if wait < 0 {
 		wait = 0
 	}
@@ -69,7 +79,6 @@ func Main(args []string) int {
 type opts struct {
 	wait    time.Duration
 	once    bool
-	request string
 	account string
 }
 
@@ -83,19 +92,14 @@ func fail(word, format string, a ...any) *failure {
 	return &failure{word, fmt.Sprintf(format, a...)}
 }
 
-type session struct {
-	Env
-	// secrets maps queued request IDs to their redemption secrets. It lives
-	// only in this process: never written to disk, never printed.
-	secrets map[string]string
-}
+type session struct{ Env }
 
 // Run executes one client invocation and returns the process exit status.
 func Run(args []string, e Env) int {
 	if e.Exec == nil {
 		e.Exec = syscall.Exec
 	}
-	s := &session{Env: e, secrets: map[string]string{}}
+	s := &session{Env: e}
 	if err := s.dispatch(args); err != nil {
 		var x exitStatus
 		if errors.As(err, &x) {
@@ -135,7 +139,6 @@ func (s *session) flagSet(name string, o *opts) *flag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.DurationVar(&o.wait, "wait", 0, "")
 	fs.BoolVar(&o.once, "once", false, "")
-	fs.StringVar(&o.request, "request", "", "")
 	fs.StringVar(&o.account, "account", "", "")
 	return fs
 }
@@ -268,21 +271,31 @@ func (s *session) dispatch(args []string) error {
 		}
 		req.Env = refs
 		return s.simple(req, o, true, func(r rpc.Resp) error {
-			env := make([]string, 0, len(s.Environ)+len(plain)+len(refs))
+			// execve does not dedupe and getenv takes the first match, so an
+			// inherited MYVAR would shadow the resolved secret: drop every
+			// inherited entry whose name is being set.
+			set := make(map[string]string, len(plain)+len(refs))
+			for k, v := range plain {
+				set[k] = v
+			}
+			for k := range refs { // only names the caller asked for
+				v, ok := r.Values[k]
+				if !ok {
+					return fail("internal", "daemon did not resolve %s", k)
+				}
+				set[k] = v
+			}
+			env := make([]string, 0, len(s.Environ)+len(set))
 			for _, kv := range s.Environ {
-				name, _, _ := strings.Cut(kv, "=")
-				if name == "OPGATE_REQUEST_SECRET" {
-					continue
+				if name, _, _ := strings.Cut(kv, "="); name != "" {
+					if _, shadowed := set[name]; shadowed {
+						continue
+					}
 				}
 				env = append(env, kv)
 			}
-			for k, v := range plain {
+			for k, v := range set {
 				env = append(env, k+"="+v)
-			}
-			for k := range refs { // only names the caller asked for
-				if v, ok := r.Values[k]; ok {
-					env = append(env, k+"="+v)
-				}
 			}
 			if err := s.Exec(path, pos, env); err != nil {
 				return fail("internal", "cannot exec %s: %v", pos[0], err)
@@ -295,14 +308,16 @@ func (s *session) dispatch(args []string) error {
 
 // simple runs one request and hands a successful response to onOK.
 func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Resp) error) error {
-	req.Wait, req.Once, req.RequestID, req.Account = o.wait, o.once, o.request, o.account
+	req.Wait, req.Once, req.Account = o.wait, o.once, o.account
+	if o.once && o.wait == 0 {
+		// A one-time grant is redeemed only on a held-open connection, so
+		// --once implies waiting for as long as the server allows.
+		req.Wait = rpc.WaitServerMax
+	}
 	req.CwdLabel = s.Cwd
 	req.Reason = s.Getenv("OPGATE_REASON")
 	if req.Reason == "" {
 		req.Reason = s.Getenv("SESAM_REASON")
-	}
-	if o.request != "" {
-		req.RequestSecret = s.Getenv("OPGATE_REQUEST_SECRET")
 	}
 
 	mf, root, err := s.openManifest(needProject)
@@ -318,15 +333,13 @@ func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Re
 	if err != nil {
 		return err
 	}
-	if resp.RequestID != "" && resp.RequestSecret != "" {
-		s.secrets[resp.RequestID] = resp.RequestSecret
-	}
 	if resp.OK {
 		return onOK(resp)
 	}
 	word := resp.Word
-	if resp.RequestID != "" && (word == "" || word == "not_approved") {
-		// Queued for approval; the secret is deliberately not shown.
+	if req.Wait == 0 && resp.RequestID != "" && (word == "" || word == "not_approved") {
+		// Queued without waiting. On a --wait connection not_approved is
+		// final and falls through to the ordinary failure line.
 		fmt.Fprintf(s.Stderr, "opgate: not_approved: queued as request %s; approve on the opgate page\n", clean(resp.RequestID))
 		return exitStatus(rpc.ExitCode("not_approved"))
 	}
@@ -420,21 +433,35 @@ func (s *session) printOut(r rpc.Resp) error {
 	return err
 }
 
-// writeOut sends v to path (mode 0600, symlinks refused) or to stdout.
+// writeOut sends v to path or to stdout. A file is written as a new 0600 temp
+// file in the same directory and renamed over path, so a pre-existing target
+// with looser permissions (or a symlink) never receives the secret.
 func (s *session) writeOut(v []byte, path string) error {
 	if path == "" {
 		_, err := s.Stdout.Write(v)
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fail("internal", "cannot write %s: %v", path, err)
+	}
+	tmp := filepath.Join(filepath.Dir(path), ".opgate-"+hex.EncodeToString(rnd[:])+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fail("internal", "cannot write %s: %v", path, err)
 	}
-	if _, err := io.Copy(f, bytes.NewReader(v)); err != nil {
-		f.Close()
-		return fail("internal", "cannot write %s: %v", path, err)
+	_, err = f.Write(v)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Close(); err != nil {
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
 		return fail("internal", "cannot write %s: %v", path, err)
 	}
 	return nil

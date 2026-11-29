@@ -7,7 +7,10 @@
 //     "N" with no fd (peer.SendNoFD);
 //  2. one JSON Req line (at most 64 KiB);
 //
-// and the server answers with one JSON Resp line, then closes.
+// and the server answers with one JSON Resp line, then closes. A request with
+// Wait != 0 holds the connection open until the final answer; the server
+// sends exactly one response. A client that closes the connection while
+// waiting cancels the handler's context.
 package rpc
 
 import (
@@ -16,32 +19,35 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/grants"
 )
 
+// WaitServerMax in Req.Wait asks the server to wait up to its own cap.
+const WaitServerMax time.Duration = -1
+
 // Req is a client request. Secrets travel only in the response; Env holds
 // op:// references to resolve, never values.
 type Req struct {
-	Op            string
-	Args          []string
-	ProjectLabel  string
-	CwdLabel      string
-	Reason        string
-	Account       string
-	Wait          time.Duration
-	Once          bool
-	RequestID     string // queued request to redeem with RequestSecret
-	RequestSecret string // one-time-grant redemption secret
-	Env           map[string]string
-	Stdin         []byte
+	Op           string
+	Args         []string
+	ProjectLabel string
+	CwdLabel     string
+	Reason       string
+	Account      string
+	// Wait is how long the server may hold the connection open for an
+	// approval. 0 means do not wait; WaitServerMax means "up to the server's
+	// configured wait_max" (the client sends it for --once).
+	Wait  time.Duration
+	Once  bool
+	Env   map[string]string
+	Stdin []byte
 }
 
 // Resp is the server's answer. Word is empty when OK.
 type Resp struct {
-	OK            bool
-	Word, Detail  string
-	Out           []byte
-	Values        map[string]string
-	Status        *grants.Status
-	RequestID     string // set when a request was queued
-	RequestSecret string // never printed by the client
+	OK           bool
+	Word, Detail string
+	Out          []byte
+	Values       map[string]string
+	Status       *grants.Status
+	RequestID    string // set when a request was queued (only when Wait was 0)
 }
 
 var exitCodes = map[string]int{

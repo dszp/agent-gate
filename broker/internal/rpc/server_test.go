@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ type fakeHandler struct {
 	fd *os.File
 }
 
-func (h *fakeHandler) Handle(ctx context.Context, c audit.Caller, r Req, m *os.File) Resp {
+func (h *fakeHandler) Handle(ctx context.Context, c audit.Caller, r Req, m *os.File) (Resp, func(bool)) {
 	if h.got != nil {
 		var b []byte
 		if m != nil {
@@ -42,7 +43,7 @@ func (h *fakeHandler) Handle(ctx context.Context, c audit.Caller, r Req, m *os.F
 			Deadline time.Time
 		}{r, b, m != nil, dl}
 	}
-	return Resp{OK: true, Out: []byte(strings.Repeat("u", 0) + itoa(c.UID) + ":" + c.Cwd)}
+	return Resp{OK: true, Out: []byte(itoa(c.UID) + ":" + c.Cwd)}, nil
 }
 
 func itoa(n int) string {
@@ -51,6 +52,17 @@ func itoa(n int) string {
 }
 
 func start(t *testing.T, h Handler) string {
+	t.Helper()
+	return startLim(t, h, Limits{})
+}
+
+func startLim(t *testing.T, h Handler, lim Limits) string {
+	t.Helper()
+	return startWith(t, h, lim, nil)
+}
+
+// startWith optionally wraps accept so tests can inject listener errors.
+func startWith(t *testing.T, h Handler, lim Limits, wrap func(func() (*net.UnixConn, error)) func() (*net.UnixConn, error)) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "rpc")
 	if err != nil {
@@ -64,7 +76,11 @@ func start(t *testing.T, h Handler) string {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, l, h) }()
+	accept := l.AcceptUnix
+	if wrap != nil {
+		accept = wrap(accept)
+	}
+	go func() { done <- serve(ctx, accept, l.Close, h, lim) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -155,8 +171,8 @@ func TestHandlerCtxDeadlineForWait(t *testing.T) {
 	b, _ := json.Marshal(Req{Op: "read", Wait: time.Minute})
 	c.Write(append(b, '\n'))
 	got := <-h.got
-	if d := time.Until(got.Deadline); d < 80*time.Second || d > 95*time.Second {
-		t.Fatalf("ctx deadline in %v, want ~Wait+30s", d)
+	if d := time.Until(got.Deadline); d < 78*time.Second || d > 86*time.Second {
+		t.Fatalf("ctx deadline in %v, want ~Wait+25s", d)
 	}
 	readResp(t, c)
 }
@@ -203,7 +219,9 @@ func TestSilentClientDropped(t *testing.T) {
 
 type panicHandler struct{}
 
-func (panicHandler) Handle(context.Context, audit.Caller, Req, *os.File) Resp { panic("boom") }
+func (panicHandler) Handle(context.Context, audit.Caller, Req, *os.File) (Resp, func(bool)) {
+	panic("boom")
+}
 
 func TestHandlerPanicIsInternal(t *testing.T) {
 	c := dial(t, start(t, panicHandler{}))
@@ -229,5 +247,189 @@ func TestExitCodes(t *testing.T) {
 		if got := ExitCode(w); got != 70 {
 			t.Errorf("ExitCode(%q) = %d, want 70", w, got)
 		}
+	}
+}
+
+func TestWaitSentinelResolvesToCap(t *testing.T) {
+	type got = struct {
+		Req      Req
+		Manifest []byte
+		HadFD    bool
+		Deadline time.Time
+	}
+	for _, tc := range []struct{ in, want time.Duration }{
+		{WaitServerMax, 2 * time.Minute}, {time.Hour, 2 * time.Minute}, {-5, 0}, {time.Second, time.Second},
+	} {
+		h := &fakeHandler{got: make(chan got, 1)}
+		c := dial(t, startLim(t, h, Limits{WaitMax: 2 * time.Minute}))
+		peer.SendNoFD(c)
+		b, _ := json.Marshal(Req{Op: "read", Wait: tc.in})
+		c.Write(append(b, '\n'))
+		g := <-h.got
+		if g.Req.Wait != tc.want {
+			t.Errorf("Wait %v resolved to %v, want %v", tc.in, g.Req.Wait, tc.want)
+		}
+		readResp(t, c)
+	}
+}
+
+// ctxHandler blocks until its context ends or release closes.
+type ctxHandler struct {
+	started   chan struct{}
+	release   chan struct{}
+	cancelled chan struct{}
+	commit    chan bool
+}
+
+func newCtxHandler() *ctxHandler {
+	return &ctxHandler{make(chan struct{}, 16), make(chan struct{}), make(chan struct{}), make(chan bool, 16)}
+}
+
+func (h *ctxHandler) Handle(ctx context.Context, _ audit.Caller, _ Req, _ *os.File) (Resp, func(bool)) {
+	h.started <- struct{}{}
+	select {
+	case <-ctx.Done():
+		close(h.cancelled)
+	case <-h.release:
+	}
+	return Resp{OK: true}, func(d bool) { h.commit <- d }
+}
+
+func sendWaitReq(t *testing.T, c *net.UnixConn) {
+	t.Helper()
+	peer.SendNoFD(c)
+	b, _ := json.Marshal(Req{Op: "read", Wait: time.Minute})
+	c.Write(append(b, '\n'))
+}
+
+func TestClientHangupCancelsHandler(t *testing.T) {
+	h := newCtxHandler()
+	c := dial(t, start(t, h))
+	sendWaitReq(t, c)
+	<-h.started
+	c.Close()
+	select {
+	case <-h.cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler ctx not cancelled after client hung up")
+	}
+	if d := <-h.commit; d {
+		t.Fatal("commit(true) after hangup")
+	}
+}
+
+func TestCommitFalseOnFailedWrite(t *testing.T) {
+	h := newCtxHandler()
+	c := dial(t, start(t, h))
+	sendWaitReq(t, c)
+	<-h.started
+	c.Close()
+	close(h.release)
+	select {
+	case d := <-h.commit:
+		if d {
+			t.Fatal("commit(true) though the client was gone")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("commit never called")
+	}
+}
+
+func TestCommitTrueOnDelivery(t *testing.T) {
+	h := newCtxHandler()
+	close(h.release)
+	c := dial(t, start(t, h))
+	sendWaitReq(t, c)
+	readResp(t, c)
+	if d := <-h.commit; !d {
+		t.Fatal("commit(false) after a successful write")
+	}
+}
+
+func TestAcceptErrorsAreRetried(t *testing.T) {
+	fails := 3
+	wrap := func(real func() (*net.UnixConn, error)) func() (*net.UnixConn, error) {
+		return func() (*net.UnixConn, error) {
+			if fails > 0 {
+				fails--
+				return nil, &net.OpError{Op: "accept", Err: syscall.EMFILE}
+			}
+			return real()
+		}
+	}
+	c := dial(t, startWith(t, &fakeHandler{}, Limits{}, wrap))
+	peer.SendNoFD(c)
+	c.Write([]byte(`{"Op":"whoami"}` + "\n"))
+	if r := readResp(t, c); !r.OK {
+		t.Fatalf("resp = %+v", r)
+	}
+	if fails != 0 {
+		t.Fatalf("injected failures left: %d", fails)
+	}
+}
+
+func TestConnectionCaps(t *testing.T) {
+	for name, lim := range map[string]Limits{
+		"global":  {MaxConns: 1, MaxPerUID: 10},
+		"per-uid": {MaxConns: 10, MaxPerUID: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCtxHandler()
+			sock := startLim(t, h, lim)
+			c1 := dial(t, sock)
+			sendWaitReq(t, c1)
+			<-h.started
+			c2 := dial(t, sock)
+			peer.SendNoFD(c2)
+			r := readResp(t, c2)
+			if r.OK || r.Word != "unavailable" || r.Detail != "too many connections" {
+				t.Fatalf("resp = %+v", r)
+			}
+			// Freeing the slot lets a new client in.
+			close(h.release)
+			readResp(t, c1)
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				c3 := dial(t, sock)
+				peer.SendNoFD(c3)
+				c3.Write([]byte(`{"Op":"whoami"}` + "\n"))
+				if r := readResp(t, c3); r.OK || r.Detail != "too many connections" {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("slot never freed")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestStuckManifestFstatBounded(t *testing.T) {
+	oldA, oldS := admitTimeout, statFD
+	admitTimeout = 100 * time.Millisecond
+	block := make(chan struct{})
+	statFD = func(*os.File) error { <-block; return nil }
+	defer func() { admitTimeout, statFD = oldA, oldS; close(block) }()
+
+	h := &fakeHandler{got: make(chan struct {
+		Req      Req
+		Manifest []byte
+		HadFD    bool
+		Deadline time.Time
+	}, 1)}
+	c := dial(t, start(t, h))
+	f, _ := os.Open("/dev/null")
+	defer f.Close()
+	peer.SendFD(c, f)
+	c.Write([]byte(`{"Op":"read"}` + "\n"))
+	r := readResp(t, c)
+	if r.OK || r.Word != "unsupported" || r.Detail != "manifest unreadable" {
+		t.Fatalf("resp = %+v", r)
+	}
+	select {
+	case <-h.got:
+		t.Fatal("handler ran despite stuck fd")
+	default:
 	}
 }

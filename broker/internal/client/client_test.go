@@ -24,7 +24,7 @@ type recordHandler struct {
 	resp  rpc.Resp
 }
 
-func (h *recordHandler) Handle(_ context.Context, _ audit.Caller, r rpc.Req, m *os.File) rpc.Resp {
+func (h *recordHandler) Handle(_ context.Context, _ audit.Caller, r rpc.Req, m *os.File) (rpc.Resp, func(bool)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.reqs = append(h.reqs, r)
@@ -34,7 +34,7 @@ func (h *recordHandler) Handle(_ context.Context, _ audit.Caller, r rpc.Req, m *
 		n, _ := m.ReadAt(b, 0)
 		h.fd = b[:n]
 	}
-	return h.resp
+	return h.resp, nil
 }
 
 func (h *recordHandler) last() rpc.Req {
@@ -62,7 +62,7 @@ func serve(t *testing.T, h rpc.Handler) string {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { rpc.Serve(ctx, l, h); close(done) }()
+	go func() { rpc.Serve(ctx, l, h, rpc.Limits{}); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 	return sock
 }
@@ -188,23 +188,10 @@ func TestErrorWordsMapToExitCodes(t *testing.T) {
 }
 
 func TestQueuedRequest(t *testing.T) {
-	h := &recordHandler{resp: rpc.Resp{Word: "not_approved", RequestID: "r-1", RequestSecret: "TOPSECRET"}}
+	h := &recordHandler{resp: rpc.Resp{Word: "not_approved", RequestID: "r-1"}}
 	r := do(t, serve(t, h), t.TempDir(), nil, "", "read", "op://v/i/f")
 	if r.code != 77 || r.err != "opgate: not_approved: queued as request r-1; approve on the opgate page\n" {
 		t.Fatalf("got %+v", r)
-	}
-	if strings.Contains(r.err+r.stdout, "TOPSECRET") {
-		t.Fatal("request secret printed")
-	}
-}
-
-func TestRedeemSendsSecretFromEnv(t *testing.T) {
-	h := &recordHandler{resp: rpc.Resp{OK: true, Out: []byte("v")}}
-	sock := serve(t, h)
-	do(t, sock, t.TempDir(), map[string]string{"OPGATE_REQUEST_SECRET": "sek"}, "", "read", "--once", "--request", "r-1", "op://v/i/f")
-	q := h.last()
-	if q.RequestID != "r-1" || q.RequestSecret != "sek" || !q.Once {
-		t.Fatalf("req = %+v", q)
 	}
 }
 
@@ -288,7 +275,7 @@ func TestRunSetsEnv(t *testing.T) {
 	envf := filepath.Join(dir, "e.env")
 	os.WriteFile(envf, []byte("MYVAR=op://v/i/f\nPLAIN=ok\n"), 0o600)
 	cmd := exec.Command(os.Args[0], "-test.run=TestHelperRun", "--", "run", "--env-file", envf, "--", "sh", "-c", `echo "$MYVAR $PLAIN"`)
-	cmd.Env = append(os.Environ(), "GO_WANT_HELPER=1", "OPGATE_SOCKET="+sock, "OPGATE_REQUEST_SECRET=zzz")
+	cmd.Env = append(os.Environ(), "GO_WANT_HELPER=1", "OPGATE_SOCKET="+sock)
 	cmd.Dir = dir
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -300,18 +287,6 @@ func TestRunSetsEnv(t *testing.T) {
 	}
 	if q := h.last(); q.Op != "run" || q.Env["MYVAR"] != "op://v/i/f" || len(q.Env) != 1 {
 		t.Fatalf("req = %+v", q)
-	}
-}
-
-func TestRunDoesNotLeakRequestSecretToChild(t *testing.T) {
-	h := &recordHandler{resp: rpc.Resp{OK: true}}
-	sock := serve(t, h)
-	cmd := exec.Command(os.Args[0], "-test.run=TestHelperRun", "--", "run", "--", "sh", "-c", `echo "[$OPGATE_REQUEST_SECRET]"`)
-	cmd.Env = append(os.Environ(), "GO_WANT_HELPER=1", "OPGATE_SOCKET="+sock, "OPGATE_REQUEST_SECRET=zzz")
-	cmd.Dir = t.TempDir()
-	out, err := cmd.Output()
-	if err != nil || strings.TrimSpace(string(out)) != "[]" {
-		t.Fatalf("out=%q err=%v", out, err)
 	}
 }
 
@@ -330,3 +305,101 @@ func TestHelperRun(t *testing.T) {
 }
 
 var _ = audit.Caller{}
+
+func TestQueuedMessageOnlyWithoutWait(t *testing.T) {
+	h := &recordHandler{resp: rpc.Resp{Word: "not_approved", Detail: "no one approved", RequestID: "r-1"}}
+	r := do(t, serve(t, h), t.TempDir(), nil, "", "read", "--wait", "1s", "op://v/i/f")
+	if r.code != 77 || r.err != "opgate: not_approved: no one approved\n" {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestOnceImpliesWait(t *testing.T) {
+	h := &recordHandler{resp: rpc.Resp{OK: true}}
+	do(t, serve(t, h), t.TempDir(), nil, "", "read", "--once", "op://v/i/f")
+	if q := h.last(); !q.Once || q.Wait != 10*time.Minute { // sentinel resolved to the server default cap
+		t.Fatalf("req = %+v", q)
+	}
+	if d := deadlineFor(rpc.WaitServerMax); d != 10*time.Minute+30*time.Second {
+		t.Fatalf("deadline %v", d)
+	}
+	// An explicit --wait wins.
+	do(t, serve(t, h), t.TempDir(), nil, "", "read", "--once", "--wait", "5s", "op://v/i/f")
+	if q := h.last(); q.Wait != 5*time.Second {
+		t.Fatalf("req = %+v", q)
+	}
+}
+
+func TestRequestFlagGone(t *testing.T) {
+	if r := do(t, "/nonexistent", t.TempDir(), nil, "", "read", "--request", "x", "op://v/i/f"); r.code != 64 {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestInjectOutTightensExistingFile(t *testing.T) {
+	h := &recordHandler{resp: rpc.Resp{OK: true, Out: []byte("rendered")}}
+	sock := serve(t, h)
+	dir := t.TempDir()
+	out := filepath.Join(dir, "o.txt")
+	os.WriteFile(out, []byte("old"), 0o644)
+	os.Chmod(out, 0o644)
+	r := do(t, sock, dir, nil, "tpl", "inject", "-o", out)
+	if r.code != 0 {
+		t.Fatalf("got %+v", r)
+	}
+	st, _ := os.Stat(out)
+	b, _ := os.ReadFile(out)
+	if st.Mode().Perm() != 0o600 || string(b) != "rendered" {
+		t.Fatalf("mode %v content %q", st.Mode().Perm(), b)
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("temp file left behind: %v", ents)
+	}
+}
+
+func runInProc(t *testing.T, resp rpc.Resp, environ []string, args ...string) (code int, execEnv []string, execed bool) {
+	t.Helper()
+	sock := serve(t, &recordHandler{resp: resp})
+	dir := t.TempDir()
+	envf := filepath.Join(dir, "e.env")
+	os.WriteFile(envf, []byte("MYVAR=op://v/i/f\nPLAIN=new\n"), 0o600)
+	var out, errb bytes.Buffer
+	code = Run(append([]string{"run", "--env-file", envf, "--", "sh"}, args...), Env{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errb, Cwd: dir,
+		Getenv:  func(k string) string { return map[string]string{"OPGATE_SOCKET": sock}[k] },
+		Environ: environ,
+		Exec: func(_ string, _, envv []string) error {
+			execed, execEnv = true, envv
+			return nil
+		},
+	})
+	return
+}
+
+func TestRunDropsShadowingInheritedEnv(t *testing.T) {
+	code, env, execed := runInProc(t, rpc.Resp{OK: true, Values: map[string]string{"MYVAR": "new-secret"}},
+		[]string{"MYVAR=stale", "PLAIN=old", "KEEP=1", "PATH=/bin"})
+	if code != 0 || !execed {
+		t.Fatalf("code %d execed %v", code, execed)
+	}
+	count := map[string]int{}
+	vals := map[string]string{}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		count[k]++
+		vals[k] = v
+	}
+	for k, want := range map[string]string{"MYVAR": "new-secret", "PLAIN": "new", "KEEP": "1", "PATH": "/bin"} {
+		if count[k] != 1 || vals[k] != want {
+			t.Errorf("%s: %d entries, value %q, want one %q", k, count[k], vals[k], want)
+		}
+	}
+}
+
+func TestRunFailsWhenValueMissing(t *testing.T) {
+	code, _, execed := runInProc(t, rpc.Resp{OK: true, Values: map[string]string{}}, []string{"PATH=/bin"})
+	if code != 70 || execed {
+		t.Fatalf("code %d execed %v, want 70 and no exec", code, execed)
+	}
+}
