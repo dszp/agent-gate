@@ -13,7 +13,7 @@ const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/
 // The server already does this; doing it again here keeps the page safe if
 // a field is ever missed there.
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{Variation_Selector}�]|(?! )\p{Zs}/gu;
-const SHOW_MAX = 400; // server truncates at 300 source characters; markers add length
+const SHOW_MAX = 400;
 function show(s) {
   const t = String(s ?? '').replace(HIDDEN, (c) => `⟦U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}⟧`);
   const cps = [...t];
@@ -33,6 +33,14 @@ function el(tag, attrs, ...kids) {
     if (k === null || k === undefined || k === false) continue;
     n.append(k instanceof Node ? k : document.createTextNode(show(k)));
   }
+  return n;
+}
+
+// The server has already escaped and bounded these fields independently.
+function field(tag, className, text) {
+  if (!text) return null;
+  const n = el(tag, { class: className });
+  n.textContent = text;
   return n;
 }
 
@@ -157,9 +165,9 @@ function renderPending() {
     const card = el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
       el('label', { class: 'pick' }, box,
         el('div', { class: 'grow' },
-          el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, p.project),
-          el('div', {}, p.display),
-          el('code', {}, p.ref),
+          el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, field('span', null, p.project)),
+          field('div', 'display', p.display),
+          field('code', 'ref', p.ref),
           el('div', { class: 'reason' }, p.reason || '(no reason given)'),
           el('div', { class: 'meta' }, meta.join(' · ')))),
       el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => deny(p.id) }, 'Deny')));
@@ -301,6 +309,7 @@ function clearSelection() {
 
 // --- confirmation and passkey ---
 let pending = null; // { begin, resolve, reject }
+let passkeyOperations = 0;
 
 function showConfirm(b) {
   const list = $('confirm-list');
@@ -314,7 +323,7 @@ function showConfirm(b) {
       ul = el('ul', {});
       list.append(el('div', { class: l.sensitive ? 'group-sensitive' : '' }, el('h3', {}, k), ul));
     }
-    ul.append(el('li', {}, l.text));
+    ul.append(el('li', {}, field('div', 'title', l.project), field('div', 'display', l.display), field('code', 'ref', l.ref)));
   }
   $('confirm-exp').textContent = `This approval is valid ${until(b.expires)}.` + (b.prfSalt ? ' It unlocks sealed tokens.' : '');
   $('confirm').hidden = false;
@@ -355,6 +364,7 @@ $('confirm-cancel').addEventListener('click', () => {
 
 // run begins an approval for selection s, confirms it and signs it.
 async function run(s, okText) {
+  passkeyOperations++;
   try {
     notice('', '');
     const b = await api('/api/begin', s);
@@ -365,6 +375,7 @@ async function run(s, okText) {
     notice('bad', e.message || String(e));
     return false;
   } finally {
+    passkeyOperations--;
     refresh();
   }
 }
@@ -375,9 +386,13 @@ $('review').addEventListener('click', async () => {
   if (await run(s)) clearSelection();
 });
 
-function deny(id) {
-  sel.approve.delete(id);
-  run({ deny: [id] }, 'Denied.');
+async function deny(id) {
+  try {
+    await api('/api/deny', { ids: [id] });
+    sel.approve.delete(id);
+    notice('ok', 'Denied.');
+  } catch (e) { notice('bad', e.message); }
+  refresh();
 }
 
 async function lock(what) {
@@ -410,44 +425,98 @@ async function createCredential(rb, labelText) {
 }
 
 $('enroll-go').addEventListener('click', async () => {
+  passkeyOperations++;
   try {
     const rb = await api('/api/register/begin', { enrollCode: $('enroll-code').value.trim() });
     const res = await createCredential(rb, $('enroll-label').value.trim());
     notice('ok', res.registered ? 'Passkey registered.' : 'A passkey already exists; approve this one from the Passkeys section.');
   } catch (e) { notice('bad', e.message || String(e)); }
-  refresh();
+  finally { passkeyOperations--; refresh(); }
 });
 
 async function addPasskey(labelText) {
+  passkeyOperations++;
   try {
     const rb = await api('/api/register/begin', {});
     const res = await createCredential(rb, labelText.trim());
-    if (res.registered) { notice('ok', 'Passkey registered.'); refresh(); return; }
-    await run({ addPasskey: res.registration }, 'Passkey added.');
-  } catch (e) { notice('bad', e.message || String(e)); refresh(); }
+    if (!res.registered) {
+      await run({ addPasskey: res.registration }, 'Passkey added.');
+      return;
+    }
+    notice('ok', 'Passkey registered.');
+  } catch (e) { notice('bad', e.message || String(e)); }
+  finally { passkeyOperations--; }
+  refresh();
 }
 
 // --- loading ---
+const reload = $('reload');
+let activeRefresh = null;
 async function refresh() {
+  const request = activeRefresh = Symbol();
+  reload.disabled = true;
+  reload.textContent = 'Refreshing…';
   try {
-    S = await api('/api/state' + (linkID ? '?r=' + encodeURIComponent(linkID) : ''));
-  } catch (e) { notice('bad', e.message); return; }
-  if (firstLoad) {
-    firstLoad = false;
-    // Only the single row a /r/<id> link names starts ticked; nothing else.
-    for (const p of S.pending) if (p.selected) sel.approve.add(p.id);
-  }
-  const live = new Set(S.pending.map((p) => p.id));
-  for (const id of [...sel.approve]) if (!live.has(id)) sel.approve.delete(id);
-  render();
-  if (linkID && !refresh.scrolled) {
-    refresh.scrolled = true;
-    const row = document.getElementById('p-' + linkID);
-    if (row) row.scrollIntoView({ block: 'center' });
+    const state = await api('/api/state' + (linkID ? '?r=' + encodeURIComponent(linkID) : ''));
+    if (request !== activeRefresh) return;
+    S = state;
+    if (firstLoad) {
+      firstLoad = false;
+      // Only the single row a /r/<id> link names starts ticked; nothing else.
+      for (const p of S.pending) if (p.selected) sel.approve.add(p.id);
+    }
+    const live = new Set(S.pending.map((p) => p.id));
+    for (const id of sel.approve) if (!live.has(id)) sel.approve.delete(id);
+    render();
+    if (linkID && !refresh.scrolled) {
+      refresh.scrolled = true;
+      const row = document.getElementById('p-' + linkID);
+      if (row) row.scrollIntoView({ block: 'center' });
+    }
+    $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  } catch (e) {
+    if (request === activeRefresh) notice('bad', e.message);
+  } finally {
+    if (request === activeRefresh) {
+      activeRefresh = null;
+      reload.disabled = false;
+      reload.textContent = 'Refresh';
+    }
   }
 }
 
-$('reload').addEventListener('click', refresh);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !pending) refresh(); });
-setInterval(() => { if (!document.hidden && !pending && !document.activeElement?.matches('input')) refresh(); }, 30000);
+const inputFocused = () => document.activeElement?.matches('input, textarea, select, [contenteditable=true]');
+const canPull = () => window.scrollY === 0 && !pending && !inputFocused() && !passkeyOperations && !activeRefresh;
+const pullHint = $('pull-hint');
+let pullStart = null;
+function showPullHint(show) {
+  pullHint.hidden = !show;
+  $('updated').hidden = show;
+}
+function resetPull() {
+  pullStart = null;
+  showPullHint(false);
+}
+window.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1 && canPull()) pullStart = e.touches[0].clientY;
+  else resetPull();
+}, { passive: true });
+window.addEventListener('touchmove', (e) => {
+  if (pullStart === null) return;
+  if (e.touches.length !== 1 || !canPull()) { resetPull(); return; }
+  const distance = e.touches[0].clientY - pullStart;
+  if (distance <= 0) { resetPull(); return; }
+  if (e.cancelable) e.preventDefault();
+  showPullHint(distance > 70);
+}, { passive: false });
+window.addEventListener('touchend', () => {
+  const ready = !pullHint.hidden && canPull();
+  resetPull();
+  if (ready) refresh();
+}, { passive: true });
+window.addEventListener('touchcancel', resetPull, { passive: true });
+
+reload.addEventListener('click', refresh);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !passkeyOperations) refresh(); });
+setInterval(() => { if (!document.hidden && !passkeyOperations && !inputFocused() && !activeRefresh) refresh(); }, 30000);
 refresh();

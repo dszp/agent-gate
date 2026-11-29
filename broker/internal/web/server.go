@@ -13,7 +13,7 @@
 // Text that agents control (project, ref, reason) and anything derived from
 // it is passed through visible() before it reaches the page or a summary line:
 // format characters such as bidi overrides and zero-width spaces are rendered
-// as ⟦U+XXXX⟧ so a ref cannot display differently from the bytes being signed.
+// as explicit markers.
 package web
 
 import (
@@ -25,8 +25,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -51,6 +53,10 @@ var staticFS embed.FS
 const (
 	maxBody      = 64 << 10
 	displayMax   = 300 // runes of agent text shown before truncating
+	projectMax   = 80
+	refMax       = 200
+	nameMax      = 120
+	denyMax      = 50
 	labelMax     = 64
 	prfMax       = 64
 	rateN        = 10
@@ -88,8 +94,7 @@ type Deps struct {
 	//
 	// The daemon must execute every component: Approvals plus Pending (store
 	// the approvals, answer waiters, remove the pending rows), Once (grant
-	// one-time use bound to each request), Deny (answer waiters with denied,
-	// set the cooldown, remove the rows), Unlock (unseal with prf, then
+	// one-time use bound to each request), Unlock (unseal with prf, then
 	// grants.Apply), Action "revoke" (remove each listed approval) and
 	// Action "admin" with Admin "remove-passkey <id>" (remove the passkey and
 	// its seal wrap). Approval.Passkey is left empty in the payload because
@@ -99,6 +104,9 @@ type Deps struct {
 	// the new credential, and it stores it after checking it against the
 	// signed NewPasskey.
 	Apply func(p approve.Payload, pk store.Passkey, prf []byte, platform string) error
+	// Deny answers waiters with denied, starts the cooldown and removes the
+	// pending rows. It runs without a passkey assertion.
+	Deny func(ids []string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -131,7 +139,7 @@ type server struct {
 // which is a wiring bug.
 func New(d Deps) http.Handler {
 	if d.Config == nil || d.Items == nil || d.Store == nil || d.Grants == nil || d.Audit == nil ||
-		d.Challenges == nil || d.Clock == nil || d.WhoIs == nil || d.Apply == nil || d.EnrollCode == nil {
+		d.Challenges == nil || d.Clock == nil || d.WhoIs == nil || d.Apply == nil || d.Deny == nil || d.EnrollCode == nil {
 		panic("web: missing dependency")
 	}
 	sub, err := fs.Sub(staticFS, "static")
@@ -143,7 +151,9 @@ func New(d Deps) http.Handler {
 		regs: map[string]regEntry{}, held: map[string]heldCred{},
 	}
 	for _, n := range d.Config.AllowedNodes {
-		s.allowed[n] = true
+		if n != "" {
+			s.allowed[n] = true
+		}
 	}
 	s.mux.HandleFunc("GET /{$}", s.page)
 	s.mux.HandleFunc("GET /r/{id}", s.page)
@@ -153,13 +163,14 @@ func New(d Deps) http.Handler {
 	s.mux.HandleFunc("GET /api/state", s.state)
 	s.mux.HandleFunc("POST /api/begin", s.begin)
 	s.mux.HandleFunc("POST /api/finish", s.finish)
+	s.mux.HandleFunc("POST /api/deny", s.deny)
 	s.mux.HandleFunc("POST /api/lock", s.lock)
 	s.mux.HandleFunc("POST /api/register/begin", s.registerBegin)
 	s.mux.HandleFunc("POST /api/register/finish", s.registerFinish)
 	return s
 }
 
-// --- gate: headers, node allowlist, method, origin ---
+// --- gate: headers, node allowlist, host, method, origin ---
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
@@ -171,14 +182,19 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	node, err := s.d.WhoIs(r.RemoteAddr)
 	if err != nil || !s.allowed[node] {
-		if s.refusedRate.allow(s.d.Clock.Now()) { // a refused node cannot flood the log
-			detail := "node not allowed: " + node
-			if err != nil {
-				detail = "whois failed"
-			}
-			s.audit(audit.Event{Type: "web-refused", Result: "refused", Detail: visible(detail + " from " + r.RemoteAddr)})
+		detail := "node not allowed: " + node
+		if err != nil {
+			detail = "whois failed"
 		}
-		apiError(w, http.StatusForbidden, "forbidden")
+		s.refuse(w, r, detail)
+		return
+	}
+	host := r.Host
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	if host != s.d.Verifier.RPID {
+		s.refuse(w, r, "host does not match RP ID: "+r.Host)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
@@ -201,6 +217,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+func (s *server) refuse(w http.ResponseWriter, r *http.Request, detail string) {
+	if s.refusedRate.allow(s.d.Clock.Now()) {
+		s.audit(audit.Event{Type: "web-refused", Result: "refused", Detail: visible(detail + " from " + r.RemoteAddr)})
+	}
+	apiError(w, http.StatusForbidden, "forbidden")
+}
+
 func (s *server) audit(e audit.Event) {
 	// A failed audit write must not change what the page answers; the
 	// daemon's own writes surface log failures.
@@ -217,13 +240,23 @@ func apiError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-// decode reads one JSON value. strict rejects unknown fields.
+// decode reads one JSON value. strict rejects unknown fields and trailing data.
 func decode(w http.ResponseWriter, r *http.Request, into any, strict bool) bool {
 	dec := json.NewDecoder(r.Body)
 	if strict {
 		dec.DisallowUnknownFields()
 	}
-	if err := dec.Decode(into); err != nil {
+	err := dec.Decode(into)
+	if err == nil && strict {
+		err = dec.Decode(new(json.RawMessage))
+		if err == io.EOF {
+			return true
+		}
+		if err == nil {
+			err = errors.New("multiple JSON values")
+		}
+	}
+	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			apiError(w, http.StatusRequestEntityTooLarge, "request too large")
@@ -288,25 +321,55 @@ func (s *server) asset(name string) http.HandlerFunc {
 func hidden(r rune) bool {
 	return r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
 		unicode.In(r, unicode.Zl, unicode.Zp, unicode.Co) || (unicode.Is(unicode.Zs, r) && r != ' ') ||
-		unicode.Is(unicode.Variation_Selector, r)
+		unicode.In(r, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
 }
 
-// visible marks hidden runes as ⟦U+XXXX⟧ and truncates after displayMax
-// runes of the original text, saying how many were left out.
+// visible marks hidden runs and limits general text such as reasons and audit details.
 func visible(s string) string {
+	return renderVisible(s, displayMax, 0)
+}
+
+// renderVisible applies either a source limit or a rendered limit. A hidden
+// run is rendered as a single marker and is never cut in the middle.
+func renderVisible(s string, sourceMax, outputMax int) string {
 	var b strings.Builder
-	n := 0
-	for _, r := range s {
-		if n == displayMax {
-			fmt.Fprintf(&b, "… (%d more characters)", utf8.RuneCountInString(s)-n)
+	source, output := 0, 0
+	for len(s) > 0 {
+		if sourceMax > 0 && source >= sourceMax {
+			fmt.Fprintf(&b, "… (%d more characters)", utf8.RuneCountInString(s))
 			break
 		}
+		r, size := utf8.DecodeRuneInString(s)
+		part, count, width := string(r), 1, 1
 		if hidden(r) {
-			fmt.Fprintf(&b, "⟦U+%04X⟧", r)
-		} else {
-			b.WriteRune(r)
+			mixed := false
+			for size < len(s) {
+				next, n := utf8.DecodeRuneInString(s[size:])
+				if !hidden(next) {
+					break
+				}
+				mixed = mixed || next != r
+				size += n
+				count++
+			}
+			switch {
+			case mixed:
+				part = fmt.Sprintf("⟦%d hidden⟧", count)
+			case count > 1:
+				part = fmt.Sprintf("⟦%d× U+%04X⟧", count, r)
+			default:
+				part = fmt.Sprintf("⟦U+%04X⟧", r)
+			}
+			width = utf8.RuneCountInString(part)
 		}
-		n++
+		s = s[size:]
+		if outputMax > 0 && (output+width > outputMax || (output+width == outputMax && len(s) > 0)) {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteString(part)
+		source += count
+		output += width
 	}
 	return b.String()
 }
@@ -335,12 +398,26 @@ func displayName(ref string, names store.NameCache) string {
 	for _, k := range keys {
 		if item, ok := names.Items[k]; ok {
 			if v, ok := names.Vaults[r.Vault]; ok {
-				return visible(v + " / " + item)
+				return v + " / " + item
 			}
-			return visible(item)
+			return item
 		}
 	}
 	return unresolved
+}
+
+type refFields struct {
+	Project string `json:"project,omitempty"`
+	Ref     string `json:"ref,omitempty"`
+	Display string `json:"display,omitempty"`
+}
+
+func refText(project, ref, display string) refFields {
+	return refFields{
+		Project: renderVisible(project, 0, projectMax),
+		Ref:     renderVisible(ref, 0, refMax),
+		Display: renderVisible(display, 0, nameMax),
+	}
 }
 
 func fmtDur(d time.Duration) string {
@@ -406,12 +483,10 @@ func stamp(t time.Time) string {
 // --- state ---
 
 type pendingView struct {
+	refFields
 	ID        string `json:"id"`
 	Kind      string `json:"kind"`
-	Project   string `json:"project"`
-	Ref       string `json:"ref"`
 	Action    string `json:"action,omitempty"`
-	Display   string `json:"display"`
 	Reason    string `json:"reason"`
 	Sensitive bool   `json:"sensitive"`
 	First     string `json:"first"`
@@ -547,8 +622,8 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	for _, p := range sortedPending(s.d.Store.Pending()) {
 		v.Pending = append(v.Pending, pendingView{
-			ID: p.ID, Kind: p.Kind, Project: visible(p.Project), Ref: visible(p.Ref), Action: visible(p.Action),
-			Display: displayName(p.Ref, names), Reason: visible(p.Reason), Sensitive: p.Sensitive,
+			refFields: refText(p.Project, p.Ref, displayName(p.Ref, names)),
+			ID:        p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected: selected != "" && p.ID == selected,
 		})
@@ -576,7 +651,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	byProject := map[string][]refView{}
 	for _, a := range s.d.Store.Approvals() {
-		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), displayName(a.Ref, names), stamp(a.ApprovedAt)})
+		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), visible(displayName(a.Ref, names)), stamp(a.ApprovedAt)})
 	}
 	for _, p := range sortedKeys(byProject) {
 		refs := byProject[p]
@@ -651,7 +726,6 @@ type presetSel struct {
 // project, ref or label text is taken from it.
 type selection struct {
 	Approve       []string          `json:"approve"`
-	Deny          []string          `json:"deny"`
 	Arm           string            `json:"arm"`
 	Open          *openSel          `json:"open"`
 	Items         map[string]string `json:"items"`
@@ -665,10 +739,10 @@ type selection struct {
 type line struct {
 	Kind      string `json:"kind"`
 	Sensitive bool   `json:"sensitive"`
-	Text      string `json:"text"`
+	refFields
 }
 
-var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Deny": 3, "Revoke": 4, "Add passkey": 5, "Remove passkey": 6}
+var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Revoke": 3, "Add passkey": 4, "Remove passkey": 5}
 
 type badRequest struct{ msg string }
 
@@ -754,7 +828,7 @@ func needsSealed(p approve.Payload, x buildExtra) bool {
 func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 	x := buildExtra{pending: map[string]store.Pending{}}
 	now := s.d.Clock.Now()
-	general := len(sel.Approve) > 0 || len(sel.Deny) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.Items) > 0 || sel.Preset != nil
+	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.Items) > 0 || sel.Preset != nil
 	groups := 0
 	for _, on := range []bool{general, len(sel.Revoke) > 0, sel.AddPasskey != "", sel.RemovePasskey != ""} {
 		if on {
@@ -812,11 +886,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		return approve.Payload{Action: "admin", Admin: removePrefix + pks[i].ID}, x, nil
 	}
 
-	// Pending approvals, denials and unlocks, combined into one payload.
-	for _, err := range []error{uniq(sel.Approve, "a request"), uniq(sel.Deny, "a request")} {
-		if err != nil {
-			return approve.Payload{}, x, err
-		}
+	// Pending approvals and unlocks are combined into one payload.
+	if err := uniq(sel.Approve, "a request"); err != nil {
+		return approve.Payload{}, x, err
 	}
 	for _, p := range s.d.Store.Pending() {
 		x.pending[p.ID] = p
@@ -827,21 +899,12 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		if !ok {
 			return approve.Payload{}, x, bad("a request is no longer pending; reload")
 		}
-		if slices.Contains(sel.Deny, id) {
-			return approve.Payload{}, x, bad("a request cannot be approved and denied")
-		}
 		if pe.Kind == store.KindAction {
 			p.Once = append(p.Once, id)
 			continue
 		}
 		p.Approvals = append(p.Approvals, store.Approval{Project: pe.Project, Ref: pe.Ref, ApprovedAt: now})
 		p.Pending = append(p.Pending, id)
-	}
-	for _, id := range sel.Deny {
-		if _, ok := x.pending[id]; !ok {
-			return approve.Payload{}, x, bad("a request is no longer pending; reload")
-		}
-		p.Deny = append(p.Deny, id)
 	}
 
 	u, err := s.buildUnlock(sel)
@@ -931,24 +994,26 @@ func (s *server) buildUnlock(sel selection) (*grants.Unlock, error) {
 // owner reads is what the challenge covers.
 func (s *server) summarize(p approve.Payload, x buildExtra) []line {
 	out := []line{}
-	add := func(kind string, sensitive bool, text string) { out = append(out, line{kind, sensitive, text}) }
+	add := func(kind string, sensitive bool, project, ref, display string) {
+		out = append(out, line{kind, sensitive, refText(project, ref, display)})
+	}
 	names := s.d.Store.Names()
 	if u := p.Unlock; u != nil {
 		if u.Arm > 0 {
-			add("Unlock", false, "Daily arm for "+fmtDur(u.Arm))
+			add("Unlock", false, "", "", "Daily arm for "+fmtDur(u.Arm))
 		}
 		if u.Open > 0 {
 			sets := append([]string{}, u.OpenSets...)
 			sort.Strings(sets)
-			add("Unlock", false, "Open access ("+strings.Join(sets, " and ")+") for "+fmtDur(u.Open))
+			add("Unlock", false, "", "", "Open access ("+strings.Join(sets, " and ")+") for "+fmtDur(u.Open))
 		}
 		for _, k := range sortedKeys(u.Items) {
 			it := s.d.Items.Items[k]
-			t := fmt.Sprintf("%s (%s) for %s", visible(it.Label), k, fmtDur(u.Items[k]))
+			t := "For " + fmtDur(u.Items[k])
 			if it.Mode == "budget" {
 				t += fmt.Sprintf(", %d uses", it.Uses)
 			}
-			add("Unlock", true, t)
+			add("Unlock", true, "", k, t+" · "+it.Label)
 		}
 	}
 	sensitiveRef := map[string]bool{}
@@ -961,27 +1026,21 @@ func (s *server) summarize(p approve.Payload, x buildExtra) []line {
 		kind = "Revoke"
 	}
 	for _, a := range p.Approvals {
-		add(kind, sensitiveRef[a.Project+"\x00"+a.Ref], visible(a.Project)+": "+visible(a.Ref)+" ("+displayName(a.Ref, names)+")")
-	}
-	what := func(pe store.Pending) string {
-		if pe.Kind == store.KindAction && pe.Action != "" {
-			return visible(pe.Action) + " " + visible(pe.Ref)
-		}
-		return visible(pe.Ref)
+		add(kind, sensitiveRef[a.Project+"\x00"+a.Ref], a.Project, a.Ref, displayName(a.Ref, names))
 	}
 	for _, id := range p.Once {
 		pe := x.pending[id]
-		add("Allow once", pe.Sensitive, visible(pe.Project)+": "+what(pe)+" ("+displayName(pe.Ref, names)+")")
-	}
-	for _, id := range p.Deny {
-		pe := x.pending[id]
-		add("Deny", pe.Sensitive, visible(pe.Project)+": "+what(pe))
+		name := displayName(pe.Ref, names)
+		if pe.Action != "" {
+			name = pe.Action + " · " + name
+		}
+		add("Allow once", pe.Sensitive, pe.Project, pe.Ref, name)
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {
-		add("Add passkey", true, fmt.Sprintf("%s (%s): credential %s, key SHA-256 %s", visible(x.newKey.Label), x.newKey.Authenticator, n.ID, n.SPKISHA256))
+		add("Add passkey", true, "", "Key SHA-256 "+n.SPKISHA256+", credential "+n.ID, x.newKey.Label+" ("+x.newKey.Authenticator+")")
 	}
 	if k := x.oldKey; k != nil {
-		add("Remove passkey", true, fmt.Sprintf("%s (%s): credential %s", visible(k.Label), k.Authenticator, k.ID))
+		add("Remove passkey", true, "", "Credential "+k.ID, k.Label+" ("+k.Authenticator+")")
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Sensitive != out[j].Sensitive {
@@ -1075,7 +1134,7 @@ func describe(p approve.Payload) string {
 	for _, c := range []struct {
 		n    int
 		name string
-	}{{len(p.Approvals), "approvals"}, {len(p.Once), "once"}, {len(p.Deny), "denied"}} {
+	}{{len(p.Approvals), "approvals"}, {len(p.Once), "once"}} {
 		if c.n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", c.n, c.name))
 		}
@@ -1109,7 +1168,45 @@ func (s *server) storeNewPasskey(p approve.Payload) error {
 	return s.d.Store.AddPasskey(found.pk)
 }
 
-// --- lock ---
+// --- deny and lock ---
+
+func (s *server) deny(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	result := "failed"
+	defer func() {
+		ids, _ := json.Marshal(req.IDs)
+		s.audit(audit.Event{Type: "web-deny", Result: result, Detail: "ids: " + string(ids)})
+	}()
+	if !decode(w, r, &req, true) {
+		return
+	}
+	if len(req.IDs) < 1 || len(req.IDs) > denyMax {
+		apiError(w, http.StatusBadRequest, "select 1 to 50 requests to deny")
+		return
+	}
+	if err := uniq(req.IDs, "a request"); err != nil {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	live := map[string]bool{}
+	for _, p := range s.d.Store.Pending() {
+		live[p.ID] = true
+	}
+	for _, id := range req.IDs {
+		if id == "" || !live[id] {
+			apiError(w, http.StatusBadRequest, "a request is no longer pending; reload")
+			return
+		}
+	}
+	if err := s.d.Deny(slices.Clone(req.IDs)); err != nil {
+		apiError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	result = "ok"
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
 
 func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 	var req struct {

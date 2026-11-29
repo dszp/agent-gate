@@ -16,9 +16,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
@@ -148,6 +150,7 @@ type env struct {
 	codes   map[string]bool
 	applied []applied
 	applyFn func(approve.Payload) error
+	denyFn  func([]string) error
 	salt    []byte
 }
 
@@ -163,7 +166,7 @@ func testItems() *config.Items {
 	}
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T, extraNodes ...string) *env {
 	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -181,7 +184,7 @@ func newEnv(t *testing.T) *env {
 	e := &env{t: t, st: st, au: au, clk: clk, node: goodNode, codes: map[string]bool{"123456": true}, salt: bytes.Repeat([]byte{7}, 32)}
 	e.gr = grants.New(clk, nil)
 	cfg := &config.Config{
-		AllowedNodes: []string{goodNode},
+		AllowedNodes: append([]string{goodNode}, extraNodes...),
 		Origins:      []config.Origin{{Origin: testOrigin, RPID: testRP}},
 		Tiers:        map[string]config.Tier{"arm": {Default: 10 * time.Hour, Max: 24 * time.Hour}, "open": {Default: 2 * time.Hour, Max: 12 * time.Hour}},
 		ReasonMax:    300,
@@ -196,6 +199,12 @@ func newEnv(t *testing.T) *env {
 				return e.applyFn(p)
 			}
 			return nil
+		},
+		Deny: func(ids []string) error {
+			if e.denyFn == nil {
+				t.Fatal("unexpected Deny call")
+			}
+			return e.denyFn(ids)
 		},
 		EnrollCode: func(c string) bool {
 			if e.codes[c] {
@@ -223,6 +232,7 @@ func (e *env) do(method, path string, body any, hdr ...string) *httptest.Respons
 		rd = bytes.NewReader(nil)
 	}
 	r := httptest.NewRequest(method, path, rd)
+	r.Host = testRP
 	r.RemoteAddr = "100.64.0.9:41000"
 	r.Header.Set("User-Agent", iPhoneUA)
 	if method == http.MethodPost {
@@ -230,7 +240,9 @@ func (e *env) do(method, path string, body any, hdr ...string) *httptest.Respons
 		r.Header.Set("Content-Type", "application/json")
 	}
 	for i := 0; i+1 < len(hdr); i += 2 {
-		if hdr[i+1] == "" {
+		if hdr[i] == "Host" {
+			r.Host = hdr[i+1]
+		} else if hdr[i+1] == "" {
 			r.Header.Del(hdr[i])
 		} else {
 			r.Header.Set(hdr[i], hdr[i+1])
@@ -279,7 +291,9 @@ type beginResp struct {
 	Summary   []struct {
 		Kind      string `json:"kind"`
 		Sensitive bool   `json:"sensitive"`
-		Text      string `json:"text"`
+		Project   string `json:"project"`
+		Ref       string `json:"ref"`
+		Display   string `json:"display"`
 	} `json:"summary"`
 }
 
@@ -341,6 +355,37 @@ func TestNodeAllowlist(t *testing.T) {
 	e.node, e.whoErr = goodNode, nil
 	if w := e.do(http.MethodGet, "/", nil); w.Code != http.StatusOK {
 		t.Fatalf("allowed node: %d", w.Code)
+	}
+}
+
+func TestEmptyAllowedNodeRejected(t *testing.T) {
+	e := newEnv(t, "")
+	e.node = ""
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusForbidden, nil)
+	e.node = goodNode
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, nil)
+}
+
+func TestHostMustMatchRPID(t *testing.T) {
+	e := newEnv(t)
+	for _, host := range []string{"", "foreign.example", strings.ToUpper(testRP), testRP + ".foreign.example:443"} {
+		e.json(e.do(http.MethodGet, "/", nil, "Host", host), http.StatusForbidden, nil)
+	}
+	e.json(e.do(http.MethodGet, "/", nil, "Host", testRP+":8443"), http.StatusOK, nil)
+	for i := 0; i < rateN; i++ {
+		e.json(e.do(http.MethodGet, "/app.js", nil, "Host", "foreign.example"), http.StatusForbidden, nil)
+	}
+	events, err := e.au.Tail(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != rateN {
+		t.Fatalf("got %d refusal events, want %d", len(events), rateN)
+	}
+	for _, event := range events {
+		if event.Type != "web-refused" || event.Result != "refused" || !strings.Contains(event.Detail, "host does not match RP ID") {
+			t.Fatalf("unexpected refusal event: %+v", event)
+		}
 	}
 }
 
@@ -572,36 +617,99 @@ func TestBeginUsesServerPending(t *testing.T) {
 
 func TestDenyAnswersWaiter(t *testing.T) {
 	e := newEnv(t)
-	a := e.withPasskey()
 	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
-	// The daemon's Apply answers waiting clients; model one waiter.
-	waiters := map[string]chan string{p.ID: make(chan string, 1)}
-	e.applyFn = func(pl approve.Payload) error {
-		for _, id := range pl.Deny {
-			if ch, ok := waiters[id]; ok {
-				ch <- "denied"
-				close(ch)
-			}
+	waiter := make(chan string, 1)
+	e.denyFn = func(ids []string) error {
+		if !slices.Equal(ids, []string{p.ID}) {
+			t.Fatalf("Deny got IDs %v", ids)
 		}
-		return nil
+		waiter <- "denied"
+		close(waiter)
+		return e.st.RemovePending(p.ID)
 	}
-	b := e.begin(map[string]any{"deny": []string{p.ID}})
-	if len(b.Summary) != 1 || b.Summary[0].Kind != "Deny" {
-		t.Fatalf("summary %+v", b.Summary)
-	}
-	e.json(e.do(http.MethodPost, "/api/finish", a.finishBody(b.Challenge)), http.StatusOK, nil)
+	e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": []string{p.ID}}), http.StatusOK, nil)
 	select {
-	case word := <-waiters[p.ID]:
+	case word := <-waiter:
 		if word != "denied" {
 			t.Fatalf("waiter got %q", word)
 		}
 	default:
 		t.Fatal("waiter not answered")
 	}
-	pl := e.applied[0].p
-	if pl.Action != "deny" || len(pl.Deny) != 1 || pl.Deny[0] != p.ID || len(pl.Pending) != 0 || len(pl.Approvals) != 0 {
-		t.Fatalf("payload %+v", pl)
+	if len(e.applied) != 0 || len(e.st.Pending()) != 0 {
+		t.Fatal("denial should remove the pending row without calling Apply")
 	}
+	checkDenyAudit(t, e.au, "ok", []string{p.ID})
+}
+
+func checkDenyAudit(t *testing.T, log *audit.Log, result string, ids []string) {
+	t.Helper()
+	events, err := log.Tail(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != "web-deny" || events[0].Result != result || events[0].Detail != "ids: "+string(encoded) {
+		t.Fatalf("unexpected deny audit: %+v", events)
+	}
+}
+
+func TestDenyRejectsInvalidRequests(t *testing.T) {
+	e := newEnv(t)
+	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+	for _, tc := range []struct {
+		name string
+		ids  []string
+	}{
+		{"unknown ID", []string{p.ID, "unknown"}},
+		{"duplicate ID", []string{p.ID, p.ID}},
+		{"empty list", []string{}},
+		{"too many IDs", make([]string, 51)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": tc.ids}), http.StatusBadRequest, nil)
+			checkDenyAudit(t, e.au, "failed", tc.ids)
+		})
+	}
+	e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": []string{p.ID}, "extra": true}), http.StatusBadRequest, nil)
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"trailing value", `{"ids":["` + p.ID + `"]} {}`, http.StatusBadRequest},
+		{"oversized body", `{"ids":["` + p.ID + `"]}` + strings.Repeat(" ", maxBody), http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, testOrigin+"/api/deny", strings.NewReader(tc.body))
+			r.Header.Set("Origin", testOrigin)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			e.h.ServeHTTP(w, r)
+			e.json(w, tc.want, nil)
+		})
+	}
+}
+
+func TestDenyHookError(t *testing.T) {
+	e := newEnv(t)
+	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+	e.denyFn = func([]string) error { return errors.New("could not deny request") }
+	var body map[string]string
+	e.json(e.do(http.MethodPost, "/api/deny", map[string]any{"ids": []string{p.ID}}), http.StatusInternalServerError, &body)
+	if body["error"] != "could not deny request" {
+		t.Fatalf("unexpected error: %v", body)
+	}
+	checkDenyAudit(t, e.au, "failed", []string{p.ID})
+}
+
+func TestBeginRejectsDeny(t *testing.T) {
+	e := newEnv(t)
+	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+	e.json(e.do(http.MethodPost, "/api/begin", map[string]any{"arm": "1h", "deny": []string{p.ID}}), http.StatusBadRequest, nil)
 }
 
 func TestLockNeedsNoPasskey(t *testing.T) {
@@ -794,7 +902,7 @@ func TestSensitiveFirstAndHiddenCharsVisible(t *testing.T) {
 	b := e.begin(map[string]any{"approve": []string{plain.ID, sp.ID}})
 	joined := ""
 	for _, l := range b.Summary {
-		joined += l.Text + "\n"
+		joined += l.Project + l.Ref + l.Display + "\n"
 	}
 	if strings.ContainsAny(joined, "‮​⁦") {
 		t.Fatalf("summary contains raw format characters: %q", joined)
@@ -804,6 +912,50 @@ func TestSensitiveFirstAndHiddenCharsVisible(t *testing.T) {
 	}
 	if !b.Summary[0].Sensitive {
 		t.Fatal("summary: sensitive not first")
+	}
+}
+
+func TestStructuredSummaryKeepsRefVisible(t *testing.T) {
+	e := newEnv(t)
+	r := ref(itemID, "password")
+	if err := e.st.SetNames(store.NameCache{Items: map[string]string{vaultID + "/" + itemID: strings.Repeat("é", 1000)}}); err != nil {
+		t.Fatal(err)
+	}
+	p := e.addPending(refPending(strings.Repeat("\u200b", 60)+"x", r, "reason"))
+	b := e.begin(map[string]any{"approve": []string{p.ID}})
+	if len(b.Summary) != 1 {
+		t.Fatalf("summary: %+v", b.Summary)
+	}
+	l := b.Summary[0]
+	if l.Project != "⟦60× U+200B⟧x" || l.Ref != r {
+		t.Fatalf("summary: %+v", l)
+	}
+	if utf8.RuneCountInString(l.Display) != 120 || !strings.HasSuffix(l.Display, "…") {
+		t.Fatalf("display: %q", l.Display)
+	}
+	s, _ := e.state("/api/state")
+	if len(s.Pending) != 1 || s.Pending[0].Project != l.Project || s.Pending[0].Ref != l.Ref || s.Pending[0].Display != l.Display {
+		t.Fatalf("pending: %+v", s.Pending)
+	}
+}
+
+func TestSummaryEscapesMixedRunsBeforeLimiting(t *testing.T) {
+	e := newEnv(t)
+	project := "a\u200b\u202e\ufe0f\u034fb"
+	p := e.addPending(refPending(project, ref(itemID, "password"), "reason"))
+	long := strings.Repeat("a\u200b", 40)
+	q := e.addPending(refPending(long, ref(itemID, strings.Repeat("a\u200b", 60)), "reason"))
+	b := e.begin(map[string]any{"approve": []string{p.ID, q.ID}})
+	if got := b.Summary[0].Project; got != "a⟦4 hidden⟧b" {
+		t.Fatalf("mixed run: %q", got)
+	}
+	for _, field := range []struct {
+		value string
+		limit int
+	}{{b.Summary[1].Project, 80}, {b.Summary[1].Ref, 200}} {
+		if utf8.RuneCountInString(field.value) > field.limit || !strings.HasSuffix(field.value, "…") || strings.Count(field.value, "⟦") != strings.Count(field.value, "⟧") {
+			t.Fatalf("field exceeds %d runes or truncates a marker: %q", field.limit, field.value)
+		}
 	}
 }
 

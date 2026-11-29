@@ -17,10 +17,16 @@
 </head>
 <body>
 <header class="top">
-  <h1>opgate</h1>
-  <button type="button" id="reload" class="ghost">Refresh</button>
+  <div class="top-row">
+    <h1>opgate</h1>
+    <div class="refresh-controls">
+      <span id="updated" class="meta" role="status"></span>
+      <span id="pull-hint" class="meta" hidden>Release to refresh</span>
+      <button type="button" id="reload" class="ghost">Refresh</button>
+    </div>
+  </div>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 </header>
-<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 <main>
   <section id="enroll" hidden>
     <h2>Register the first passkey</h2>
