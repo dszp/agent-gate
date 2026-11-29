@@ -1,4 +1,6 @@
-#!/bin/sh
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Ansible vault password client: ansible runs this with no arguments and reads
 # the password from stdout. Installed root 0755 at /usr/local/bin/opgate-vault-pass.
 OPGATE_REASON="ansible vault password"

@@ -1,0 +1,14 @@
+[Unit]
+Description=opgate root admin socket
+
+[Socket]
+ListenStream=/run/opgate-admin/admin.sock
+Service=opgate.service
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

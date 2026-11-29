@@ -1,17 +1,18 @@
-#!/usr/bin/env bash
+#!/usr/bin/bash
 # install.sh: one-time, root-only setup for opgate. Read it before running it.
 #
 #   install.sh --owner <user> [--dry-run]
 #
 # Prints every change it would make, then asks once for "yes" on the terminal.
-# Idempotent: what already exists is checked, not recreated, and nothing is
-# ever deleted. It does not install Go or the opgate binary; the last lines it
-# prints say how to do that with opgate-admin.
+# Checks existing setup before applying changes. Prints bootstrap instructions
+# for the Go toolchain and opgate-admin at the end.
 #
 # Run it from a root-owned copy of the reviewed commit (see README.md): it
 # refuses to run from a directory that anyone but root can write to, because
 # that is where it copies opgate-admin from.
 set -euo pipefail
+TEST_PATH="$PATH"
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 IFS=$' \t\n'
 export LC_ALL=C
 umask 022
@@ -40,40 +41,39 @@ R="" TEST=0
 if [[ "${OPGATE_TEST:-}" == 1 ]]; then
     TEST=1
     [[ $EUID -ne 0 ]] || deny "test mode never runs as root"
+    export PATH="$TEST_PATH"
     R="${OPGATE_ROOT:-}"
     [[ "$R" == /* ]] || deny "test mode needs an absolute OPGATE_ROOT"
 else
     [[ $EUID -eq 0 ]] || deny "must run as root"
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    export PATH
-    getent passwd "$OWNER" >/dev/null || deny "no such user: $OWNER"
+    /usr/bin/getent passwd "$OWNER" >/dev/null || deny "no such user: $OWNER"
 fi
 
-SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-EXAMPLES="$(cd "$SRC/../examples" 2>/dev/null && pwd -P)" || die "missing $SRC/../examples"
-for f in "$SRC/opgate.service" "$SRC/opgate-admin" "$SRC/sudoers.d-opgate" "$SRC/opgate-vault-pass" \
-         "$EXAMPLES/opgate.toml" "$EXAMPLES/items.toml"; do
-    [[ -f "$f" && ! -L "$f" ]] || die "missing source file $f"
-done
-
-# Every directory from / down to the sources, and the sources themselves, must
-# be root-owned and writable by root alone.
-trusted_path() { # path
-    local p="$1" st
-    while :; do
-        st="$(stat -c '%u %a' -- "$p")"
-        [[ "${st%% *}" == 0 ]] || deny "$p is not owned by root; run from a root-owned copy"
-        (( (8#${st##* } & 8#022) == 0 )) || deny "$p is writable by non-root; run from a root-owned copy"
-        [[ "$p" == / ]] && break
-        p="$(dirname -- "$p")"
-    done
-}
+entry="${BASH_SOURCE[0]}"
+[[ "$entry" == /* ]] || entry="$(pwd -P)/$entry"
+[[ "$entry" != */../* && "$entry" != *$'\n'* ]] || deny "run from a trusted path without '..' or newlines"
+entry="$(/usr/bin/realpath -ms -- "$entry")"
+SRC="${entry%/*}"
+EXAMPLES="${SRC%/*}/examples"
+common="$SRC/opgate-deploy-common"
+# Check the loader before sourcing it. namei exposes every component, including
+# any symlinks, without following them.
 if [[ $TEST -eq 0 ]]; then
-    for f in "$SRC/install.sh" "$SRC/opgate.service" "$SRC/opgate-admin" "$SRC/sudoers.d-opgate" \
-             "$SRC/opgate-vault-pass" "$EXAMPLES/opgate.toml" "$EXAMPLES/items.toml"; do
-        trusted_path "$f"
-    done
+    [[ "$common" != *$'\n'* ]] || deny "invalid deployment helper path"
+    /usr/bin/namei -ln -- "$common" | /usr/bin/awk '
+        NR == 1 { next }
+        $2 != "root" || substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w" { exit 1 }
+        NR > 2 && previous != "d" { exit 1 }
+        { previous = substr($1, 1, 1) }
+        END { if (previous != "-") exit 1 }
+    ' || deny "unsafe deployment helper path: $common"
 fi
+# shellcheck source=broker/deploy/opgate-deploy-common
+source "$common"
+for f in "$entry" "$common" "$SRC/opgate.service" "$SRC/opgate-admin.socket" "$SRC/opgate-admin" \
+         "$SRC/sudoers.d-opgate" "$SRC/opgate-vault-pass" "$EXAMPLES/opgate.toml" "$EXAMPLES/items.toml"; do
+    trusted_path "$f" file
+done
 
 # ---- primitives -------------------------------------------------------------
 MODE=plan
@@ -94,23 +94,49 @@ act() {
 
 # User and group changes run only for real; test mode prints them.
 sys() {
-    if [[ $TEST -eq 1 ]]; then printf '    test mode, not run: %s\n' "$*"; else "$@"; fi
+    if [[ $TEST -eq 1 ]]; then printf '    test mode, not run: %s\n' "$*"; else helper "$@"; fi
 }
 own() { # user:group path
-    [[ $TEST -eq 1 ]] || chown -h -- "$1" "$2"
+    [[ $TEST -eq 1 ]] || /usr/bin/chown -h -- "$1" "$2"
 }
 
-sha() { local s; s="$(sha256sum <"$1")"; printf '%.16s' "$s"; }
+sha() { local s; s="$(/usr/bin/sha256sum <"$1")"; printf '%.16s' "$s"; }
 
-user_field() { # user field-number
-    local line; line="$(getent passwd "$1" || true)"
-    [[ -n "$line" ]] || return 1
-    printf '%s' "$(cut -d: -f"$2" <<<"$line")"
+verify_deploy_account() { # uid gid
+    local uid="$1" gid="$2" limits min max group shadow password
+    local account
+    trusted_path "$R/etc/login.defs" file optional
+    limits="$(/usr/bin/awk '
+        BEGIN { uid_min = 1000; sys_min = 101 }
+        $1 == "UID_MIN" { uid_min = $2 }
+        $1 == "SYS_UID_MIN" { sys_min = $2 }
+        $1 == "SYS_UID_MAX" { sys_max = $2 }
+        END { print sys_min, (sys_max == "" ? uid_min - 1 : sys_max) }
+    ' "$R/etc/login.defs" 2>/dev/null)" || {
+        [[ ! -e "$R/etc/login.defs" ]] || deny "cannot read login.defs"
+        limits="101 999"
+    }
+    read -r min max <<<"$limits"
+    [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ &&
+       "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || deny "invalid deploy UID/GID or system UID range"
+    (( uid >= 10#$min && uid <= 10#$max )) || deny "deploy must have a system UID"
+    account="$(helper /usr/bin/getent passwd "$uid")" || deny "cannot resolve deploy UID"
+    [[ "${account%%:*}" == deploy ]] || deny "deploy UID belongs to another account"
+    helper /usr/bin/getent passwd | /usr/bin/awk -F: -v uid="$uid" '
+        $3 == uid { found++; if ($1 != "deploy") exit 1 }
+        END { if (found != 1) exit 1 }
+    ' || deny "deploy must have a unique UID"
+    group="$(helper /usr/bin/getent group "$gid")" || deny "cannot resolve deploy primary group"
+    [[ "${group%%:*}" == deploy && "$(helper /usr/bin/id -G deploy)" == "$gid" ]] \
+        || deny "deploy must belong only to its own primary group"
+    shadow="$(helper /usr/bin/getent shadow deploy)" || deny "cannot verify deploy password state"
+    IFS=: read -r account password _ <<<"$shadow"
+    [[ "$account" == deploy && "$password" == '*' ]] || deny "deploy password field must be '*'"
 }
 
 # Current "mode user group" of a path, or "mode" alone in test mode.
 attrs() {
-    if [[ $TEST -eq 1 ]]; then stat -c '%a' -- "$1"; else stat -c '%a %U %G' -- "$1"; fi
+    if [[ $TEST -eq 1 ]]; then /usr/bin/stat -c '%a' -- "$1"; else /usr/bin/stat -c '%a %U %G' -- "$1"; fi
 }
 want() { # mode user group
     if [[ $TEST -eq 1 ]]; then printf '%s' "${1#0}"; else printf '%s %s %s' "${1#0}" "$2" "$3"; fi
@@ -118,20 +144,25 @@ want() { # mode user group
 
 # ---- steps ------------------------------------------------------------------
 ensure_group() { # group
-    getent group "$1" >/dev/null && return 0
-    act "create group $1: groupadd --system $1" sys groupadd --system "$1"
+    helper /usr/bin/getent group "$1" >/dev/null && return 0
+    act "create group $1: groupadd --system $1" sys /usr/sbin/groupadd --system "$1"
 }
 
 ensure_user() { # user home shell [password-field]
     local u="$1" home="$2" shell="$3"; shift 3
-    if getent passwd "$u" >/dev/null; then
-        [[ "$(user_field "$u" 6)" == "$home" ]] || die "existing user $u has home $(user_field "$u" 6), expected $home"
-        local cur; cur="$(user_field "$u" 7)"
+    local entry passwd uid gid cur cur_home
+    if entry="$(helper /usr/bin/getent passwd "$u")"; then
+        IFS=: read -r _ passwd uid gid _ cur_home cur <<<"$entry"
+        [[ "$cur_home" == "$home" ]] || deny "existing user $u has home $cur_home, expected $home"
         if [[ "$shell" == nologin ]]; then
             case "$cur" in /usr/sbin/nologin|/sbin/nologin|/bin/false|/usr/bin/false) ;;
-                *) die "existing user $u has login shell $cur";; esac
-        else
-            [[ "$cur" == "$shell" ]] || die "existing user $u has shell $cur, expected $shell"
+                *) deny "existing user $u has login shell $cur";; esac
+            else
+                [[ "$cur" == "$shell" ]] || deny "existing user $u has shell $cur, expected $shell"
+        fi
+        if [[ "$u" == deploy ]]; then
+            [[ "$passwd" == x ]] || deny "deploy must use a shadow password field"
+            verify_deploy_account "$uid" "$gid"
         fi
         return 0
     fi
@@ -139,22 +170,25 @@ ensure_user() { # user home shell [password-field]
     local args=(--system --user-group --home-dir "$home" --no-create-home --shell "$shell")
     # "*" is "no password" without the "!" lock some sshd builds refuse key logins for.
     [[ $# -eq 0 ]] || args+=(--password "$1")
-    act "create system user $u: useradd ${args[*]} $u" sys useradd "${args[@]}" "$u"
+    act "create system user $u: useradd ${args[*]} $u" sys /usr/sbin/useradd "${args[@]}" "$u"
 }
 
 ensure_member() { # user group
-    if getent passwd "$1" >/dev/null && id -nG "$1" | tr ' ' '\n' | grep -qxF "$2"; then return 0; fi
-    act "add $1 to $2: usermod -aG $2 $1" sys usermod -aG "$2" "$1"
+    if helper /usr/bin/getent passwd "$1" >/dev/null && helper /usr/bin/id -nG "$1" | /usr/bin/tr ' ' '\n' | /usr/bin/grep -qxF "$2"; then return 0; fi
+    act "add $1 to $2: usermod -aG $2 $1" sys /usr/sbin/usermod -aG "$2" "$1"
 }
 
 do_dir() { # path mode user group
-    mkdir -p -- "$1"
-    chmod "$2" "$1"
+    /usr/bin/mkdir -p -- "$1"
+    /usr/bin/chmod "$2" "$1"
     own "$3:$4" "$1"
 }
 ensure_dir() { # path mode user group
-    local p="$R$1"
-    if [[ -L "$p" || ( -e "$p" && ! -d "$p" ) ]]; then die "$p exists and is not a directory"; fi
+    local p="$R$1" uid=0
+    if [[ "$3" == opgate && $TEST -eq 0 ]] && helper /usr/bin/getent passwd opgate >/dev/null; then
+        uid="$(helper /usr/bin/id -u opgate)" || deny "cannot resolve opgate UID"
+    fi
+    trusted_path "$p" dir optional "$uid"
     if [[ -d "$p" ]]; then
         [[ "$(attrs "$p")" == "$(want "$2" "$3" "$4")" ]] && return 0
         act "fix $1: mode $2, owner $3:$4 (now $(attrs "$p"))" do_dir "$p" "$2" "$3" "$4"
@@ -165,81 +199,97 @@ ensure_dir() { # path mode user group
 
 # Shared system directories: created if missing, otherwise left as the distro set them.
 ensure_parent() { # path
-    [[ -d "$R$1" && ! -L "$R$1" ]] && return 0
-    [[ ! -e "$R$1" && ! -L "$R$1" ]] || die "$R$1 exists and is not a directory"
+    trusted_path "$R$1" dir optional
+    [[ -d "$R$1" ]] && return 0
     act "create directory $1 (0755 root:root)" do_dir "$R$1" 0755 root root
 }
 
-# Copy next to the target, set mode and owner, then rename over it.
-do_file() { # src dst mode user group
-    local tmp; tmp="$(dirname -- "$2")/.$(basename -- "$2").install-tmp"
-    cp -- "$1" "$tmp"
-    chmod "$3" "$tmp"
+# Use an exclusive temp file beside the destination, and rename exactly over it.
+# The dot prefix keeps the temporary sudoers file outside sudo's include set.
+do_file() ( # src dst mode user group [sudoers|unit]
+    local tmp
+    trusted_path "${2%/*}" dir
+    trusted_path "$2" file optional
+    tmp="$(/usr/bin/mktemp -- "${2%/*}/.opgate-install.XXXXXXXX")"
+    trap '/usr/bin/rm -f -- "$tmp"' EXIT
+    /usr/bin/cp -- "$1" "$tmp"
+    /usr/bin/chmod "$3" "$tmp"
     own "$4:$5" "$tmp"
-    mv -f -- "$tmp" "$2"
-}
-ensure_file() { # src dst mode user group
+    case "${6:-}" in
+        sudoers) helper /usr/sbin/visudo -cf "$tmp" >/dev/null || die "visudo rejected $1";;
+        unit)
+            # Persist before replacing either unit. A failed reload leaves the
+            # marker for the next run, even if the on-disk units now match.
+            trusted_path "$RELOAD_MARKER" dir optional
+            /usr/bin/mkdir -p -- "$RELOAD_MARKER"
+            ;;
+    esac
+    /usr/bin/mv -T -- "$tmp" "$2"
+)
+ensure_file() { # src dst mode user group [sudoers|unit]
     local p="$R$2"
-    [[ ! -L "$p" ]] || die "$p is a symlink"
-    if [[ -f "$p" ]]; then
-        cmp -s -- "$1" "$p" && [[ "$(attrs "$p")" == "$(want "$3" "$4" "$5")" ]] && return 0
-        act "replace $2 from $1 (differs; sha256 $(sha "$1")…, $3 $4:$5)" do_file "$1" "$p" "$3" "$4" "$5"
+    trusted_path "$p" file optional
+    if [[ -f "$p" ]] && /usr/bin/cmp -s -- "$1" "$p" && [[ "$(attrs "$p")" == "$(want "$3" "$4" "$5")" ]]; then
         return 0
     fi
-    act "install $2 from $1 (sha256 $(sha "$1")…, $3 $4:$5)" do_file "$1" "$p" "$3" "$4" "$5"
+    local suffix=""
+    if [[ "${6:-}" == sudoers ]]; then suffix="; checked with visudo -cf first"; fi
+    act "install or update $2 from $1 (sha256 $(sha "$1")…, $3 $4:$5$suffix)" do_file "$1" "$p" "$3" "$4" "$5" "${6:-}"
 }
-ensure_file_if_absent() { # src dst mode user group
-    [[ -e "$R$2" || -L "$R$2" ]] && return 0
-    act "install example $2 from $1 ($3 $4:$5; not replaced on later runs)" do_file "$1" "$R$2" "$3" "$4" "$5"
-}
-
-do_sudoers() { # src dst
-    local tmp; tmp="$(dirname -- "$2")/.opgate.install-tmp"   # sudo ignores names with a dot
-    cp -- "$1" "$tmp"
-    chmod 0440 "$tmp"
-    own root:root "$tmp"
-    visudo -cf "$tmp" >/dev/null || { rm -f -- "$tmp"; die "visudo rejected $1"; }
-    mv -f -- "$tmp" "$2"
-}
-ensure_sudoers() {
-    local p="$R/etc/sudoers.d/opgate"
-    [[ ! -L "$p" ]] || die "$p is a symlink"
-    if [[ -f "$p" ]] && cmp -s -- "$SRC/sudoers.d-opgate" "$p" \
-       && [[ "$(attrs "$p")" == "$(want 0440 root root)" ]]; then
-        return 0
-    fi
-    act "install /etc/sudoers.d/opgate from $SRC/sudoers.d-opgate (0440 root:root, checked with visudo -cf first)" \
-        do_sudoers "$SRC/sudoers.d-opgate" "$p"
+ensure_config_file() { # src dst
+    local p="$R$2"
+    check_config_file "$p" optional
+    [[ -e "$p" ]] && return 0
+    act "install example $2 from $1 (0644 root:root)" do_file "$1" "$p" 0644 root root
 }
 
 ensure_symlink() { # link target
     local p="$R$1"
+    trusted_path "$p" link optional
     if [[ -L "$p" ]]; then
-        [[ "$(readlink -- "$p")" == "$2" ]] || die "$p points to $(readlink -- "$p"), expected $2"
+        [[ "$(/usr/bin/readlink -- "$p")" == "$2" ]] || deny "$p must point to $2"
         return 0
     fi
-    [[ ! -e "$p" ]] || die "$p exists and is not a symlink"
-    act "create symlink $1 -> $2" ln -s -- "$2" "$p"
+    act "create symlink $1 -> $2" /usr/bin/ln -sT -- "$2" "$p"
 }
 
-AUTH_KEYS_EXAMPLE='# One admin key per line. The forced command is the only thing deploy can run:
-# restrict,command="/usr/local/sbin/opgate-admin --ssh" ssh-ed25519 AAAA… admin-key'
-do_auth_keys() { # path
-    printf '%s\n' "$AUTH_KEYS_EXAMPLE" >"$1.install-tmp"
-    chmod 0640 "$1.install-tmp"
-    own root:deploy "$1.install-tmp"
-    mv -f -- "$1.install-tmp" "$1"
-}
+AUTH_OPTIONS='restrict,command="/usr/local/sbin/opgate-admin --ssh"'
+AUTH_KEYS_EXAMPLE="# One admin key per line. Each key must use these exact restrictions:
+# $AUTH_OPTIONS ssh-ed25519 AAAA… admin-key"
+do_auth_keys() ( # path
+    local tmp
+    trusted_path "${1%/*}" dir
+    tmp="$(/usr/bin/mktemp -- "${1%/*}/.opgate-keys.XXXXXXXX")"
+    trap '/usr/bin/rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$AUTH_KEYS_EXAMPLE" >"$tmp"
+    /usr/bin/chmod 0640 "$tmp"
+    own root:deploy "$tmp"
+    /usr/bin/mv -T -- "$tmp" "$1"
+)
 ensure_auth_keys() {
-    local p="$R/var/lib/opgate-deploy/.ssh/authorized_keys"
-    [[ -e "$p" || -L "$p" ]] && return 0
+    local p="$R/var/lib/opgate-deploy/.ssh/authorized_keys" line
+    local key='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:blank:]]+[A-Za-z0-9+/]+={0,2}([[:blank:]].*)?$'
+    trusted_path "$p" file optional
+    if [[ -f "$p" ]]; then
+        [[ "$(attrs "$p")" == "$(want 0640 root deploy)" ]] || deny "$p must be root:deploy 0640"
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:blank:]]*(#|$) ]] && continue
+            [[ "$line" == "$AUTH_OPTIONS "* && "${line#"$AUTH_OPTIONS "}" =~ $key ]] \
+                || deny "$p contains a key without the exact deploy restrictions"
+        done <"$p"
+        return 0
+    fi
     act "create /var/lib/opgate-deploy/.ssh/authorized_keys (0640 root:deploy, example line commented out)" do_auth_keys "$p"
 }
 
-do_systemd() { systemctl daemon-reload; systemctl enable opgate.service; }
+RELOAD_MARKER="$R/var/lib/opgate-build/.systemd-reload"
+do_systemd() {
+    helper /usr/bin/systemctl daemon-reload
+    helper /usr/bin/systemctl enable opgate.service opgate-admin.socket
+    if [[ -d "$RELOAD_MARKER" ]]; then /usr/bin/rmdir -- "$RELOAD_MARKER"; fi
+}
 
 steps() {
-    UNIT_CHANGED=0
     ensure_group opgate-clients
     ensure_user opgate /var/lib/opgate nologin
     ensure_user deploy /var/lib/opgate-deploy /bin/sh '*'
@@ -255,23 +305,30 @@ steps() {
     ensure_parent /etc/systemd/system
     ensure_parent /etc/sudoers.d
     ensure_dir /var/lib/opgate-build      0700 root root
-    # deploy's home and keys belong to root, so deploy cannot change its own forced command.
     ensure_dir /var/lib/opgate-deploy      0750 root deploy
     ensure_dir /var/lib/opgate-deploy/.ssh 0750 root deploy
     ensure_auth_keys
 
     ACTED=0
-    ensure_file "$SRC/opgate.service" /etc/systemd/system/opgate.service 0644 root root
-    UNIT_CHANGED=$ACTED
+    ensure_file "$SRC/opgate.service" /etc/systemd/system/opgate.service 0644 root root unit
+    ensure_file "$SRC/opgate-admin.socket" /etc/systemd/system/opgate-admin.socket 0644 root root unit
+    local units_changed="$ACTED"
+    ensure_file "$common"               /usr/local/libexec/opgate/opgate-deploy-common 0644 root root
     ensure_file "$SRC/opgate-admin"      /usr/local/sbin/opgate-admin     0755 root root
     ensure_file "$SRC/opgate-vault-pass" /usr/local/bin/opgate-vault-pass 0755 root root
-    ensure_sudoers
+    ensure_file "$SRC/sudoers.d-opgate"  /etc/sudoers.d/opgate           0440 root root sudoers
+    trusted_path "$R/usr/local/libexec/opgate/opgate" file optional
     ensure_symlink /usr/local/bin/opgate /usr/local/libexec/opgate/opgate
-    ensure_file_if_absent "$EXAMPLES/opgate.toml" /etc/opgate/opgate.toml 0644 root root
-    ensure_file_if_absent "$EXAMPLES/items.toml"  /etc/opgate/items.toml  0644 root root
+    ensure_config_file "$EXAMPLES/opgate.toml" /etc/opgate/opgate.toml
+    ensure_config_file "$EXAMPLES/items.toml"  /etc/opgate/items.toml
 
-    if [[ $UNIT_CHANGED -eq 1 ]] || ! systemctl is-enabled --quiet opgate.service; then
-        act "systemctl daemon-reload; systemctl enable opgate.service (not started: no binary yet)" do_systemd
+    trusted_path "$R/etc/systemd/system/multi-user.target.wants/opgate.service" link optional
+    trusted_path "$R/etc/systemd/system/sockets.target.wants/opgate-admin.socket" link optional
+    trusted_path "$RELOAD_MARKER" dir optional
+    if [[ "$units_changed" == 1 || -d "$RELOAD_MARKER" ]] ||
+       ! helper /usr/bin/systemctl is-enabled --quiet opgate.service ||
+       ! helper /usr/bin/systemctl is-enabled --quiet opgate-admin.socket; then
+        act "reload systemd and enable opgate.service and opgate-admin.socket" do_systemd
     fi
 }
 
@@ -279,11 +336,12 @@ steps() {
 steps
 
 next_steps() {
-    cat <<'EOF'
+    /usr/bin/cat <<'EOF'
 
 Next steps:
-  1. Install a pinned Go toolchain at /usr/local/go (root-owned).
-  2. Set build_source in /etc/opgate/opgate.toml (an absolute path or an https URL).
+  1. Install the pinned Go toolchain and populate its module cache as described in README.md.
+  2. Set build_source in /etc/opgate/opgate.toml to the public HTTPS repository URL.
+     Push the commit to that repository before installing it.
   3. Add the admin public key to /var/lib/opgate-deploy/.ssh/authorized_keys as
      restrict,command="/usr/local/sbin/opgate-admin --ssh" ssh-ed25519 AAAA… admin-key
   4. As root on a terminal: opgate-admin install <commit>

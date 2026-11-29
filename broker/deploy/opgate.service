@@ -2,11 +2,13 @@
 # to /etc/systemd/system/opgate.service (root 0644).
 [Unit]
 Description=opgate secrets broker
-After=network-online.target
+Requires=opgate-admin.socket
+After=network-online.target opgate-admin.socket
 Wants=network-online.target
 
 [Service]
 Type=simple
+Sockets=opgate-admin.socket
 User=opgate
 Group=opgate
 # No SupplementaryGroups=: systemd adds the user's groups from /etc/group, and

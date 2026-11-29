@@ -4,47 +4,58 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
 | File | Installed as | Purpose |
 |---|---|---|
-| `install.sh` | not installed | One-time setup: users, groups, directories, unit, sudoers, admin script. |
-| `opgate.service` | `/etc/systemd/system/opgate.service` (root 0644) | The daemon, as user `opgate`, sandboxed. |
+| `install.sh` | Run from the reviewed checkout | Sets up accounts, directories, units, sudoers and admin tools. |
+| `opgate.service` | `/etc/systemd/system/opgate.service` (root 0644) | Runs the daemon as user `opgate` in a sandbox. |
+| `opgate-admin.socket` | `/etc/systemd/system/opgate-admin.socket` (root 0644) | Creates the root-only admin listener and passes it to the daemon. |
+| `opgate-deploy-common` | `/usr/local/libexec/opgate/opgate-deploy-common` (root 0644) | Shared shell functions that verify privileged paths. |
 | `opgate-admin` | `/usr/local/sbin/opgate-admin` (root 0755) | The only root path into opgate: install, config, restart, reload, enrolment. |
 | `sudoers.d-opgate` | `/etc/sudoers.d/opgate` (root 0440) | Lets `deploy` run `opgate-admin` as root, and nothing else. |
 | `opgate-vault-pass` | `/usr/local/bin/opgate-vault-pass` (root 0755) | Ansible vault password client. |
 
-`install.sh` also creates the symlink `/usr/local/bin/opgate` to `/usr/local/libexec/opgate/opgate`, and copies `../examples/opgate.toml` and `../examples/items.toml` to `/etc/opgate/` only if those files do not exist.
+`install.sh` also creates the symlink `/usr/local/bin/opgate` to `/usr/local/libexec/opgate/opgate`, and copies `../examples/opgate.toml` and `../examples/items.toml` to `/etc/opgate/` when those files are absent. Existing configs must be regular root-owned files with mode 0644.
 
 ## First install
 
-1. As root, clone the repository to a root-owned directory and check out the commit you reviewed:
+1. As root, clone the repository to a root-owned directory and check out the reviewed commit.
 
    ```bash
-   git clone https://github.com/<owner>/agent-gate /root/agent-gate
+   git clone https://example.com/owner/agent-gate /root/agent-gate
    git -C /root/agent-gate checkout --detach <commit>
    ```
 
-   `install.sh` refuses to run if any directory from `/` down to its own files is writable by anyone but root. It copies `opgate-admin` from that directory, and bash reads a script while it runs, so a copy in your home directory, which agents can write to, is not safe to run as root.
+   Run the installer from this root-owned checkout because Bash reads the script as it executes. The installer checks the entire chain from `/` to its source files and privileged destinations for root ownership, symlinks and group or other write access.
 
-2. Preview the changes, then apply them:
+2. Preview the changes, then apply them.
 
    ```bash
    /root/agent-gate/broker/deploy/install.sh --owner <owner> --dry-run
    /root/agent-gate/broker/deploy/install.sh --owner <owner>
    ```
 
-   The script lists every change and asks once for `yes` on the terminal. There is no `--yes` flag. Running it again changes only what is missing or different, and it never deletes anything. Run it again the same way to update `opgate-admin`, the unit or the sudoers file.
+   The script lists every change and asks once for `yes` on the terminal. Rerun it to update the admin tools, units or sudoers file. It enables both units for future starts and leaves the current service state alone. A rerun retries a failed systemd reload even when the on-disk units already match.
 
-3. Install a pinned Go toolchain at `/usr/local/go`, owned by root.
+3. Install the pinned Go toolchain at `/usr/local/go`. From the reviewed root-owned checkout, seed the root-only module cache with the dependencies for the commit you plan to install. Repeat the download from an updated reviewed checkout when its dependencies change.
 
-4. Set `build_source` in `/etc/opgate/opgate.toml` to an `https` URL of the repository (recommended) or an absolute path to a working copy. Write it on one line as `build_source = "<value>"`. `opgate-admin` refuses values with quotes, backslashes or spaces, and anything other than an absolute path or an `https` URL. The commit hash decides what gets built, so the source does not need to be trusted. With an `https` source, no root process reads anything an agent can write. With a path, root runs `git upload-pack` in that working copy.
+   ```bash
+   /usr/bin/install -d -m 0700 /var/lib/opgate-build/modcache
+   cd /root/agent-gate/broker
+   GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+     GOMODCACHE=/var/lib/opgate-build/modcache /usr/local/go/bin/go mod download
+   ```
 
-5. Add the admin public key to `/var/lib/opgate-deploy/.ssh/authorized_keys`, one line per key:
+   Keep the toolchain and module cache root-owned and free of symlinks and group or other write access.
+
+4. Set `build_source` in `/etc/opgate/opgate.toml` to the public HTTPS repository URL on a single line, for example `build_source = "https://example.com/owner/agent-gate"`. Use a hostname and repository path. Push the reviewed commit to that remote before running `opgate-admin install`.
+
+5. Add the admin public key to `/var/lib/opgate-deploy/.ssh/authorized_keys` as root. Use one line per key with these exact options.
 
    ```text
    restrict,command="/usr/local/sbin/opgate-admin --ssh" ssh-ed25519 AAAA… admin-key
    ```
 
-   Do not add `pty` to the options. If `sshd` limits logins with `AllowUsers` or `AllowGroups`, add `deploy` to the list.
+   Configure the effective `sshd` policy for `deploy` with `AuthenticationMethods publickey` and only this root-controlled key file. Disable password and keyboard-interactive authentication, additional `AuthorizedKeysFile` paths, `AuthorizedKeysCommand`, and trusted user CAs for this account. Keep user-controlled login environments and SSH rc files disabled. If `sshd` uses `AllowUsers` or `AllowGroups`, include `deploy`.
 
-6. Bootstrap: as root on a terminal, run `opgate-admin install <commit>`. Because opgate is not running yet, the script prints the commit, subject, diff stat and SHA-256, and asks for `yes` on the terminal. The `deploy` login cannot do this step: a `deploy` session can never confirm on a terminal, because the agent controls that SSH client.
+6. Bootstrap from a root terminal with `opgate-admin install <commit>`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`.
 
 ## What install.sh creates
 
@@ -64,13 +75,13 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
 `deploy`'s home and keys belong to root, so `deploy` cannot change its own forced command. `sshd` accepts root-owned key files and reads them with the user's permissions, which the group bit allows.
 
-The `*` password field means "no password" without the `!` lock. Some `sshd` builds refuse key logins for locked accounts.
+The `*` shadow password field disables Unix password authentication and allows key login on hosts that reject locked accounts. The installer reuses `deploy` only if it has a unique system UID, the expected home and shell, the `deploy` primary group, no supplementary groups, and the `*` shadow field. It refuses an existing key file with incorrect ownership, mode or restrictions. Inspect and correct rejected legacy accounts and files as root before rerunning the installer.
 
 `/run/opgate` comes from `RuntimeDirectory=` in the unit (0750, opgate:opgate). The daemon sets its group to `opgate-clients`, as it does for the client socket and the audit log. That works without `SupplementaryGroups=` because systemd gives the service the groups `opgate` has in `/etc/group`.
 
 ## Admin path
 
-The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@localhost <command>`. The SSH login runs `opgate-admin --ssh`, which reads `$SSH_ORIGINAL_COMMAND`, accepts only lowercase letters, digits and single spaces, and allows exactly these commands:
+The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@localhost <command>`. Only the unprivileged `deploy` account can use `opgate-admin --ssh`. The wrapper reads `$SSH_ORIGINAL_COMMAND`, accepts only lowercase letters, digits and single spaces, and allows exactly these commands:
 
 - `status`
 - `install <40-hex commit>`
@@ -82,46 +93,49 @@ Anything else, including extra words, is refused with exit 2 before anything run
 
 The enrolment commands (`enroll-code`, `enroll-token <account> <set>`, `enroll-pushover`, `ssh-import <group>`, `ssh-new <group>`) are not available through SSH. They run only as root on a terminal. `ssh-import` reads the private key from stdin and the passphrase from the terminal; it takes no path argument.
 
-While opgate runs, every command except `status` waits for a one-time approval on the opgate page. `opgate-admin` prints the request ID and checks every 3 seconds for up to 10 minutes. While opgate is not running, `install`, `config` and `restart` (which starts it) ask for `yes` on the terminal instead. `reload` is refused.
+While opgate runs, commands that change state wait for a one-time approval on the opgate page, with the first passkey enrolment exception described below. `opgate-admin` prints the request ID and polls every 3 seconds within one 10-minute elapsed-time budget that includes the request and each poll. If the daemon is down, `deploy` cannot initiate changes. The owner can confirm `install`, `config` or `restart` with `yes` on a root terminal.
 
 ### install
 
 `opgate-admin install <commit>`:
 
-1. Fetches the commit by hash into root's clone `/var/lib/opgate-build/agent-gate` with hooks off (`core.hooksPath=/dev/null`), no submodules, no tags, and only the `file` and `https` transports.
-2. Checks it out detached, removes untracked files, and checks that `HEAD` is the commit.
+1. Fetches the commit by hash into root's clone `/var/lib/opgate-build/agent-gate` over HTTPS with hooks, submodule recursion, tags and redirects disabled.
+2. Checks it out detached, removes untracked files, and verifies `HEAD`. The `broker` directory and relative symlink targets must resolve inside the checkout and outside Git metadata. Absolute symlinks and local Go module replacements are refused.
 3. Reads the subject and `git diff --stat` against the installed commit (recorded in `/var/lib/opgate-build/installed-commit`) from root's clone, with terminal control characters removed.
-4. Builds as root with `/usr/local/go/bin/go build -trimpath` in a clean environment: `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org CGO_ENABLED=0 GOENV=off GOWORK=off`, with root-owned `GOCACHE` and `GOMODCACHE` under `/var/lib/opgate-build`.
+4. Builds as root with `/usr/local/go/bin/go build -trimpath -buildvcs=false` and `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. The build uses the pinned toolchain and the root-owned module cache under `/var/lib/opgate-build`. Missing dependencies fail the offline build.
 5. Asks for approval of the commit, subject, diff stat and SHA-256.
-6. Checks the hash again, copies the binary to `/usr/local/libexec/opgate/opgate.new` (root 0755), renames it over `opgate`, records the commit, and restarts opgate.
+6. Copies the binary to an exclusive temporary file in `/usr/local/libexec/opgate`, verifies the approved hash, and atomically installs it as root 0755. It records the commit and restarts opgate.
 
-Nothing an agent builds or writes is copied into place. Only one `opgate-admin` builds or stages at a time.
+Installs and config updates share a lock. The install reads `build_source` after acquiring it.
 
 ### config
 
-`opgate-admin config opgate|items` reads the new file from stdin (64 KiB at most), checks it with the installed binary (`opgate admin validate-config`), stages it in `/var/lib/opgate-build/staged/`, and asks for approval of the unified diff against `/etc/opgate/<file>.toml`. After approval it writes the file (root 0644, atomic rename) and reloads opgate. A `SIGHUP` alone reloads the file already in `/etc/opgate`.
+`opgate-admin config opgate|items` reads at most 64 KiB from stdin into a private directory under `/var/lib/opgate-build/staged/`. The upload has 30 seconds to finish and happens before the shared lock is acquired. With the lock held, the installed binary validates the staged file, and the admin tool requests approval of the unified diff against the current config. After approval it verifies the approved digest and atomically replaces the target as root 0644. It reloads opgate if running. A `SIGHUP` reloads the file already in `/etc/opgate`.
 
 ## Admin socket protocol
 
-`opgate-admin` reaches the daemon only by running `/usr/local/libexec/opgate/opgate admin <op> [args]` as root. That subcommand connects to `/run/opgate/admin.sock` (0600 root). Before running it, `opgate-admin` checks that the binary is a regular file owned by root and not writable by group or others. The `--*-file` arguments name root-only files in `/var/lib/opgate-build`; the `admin` subcommand, running as root, reads them and sends their contents over the socket, because the daemon (user `opgate`) cannot open them.
+`opgate-admin.socket` binds `/run/opgate-admin/admin.sock` as root:root 0600 in a root:root 0700 directory. `opgate.service` names the socket in `Sockets=`. The daemon receives the listener through systemd's `LISTEN_FDS` and checks that the peer UID is 0 on every admin connection. The group-accessible client listener remains under `/run/opgate`. The service runs with empty capability sets.
+
+`opgate-admin` invokes `/usr/local/libexec/opgate/opgate admin <op> [args]` as root after verifying the executable's full path. The CLI connects to the admin socket, except for local `validate-config`. It reads any `--*-file` arguments itself and sends the contents over the socket. The files are private to root under `/var/lib/opgate-build`.
 
 | Op | Input | Result |
 |---|---|---|
 | `status` | | Daemon status on stdout. |
-| `request install --commit <40hex> --subject-file <f> --diffstat-file <f> --sha256 <64hex>` | | Request ID on stdout (`[A-Za-z0-9_-]{1,64}`). |
-| `consume install:<commit>:<sha256>` | | Exit 0: the one-time grant existed and is now used. Exit 77: not approved yet. Any other exit: stop (78 for denied). |
-| `request config --file opgate\|items --diff-file <f> --sha256 <64hex>` | | Request ID. |
-| `consume config:<file>:<sha256>` | | As for `install`. |
-| `request admin --op <name>` | | Request ID, or `not-required` (see below). |
-| `consume admin:<name>` | | As for `install`. |
-| `validate-config --file <f> --kind opgate\|items` | | Exit 0 if the file is valid. |
+| `request install --commit <40hex> --subject-file <f> --diffstat-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the install payload, including the commit and binary SHA-256. |
+| `request config --file opgate\|items --diff-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the config kind, diff and config SHA-256. |
+| `request admin --op <name>` | | `<id> <redeem-token>` on stdout, or `not-required` for the first passkey enrolment. Binds the approval to the requested operation. |
+| `consume <id> --token-file <f>` | Token file contains one redeem token followed by a newline. | Exit 0 atomically redeems the approved request once. Exit 77 indicates the request is still pending. Exit 78 indicates denial. Any other exit stops polling. |
+| `cancel <id>` | | Cancels an unredeemed request, including an approved request. Already expired, redeemed or cancelled requests need no further action. |
+| `validate-config --file <f> --kind opgate\|items` | | Validates the supplied file locally and exits 0 if valid. |
 | `enroll-code` | | Prints a one-time passkey enrolment code. |
 | `enroll-token <account> <set>` | token on stdin | |
 | `enroll-pushover` | token on stdin | |
 | `ssh-import <group>` | PEM key, a newline, then the passphrase, on stdin | |
 | `ssh-new <group>` | | |
 
-`<name>` for `request admin` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. The daemon returns `not-required` only where no approver can exist yet: `enroll-code` before any passkey is registered. The daemon enforces approval for the enrolment ops itself; `opgate-admin` requesting a grant first is the client half of that check, not a replacement for it.
+The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes encoded as unpadded base64url (43 characters). The admin tool displays only the ID and passes the credential to the CLI through a private mode-0600 file. The daemon matches the ID and token to the original approval payload and consumes the grant atomically. The client attempts `cancel <id>` on exit or a trapped signal if redemption has not succeeded. The daemon expires unredeemed requests 10 minutes after creation, including approved requests left behind by a disconnected client.
+
+`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Only the first `enroll-code` can receive `not-required`, before any passkey is registered. The daemon enforces that condition and enforces approval for the enrolment operations itself.
 
 ## Sandboxing
 
@@ -129,4 +143,4 @@ The unit applies the sandboxing in the design spec. If `op` fails under `MemoryD
 
 ## Tests
 
-`tests/opgate_deploy_test.sh` runs both scripts unprivileged. `OPGATE_TEST=1` with `OPGATE_ROOT=<temp dir>` prefixes every path, prints user and group changes instead of making them, skips `chown` and the root checks, and keeps the caller's `PATH` so stubs answer for `git`, `go`, `systemctl`, `sudo` and `visudo`. Test mode refuses to run as root. Outside test mode `OPGATE_ROOT` is ignored and `PATH` is fixed, and `sudo`'s default `env_reset` keeps both variables away from a root process started by `deploy`.
+`tests/opgate_deploy_test.sh` runs both scripts unprivileged. `OPGATE_TEST=1` with `OPGATE_ROOT=<temp dir>` prefixes every path, prints user and group changes instead of making them, simulates root ownership checks with the fixture owner, and keeps the caller's `PATH` for test doubles. Test mode refuses to run as root. Production uses absolute helper paths and `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.

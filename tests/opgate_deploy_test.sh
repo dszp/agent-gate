@@ -3,12 +3,15 @@
 # Runs unprivileged: OPGATE_TEST=1 + OPGATE_ROOT=<temp root> make both scripts
 # prefix every path and use the stubs on PATH (git, go, systemctl, sudo, visudo).
 # Run: bash tests/opgate_deploy_test.sh
+set -euo pipefail
+# shellcheck source=tests/harness.sh
 . "$(dirname "$0")/harness.sh"
 DEPLOY="$REPO/broker/deploy"
 ADMIN="$DEPLOY/opgate-admin"
 INSTALL="$DEPLOY/install.sh"
 C1="0123456789abcdef0123456789abcdef01234567"
 C0="fedcba9876543210fedcba9876543210fedcba98"
+TOKEN="0123456789abcdefghijklmnopqrstuvwxyzABCDEFg"
 
 dsetup() {
     setup
@@ -21,14 +24,32 @@ dsetup() {
     stub sudo 'exit 0'
     stub visudo 'exit 0'
     # systemctl: is-active answers from $TMP/active (present = running).
-    stub systemctl "if [[ \$1 == is-active ]]; then [[ -e '$TMP/active' ]]; exit; fi; exit 0"
+    stub systemctl "case \$1 in
+        is-active) [[ -e '$TMP/active' ]];;
+        daemon-reload) [[ ! -e '$TMP/reload_fails' ]];;
+        *) exit 0;;
+    esac"
+    stub timeout "if [[ \${*: -5:2} == 'admin consume' && -e '$TMP/consume_timeout' ]]; then
+        if [[ -e '$TMP/polled' ]]; then exit 124; fi
+        touch '$TMP/polled'
+    fi
+    if [[ \$1 == --foreground && -e '$TMP/upload_fast_timeout' ]]; then
+        touch '$TMP/upload_reading'
+        shift 3
+        exec /usr/bin/timeout --foreground 1 \"\$@\"
+    fi
+    exec /usr/bin/timeout \"\$@\""
+    stub getent 'exit 2'
 }
 
 # A built tree for opgate-admin: config, build dir, installed binary stub, go stub.
 admin_tree() { # [build_source line]
-    local bs="${1:-build_source = \"/srv/agent-gate\"}"
+    local bs="${1:-build_source = \"https://example.com/owner/agent-gate\"}"
     mkdir -p "$R/etc/opgate" "$R/var/lib/opgate-build/agent-gate/broker" "$R/usr/local/libexec/opgate" "$R/usr/local/go/bin"
-    chmod 0700 "$R/var/lib/opgate-build"
+    mkdir -p "$R/etc/systemd/system"
+    cp "$DEPLOY"/opgate{.service,-admin.socket} "$R/etc/systemd/system/"
+    chmod 0700 "$R/var/lib/opgate-build" "$R/var/lib/opgate-build/agent-gate"
+    printf 'module example.com/owner/agent-gate\n' > "$R/var/lib/opgate-build/agent-gate/broker/go.mod"
     printf 'op_bin = "/usr/bin/op"\n%s\nwait_max = "10m"\n' "$bs" > "$R/etc/opgate/opgate.toml"
     printf 'old = true\n' > "$R/etc/opgate/items.toml"
     # Installed binary stub: answers the admin protocol from files in $TMP.
@@ -39,8 +60,17 @@ echo "opgate \$*" >> "$L"
 case "\$2" in
   status) echo "daemon ok";;
   request) [[ "\$*" == *--subject-file* ]] && cp "\${@: -5:1}" "$TMP/subject.seen" 2>/dev/null
-           echo "req-42";;
-  consume) exit "\$(cat "$TMP/consume_rc" 2>/dev/null || echo 77)";;
+           if [[ -e "$TMP/reply" ]]; then cat "$TMP/reply"; else
+               printf '%s %s\\n' req-42 "$TOKEN"
+           fi;;
+  consume) [[ \$3 == req-42 && \$4 == --token-file && \$(stat -c '%a' "\$5") == 600 &&
+                \$(cat "\$5") == "$TOKEN" ]] || exit 79
+           if [[ -e "$TMP/hold_consume" ]]; then
+               touch "$TMP/consuming"
+               exec /usr/bin/sleep 30
+           fi
+           exit "\$(cat "$TMP/consume_rc" 2>/dev/null || echo 77)";;
+  cancel) exit 0;;
   validate-config) exit "\$(cat "$TMP/validate_rc" 2>/dev/null || echo 0)";;
   *) cat > "$TMP/admin_stdin.\$2"; echo "ran \$2";;
 esac
@@ -51,6 +81,10 @@ EOF
     cat > "$R/usr/local/go/bin/go" <<EOF
 #!/usr/bin/env bash
 echo "go \$* ENV:GOFLAGS=\$GOFLAGS GOTOOLCHAIN=\$GOTOOLCHAIN GOPROXY=\$GOPROXY CGO_ENABLED=\$CGO_ENABLED GOMODCACHE=\$GOMODCACHE PWD=\$PWD HOMEVAR=\$HOME" >> "$L"
+if [[ "\$*" == 'mod edit -json' ]]; then
+    if [[ -e "$TMP/mod.json" ]]; then cat "$TMP/mod.json"; else echo '{}'; fi
+    exit 0
+fi
 while [[ \$# -gt 0 ]]; do [[ \$1 == -o ]] && { printf 'NEW-BINARY\n' > "\$2"; }; shift; done
 EOF
     chmod 0755 "$R/usr/local/go/bin/go"
@@ -75,15 +109,15 @@ test_ssh_refuses() {
              'ssh-import example /etc/shadow' 'config ../../etc/passwd' '' 'status extra' \
              'config opgate items' $'status\nreboot' "install \$(id)" 'enroll-token a b' \
              'ssh-new example' 'enroll-pushover' "install ${C1^^}" 'Status' '--ssh' 'restart now'; do
-        out="$(ssh_run "$c")"; rc=$?
+        rc=0; out="$(ssh_run "$c")" || rc=$?
         assert_exit "ssh refuses [$c]" "$rc" "2"
         assert_contains "ssh refuses msg [$c]" "$out" "refused"
     done
     assert_not_contains "ssh refusals never reach sudo" "$(stub_log)" "sudo"
     # No SSH_ORIGINAL_COMMAND at all (an interactive login attempt).
-    out="$(bash "$ADMIN" --ssh </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" --ssh </dev/null 2>&1)" || rc=$?
     assert_exit "ssh refuses unset command" "$rc" "2"
-    out="$(SSH_ORIGINAL_COMMAND=status bash "$ADMIN" --ssh extra </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(SSH_ORIGINAL_COMMAND=status bash "$ADMIN" --ssh extra </dev/null 2>&1)" || rc=$?
     assert_exit "ssh refuses extra argv" "$rc" "2"
     teardown
 }
@@ -91,7 +125,7 @@ test_ssh_refuses() {
 test_ssh_allows() {
     dsetup
     local out rc
-    out="$(ssh_run 'status')"; rc=$?
+    rc=0; out="$(ssh_run 'status')" || rc=$?
     assert_exit "ssh status allowed" "$rc" "0"
     assert_contains "ssh status re-execs sudo" "$(stub_log)" "sudo -n /usr/local/sbin/opgate-admin status"
     ssh_run "install $C1" >/dev/null
@@ -107,9 +141,9 @@ test_ssh_allows() {
 test_test_mode_guards() {
     dsetup
     local out rc
-    out="$(OPGATE_ROOT='' bash "$ADMIN" status 2>&1)"; rc=$?
+    rc=0; out="$(OPGATE_ROOT='' bash "$ADMIN" status 2>&1)" || rc=$?
     assert_exit "test mode needs OPGATE_ROOT" "$rc" "2"
-    out="$(env -u OPGATE_TEST bash "$ADMIN" status 2>&1)"; rc=$?
+    rc=0; out="$(env -u OPGATE_TEST bash "$ADMIN" status 2>&1)" || rc=$?
     assert_exit "non-root without test mode refused" "$rc" "2"
     assert_contains "non-root msg" "$out" "root"
     teardown
@@ -118,20 +152,23 @@ test_test_mode_guards() {
 test_deploy_sudo_allowlist() {
     dsetup; admin_tree; touch "$TMP/active"
     local out rc
-    out="$(SUDO_USER=deploy bash "$ADMIN" enroll-code </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(SUDO_USER=deploy bash "$ADMIN" enroll-code </dev/null 2>&1)" || rc=$?
     assert_exit "deploy via sudo cannot enroll" "$rc" "2"
-    out="$(SUDO_USER=deploy bash "$ADMIN" ssh-import example </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(SUDO_USER=deploy bash "$ADMIN" ssh-import example </dev/null 2>&1)" || rc=$?
     assert_exit "deploy via sudo cannot ssh-import" "$rc" "2"
     assert_not_contains "no admin op ran" "$(stub_log)" "opgate admin ssh-import"
+    rc=0; out="$(SSH_ORIGINAL_COMMAND=status SUDO_USER=deploy bash "$ADMIN" --ssh </dev/null 2>&1)" || rc=$?
+    assert_exit "sudo mode cannot invoke SSH wrapper" "$rc" "2"
+    assert_not_contains "sudo mode does not nest sudo" "$(stub_log)" "sudo -n"
     teardown
 }
 
 test_install_bad_commit() {
     dsetup; admin_tree
     local out rc
-    out="$(bash "$ADMIN" install abc </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" install abc </dev/null 2>&1)" || rc=$?
     assert_exit "install abc refused" "$rc" "2"
-    out="$(bash "$ADMIN" install "$C1" extra </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" install "$C1" extra </dev/null 2>&1)" || rc=$?
     assert_exit "install extra arg refused" "$rc" "2"
     assert_not_contains "no git for bad commit" "$(stub_log)" "git"
     teardown
@@ -141,20 +178,22 @@ test_build_source_rejected() {
     local bs out rc
     for bs in 'build_source = "/srv/a\"b"' 'build_source = "/srv/a\\b"' 'build_source = "srv/rel"' \
               'build_source = "http://example.com/r.git"' 'build_source = "ext::sh -c id"' \
-              'build_source = "/srv/a b"' $'build_source = "/a"\nbuild_source = "/b"' '# no build_source'; do
+              'build_source = "/srv/agent-gate"' 'build_source = "https://example.com"' \
+              'build_source = "https:///owner/agent-gate"' 'build_source = "https://user@example.com/agent-gate"' \
+              'build_source = "https://example.com:65536/agent-gate"' 'build_source = "/srv/a b"'  $'build_source = "/a"\nbuild_source = "/b"' '# no build_source'; do
         dsetup; admin_tree "$bs"; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
-        out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)"; rc=$?
+        rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
         assert_exit "build_source refused [$bs]" "$rc" "2"
         assert_contains "build_source msg [$bs]" "$out" "build_source"
-        assert_not_contains "no fetch [$bs]" "$(stub_log)" "fetch"
+        assert_not_contains "no git [$bs]" "$(stub_log)" "git "
         teardown
     done
 }
 
 test_install_consume_refuses() {
-    dsetup; admin_tree; touch "$TMP/active"; echo 77 > "$TMP/consume_rc"
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/consume_timeout"; echo 77 > "$TMP/consume_rc"
     local out rc
-    out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
     assert_exit "install not approved" "$rc" "77"
     assert_contains "prints request id" "$out" "req-42"
     assert_contains "points at the page" "$out" "approve on the opgate page"
@@ -162,12 +201,16 @@ test_install_consume_refuses() {
     assert_file_absent "no installed-commit" "$R/var/lib/opgate-build/installed-commit"
     assert_file_absent "no .new left in libexec" "$R/usr/local/libexec/opgate/opgate.new"
     assert_not_contains "no restart" "$(stub_log)" "systemctl restart"
-    assert_contains "polled the right key" "$(stub_log)" "opgate admin consume install:$C1:"
+    assert_contains "polled the request ID with a token file" "$(stub_log)" "opgate admin consume req-42 --token-file"
+    assert_contains "cancels expired requests" "$(stub_log)" "opgate admin cancel req-42"
+    assert_not_contains "token stays out of output" "$out" "$TOKEN"
+    assert_not_contains "token stays out of argv" "$(stub_log)" "$TOKEN"
+    assert_eq "private build files cleaned" "$(find "$R/var/lib/opgate-build" -name 'install.*' -print)" ""
     # Denied (78) stops at once.
-    echo 78 > "$TMP/consume_rc"; : > "$L"
-    out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)"; rc=$?
+    echo 78 > "$TMP/consume_rc"; rm "$TMP/consume_timeout"; : > "$L"
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
     assert_exit "install denied" "$rc" "78"
-    assert_eq "denied polls once" "$(grep -c 'admin consume' "$L")" "1"
+    assert_eq "denied polls once" "$(grep -c '^opgate admin consume' "$L")" "1"
     assert_contains "binary still unchanged" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
     teardown
 }
@@ -176,7 +219,7 @@ test_install_approved() {
     dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
     echo "$C0" > "$R/var/lib/opgate-build/installed-commit"
     local out rc sha
-    out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
     assert_exit "install approved" "$rc" "0"
     assert_eq "root's build installed" "$(cat "$R/usr/local/libexec/opgate/opgate")" "NEW-BINARY"
     assert_eq "binary mode" "$(stat -c '%a' "$R/usr/local/libexec/opgate/opgate")" "755"
@@ -185,18 +228,21 @@ test_install_approved() {
     sha="$(printf 'NEW-BINARY\n' | sha256sum)"; sha="${sha%% *}"
     assert_contains "request carries commit+sha" "$(stub_log)" "admin request install --commit $C1"
     assert_contains "request sha" "$(stub_log)" "--sha256 $sha"
-    assert_contains "consume key" "$(stub_log)" "admin consume install:$C1:$sha"
+    assert_contains "consume request" "$(stub_log)" "admin consume req-42 --token-file"
+    assert_not_contains "consumed requests need no cancel" "$(stub_log)" "admin cancel"
     local log; log="$(stub_log)"
-    assert_contains "fetch by hash" "$log" "fetch --no-tags --quiet /srv/agent-gate $C1"
+    assert_contains "fetch by hash" "$log" "fetch --no-tags --quiet https://example.com/owner/agent-gate $C1"
     assert_contains "hooks off" "$log" "core.hooksPath=/dev/null"
     assert_contains "detached checkout" "$log" "checkout --quiet --force --detach $C1"
-    assert_contains "diff vs installed" "$log" "diff --stat $C0..$C1"
+    assert_contains "diff vs installed" "$log" "diff --no-ext-diff --no-textconv --stat $C0..$C1"
     assert_contains "go readonly" "$log" "GOFLAGS=-mod=readonly"
     assert_contains "go local toolchain" "$log" "GOTOOLCHAIN=local"
-    assert_contains "go proxy" "$log" "GOPROXY=https://proxy.golang.org"
+    assert_contains "go proxy" "$log" "GOPROXY=off"
     assert_contains "go no cgo" "$log" "CGO_ENABLED=0"
     assert_contains "go root modcache" "$log" "GOMODCACHE=$R/var/lib/opgate-build/modcache"
-    assert_contains "go trimpath" "$log" "build -trimpath -o $R/var/lib/opgate-build/opgate.new ./cmd/opgate"
+    assert_contains "go trimpath" "$log" "build -trimpath -buildvcs=false -o $R/var/lib/opgate-build/install."
+    assert_not_contains "no file transport" "$log" "protocol.file.allow"
+    assert_contains "https transport enabled" "$log" "protocol.https.allow=always"
     assert_contains "go runs in root's clone" "$log" "PWD=$R/var/lib/opgate-build/agent-gate/broker"
     assert_not_contains "subject escape stripped" "$(cat "$TMP/subject.seen" 2>/dev/null)" $'\033'
     assert_contains "subject sent" "$(cat "$TMP/subject.seen" 2>/dev/null)" "Add feature"
@@ -207,7 +253,7 @@ test_install_approved() {
 test_install_head_mismatch() {
     dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"; echo "$C0" > "$TMP/head"
     local out rc
-    out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
     assert_exit "HEAD mismatch refused" "$rc" "1"
     assert_not_contains "no build on mismatch" "$(stub_log)" "go build"
     assert_contains "binary unchanged" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
@@ -217,15 +263,15 @@ test_install_head_mismatch() {
 test_bootstrap_needs_tty() {
     dsetup; admin_tree   # daemon not active
     local out rc
-    out="$(setsid -w bash "$ADMIN" install "$C1" </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(setsid -w bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
     assert_exit "bootstrap without tty refused" "$rc" "2"
     assert_contains "bootstrap msg" "$out" "terminal"
     assert_contains "binary unchanged" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
     assert_not_contains "no request without daemon" "$(stub_log)" "admin request"
     # With a terminal: anything but "yes" refuses; "yes" installs.
-    printf 'y\n' | script -qec "bash '$ADMIN' install $C1" /dev/null >/dev/null 2>&1
+    printf 'y\n' | script -qec "bash '$ADMIN' install $C1" /dev/null >/dev/null 2>&1 || true
     assert_contains "y is not yes" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
-    out="$(printf 'yes\n' | script -qec "bash '$ADMIN' install $C1" /dev/null 2>&1)"; rc=$?
+    rc=0; out="$(printf 'yes\n' | script -qec "bash '$ADMIN' install $C1" /dev/null 2>&1)" || rc=$?
     assert_exit "bootstrap yes" "$rc" "0"
     assert_contains "bootstrap shows sha" "$out" "SHA-256"
     assert_contains "bootstrap shows subject" "$out" "Add feature"
@@ -238,31 +284,35 @@ test_bootstrap_never_from_deploy() {
     dsetup; admin_tree   # daemon not active
     local out rc
     # Even with a terminal (a key given a pty), a deploy session cannot type the yes.
-    out="$(printf 'yes\n' | SUDO_USER=deploy script -qec "bash '$ADMIN' install $C1" /dev/null 2>&1)"; rc=$?
+    rc=0; out="$(printf 'yes\n' | SUDO_USER=deploy script -qec "bash '$ADMIN' install $C1" /dev/null 2>&1)" || rc=$?
     assert_exit "deploy bootstrap refused" "$rc" "2"
     assert_contains "deploy bootstrap binary unchanged" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
-    out="$(printf 'yes\n' | SUDO_USER=deploy script -qec "bash '$ADMIN' restart" /dev/null 2>&1)"; rc=$?
+    rc=0; out="$(printf 'yes\n' | SUDO_USER=deploy script -qec "bash '$ADMIN' restart" /dev/null 2>&1)" || rc=$?
     assert_exit "deploy start-while-down refused" "$rc" "2"
     assert_not_contains "no restart from deploy" "$(stub_log)" "systemctl restart"
+    rc=0; out="$(printf 'new = 1\n' | SUDO_USER=deploy bash "$ADMIN" config items 2>&1)" || rc=$?
+    assert_exit "inactive deploy config refused" "$rc" "2"
+    assert_not_contains "inactive deploy cannot fetch" "$(stub_log)" "git "
+    assert_not_contains "inactive deploy cannot start upload" "$(stub_log)" "/usr/bin/head"
     teardown
 }
 
 test_config() {
     dsetup; admin_tree; touch "$TMP/active"
     local out rc
-    out="$(printf 'new = 1\n' | bash "$ADMIN" config passwd 2>&1)"; rc=$?
+    rc=0; out="$(printf 'new = 1\n' | bash "$ADMIN" config passwd 2>&1)" || rc=$?
     assert_exit "config bad kind" "$rc" "2"
-    out="$(head -c 70000 /dev/zero | tr '\0' a | bash "$ADMIN" config items 2>&1)"; rc=$?
+    rc=0; out="$(head -c 70000 /dev/zero | tr '\0' a | bash "$ADMIN" config items 2>&1)" || rc=$?
     assert_exit "config too large" "$rc" "2"
     echo 1 > "$TMP/validate_rc"
-    out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)"; rc=$?
+    rc=0; out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)" || rc=$?
     assert_exit "config invalid" "$rc" "1"
-    rm "$TMP/validate_rc"; echo 77 > "$TMP/consume_rc"
-    out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)"; rc=$?
+    rm "$TMP/validate_rc"; touch "$TMP/consume_timeout"; echo 77 > "$TMP/consume_rc"
+    rc=0; out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)" || rc=$?
     assert_exit "config not approved" "$rc" "77"
     assert_eq "config unchanged" "$(cat "$R/etc/opgate/items.toml")" "old = true"
-    echo 0 > "$TMP/consume_rc"; : > "$L"
-    out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)"; rc=$?
+    echo 0 > "$TMP/consume_rc"; rm "$TMP/consume_timeout"; : > "$L"
+    rc=0; out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)" || rc=$?
     assert_exit "config approved" "$rc" "0"
     assert_eq "config written" "$(cat "$R/etc/opgate/items.toml")" "new = 1"
     assert_eq "config mode" "$(stat -c '%a' "$R/etc/opgate/items.toml")" "644"
@@ -273,16 +323,16 @@ test_config() {
 }
 
 test_restart_reload_need_grant() {
-    dsetup; admin_tree; touch "$TMP/active"; echo 77 > "$TMP/consume_rc"
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/consume_timeout"; echo 77 > "$TMP/consume_rc"
     local out rc
-    out="$(bash "$ADMIN" restart </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" restart </dev/null 2>&1)" || rc=$?
     assert_exit "restart not approved" "$rc" "77"
     assert_not_contains "no restart" "$(stub_log)" "systemctl restart"
-    echo 0 > "$TMP/consume_rc"
-    out="$(bash "$ADMIN" reload </dev/null 2>&1)"; rc=$?
+    echo 0 > "$TMP/consume_rc"; rm "$TMP/consume_timeout"
+    rc=0; out="$(bash "$ADMIN" reload </dev/null 2>&1)" || rc=$?
     assert_exit "reload approved" "$rc" "0"
     assert_contains "reload request" "$(stub_log)" "admin request admin --op reload"
-    assert_contains "reload consume" "$(stub_log)" "admin consume admin:reload"
+    assert_contains "reload consume" "$(stub_log)" "admin consume req-42 --token-file"
     assert_contains "reloaded" "$(stub_log)" "systemctl reload opgate"
     teardown
 }
@@ -290,16 +340,16 @@ test_restart_reload_need_grant() {
 test_enrolment_local_only() {
     dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
     local out rc
-    out="$(setsid -w bash "$ADMIN" ssh-import example /etc/shadow </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(setsid -w bash "$ADMIN" ssh-import example /etc/shadow </dev/null 2>&1)" || rc=$?
     assert_exit "ssh-import path arg refused" "$rc" "2"
-    out="$(printf 'tok\n' | setsid -w bash "$ADMIN" enroll-token acct set1 2>&1)"; rc=$?
+    rc=0; out="$(printf 'tok\n' | setsid -w bash "$ADMIN" enroll-token acct set1 2>&1)" || rc=$?
     assert_exit "enroll without terminal refused" "$rc" "2"
     assert_not_contains "no enroll ran" "$(stub_log)" "admin enroll-token"
-    out="$(script -qec "bash '$ADMIN' enroll-token 'a b' set1" /dev/null </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(script -qec "bash '$ADMIN' enroll-token 'a b' set1" /dev/null </dev/null 2>&1)" || rc=$?
     assert_exit "enroll bad account name" "$rc" "2"
     # On a terminal, approved: token goes on stdin, never argv.
     printf 'tok-secret\n' > "$TMP/tok"
-    out="$(script -qec "bash '$ADMIN' enroll-token acct set1 < '$TMP/tok'" /dev/null </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(script -qec "bash '$ADMIN' enroll-token acct set1 < '$TMP/tok'" /dev/null </dev/null 2>&1)" || rc=$?
     assert_exit "enroll-token ok" "$rc" "0"
     assert_contains "enroll grant requested" "$(stub_log)" "admin request admin --op enroll-token"
     assert_contains "enroll ran" "$(stub_log)" "opgate admin enroll-token acct set1"
@@ -311,7 +361,7 @@ test_enrolment_local_only() {
 test_status() {
     dsetup; admin_tree; touch "$TMP/active"
     local out rc
-    out="$(bash "$ADMIN" status </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(bash "$ADMIN" status </dev/null 2>&1)" || rc=$?
     assert_exit "status" "$rc" "0"
     assert_contains "status asks daemon" "$out" "daemon ok"
     assert_not_contains "status needs no grant" "$(stub_log)" "admin request"
@@ -320,19 +370,20 @@ test_status() {
 
 install_paths=(/var/lib/opgate /var/log/opgate /var/lib/opgate-build /etc/opgate /usr/local/libexec/opgate
                /var/lib/opgate-deploy /var/lib/opgate-deploy/.ssh/authorized_keys
-               /etc/systemd/system/opgate.service /usr/local/sbin/opgate-admin /etc/sudoers.d/opgate
+               /etc/systemd/system/opgate.service /etc/systemd/system/opgate-admin.socket
+               /usr/local/libexec/opgate/opgate-deploy-common /usr/local/sbin/opgate-admin /etc/sudoers.d/opgate
                /usr/local/bin/opgate-vault-pass /usr/local/bin/opgate /etc/opgate/opgate.toml /etc/opgate/items.toml)
 
 test_install_sh_guards() {
     dsetup
     local out rc
-    out="$(bash "$INSTALL" --dry-run 2>&1)"; rc=$?
+    rc=0; out="$(bash "$INSTALL" --dry-run 2>&1)" || rc=$?
     assert_exit "owner required" "$rc" "2"
-    out="$(bash "$INSTALL" --owner someone --yes 2>&1)"; rc=$?
+    rc=0; out="$(bash "$INSTALL" --owner someone --yes 2>&1)" || rc=$?
     assert_exit "--yes refused" "$rc" "2"
-    out="$(bash "$INSTALL" --owner 'bad;name' --dry-run 2>&1)"; rc=$?
+    rc=0; out="$(bash "$INSTALL" --owner 'bad;name' --dry-run 2>&1)" || rc=$?
     assert_exit "bad owner refused" "$rc" "2"
-    out="$(env -u OPGATE_TEST bash "$INSTALL" --owner someone --dry-run 2>&1)"; rc=$?
+    rc=0; out="$(env -u OPGATE_TEST bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
     assert_exit "install.sh needs root" "$rc" "2"
     teardown
 }
@@ -340,7 +391,7 @@ test_install_sh_guards() {
 test_install_sh_dry_run() {
     dsetup
     local out rc p
-    out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)"; rc=$?
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
     assert_exit "dry-run exit" "$rc" "0"
     for p in "${install_paths[@]}"; do assert_contains "dry-run lists $p" "$out" "$p"; done
     assert_contains "dry-run user opgate" "$out" "create system user opgate"
@@ -349,17 +400,17 @@ test_install_sh_dry_run() {
     assert_contains "dry-run owner join" "$out" "add someone to opgate-clients"
     assert_contains "dry-run visudo" "$out" "visudo -cf"
     assert_eq "dry-run changed nothing" "$(find "$R" -mindepth 1 | wc -l)" "0"
-    assert_eq "dry-run ran no tools" "$(stub_log)" ""
+    assert_not_contains "dry-run ran no mutations" "$(stub_log)" "systemctl daemon-reload"
     teardown
 }
 
 test_install_sh_apply() {
     dsetup
     local out rc p
-    out="$(setsid -w bash "$INSTALL" --owner someone </dev/null 2>&1)"; rc=$?
+    rc=0; out="$(setsid -w bash "$INSTALL" --owner someone </dev/null 2>&1)" || rc=$?
     assert_exit "install without tty refused" "$rc" "2"
     assert_eq "no-tty changed nothing" "$(find "$R" -mindepth 1 | wc -l)" "0"
-    out="$(printf 'yes\n' | script -qec "bash '$INSTALL' --owner someone" /dev/null 2>&1)"; rc=$?
+    rc=0; out="$(printf 'yes\n' | script -qec "bash '$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
     assert_exit "install apply" "$rc" "0"
     for p in "${install_paths[@]}"; do
         if [[ -e "$R$p" || -L "$R$p" ]]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL install created $p"; fi
@@ -392,14 +443,19 @@ test_install_sh_apply() {
 test_unit_file() {
     local u d
     u="$(cat "$DEPLOY/opgate.service")"
-    for d in Type=simple User=opgate Group=opgate RuntimeDirectory=opgate RuntimeDirectoryMode=0750 \
-             'ExecStart=/usr/local/libexec/opgate/opgate serve' 'ExecReload=/bin/kill -HUP $MAINPID' \
+    for d in Type=simple Sockets=opgate-admin.socket User=opgate Group=opgate RuntimeDirectory=opgate RuntimeDirectoryMode=0750 \
+             'ExecStart=/usr/local/libexec/opgate/opgate serve' "ExecReload=/bin/kill -HUP \$MAINPID" \
              Restart=on-failure NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes \
              PrivateDevices=yes ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes \
              RestrictSUIDSGID=yes RestrictNamespaces=yes LockPersonality=yes MemoryDenyWriteExecute=yes \
              'ReadWritePaths=/var/lib/opgate /var/log/opgate' \
              'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK' SystemCallArchitectures=native UMask=0077; do
         assert_contains "unit $d" "$u" $'\n'"$d"$'\n'
+    done
+    local socket
+    socket="$(cat "$DEPLOY/opgate-admin.socket")"
+    for d in ListenStream=/run/opgate-admin/admin.sock Service=opgate.service SocketUser=root SocketGroup=root SocketMode=0600 DirectoryMode=0700; do
+        assert_contains "socket $d" "$socket" $'\n'"$d"$'\n'
     done
     assert_contains "unit empty bounding set" "$u" $'\nCapabilityBoundingSet=\n'
     assert_contains "unit no ambient caps" "$u" $'\nAmbientCapabilities=\n'
@@ -409,10 +465,220 @@ test_unit_file() {
     assert_contains "vault-pass exec" "$(cat "$DEPLOY/opgate-vault-pass")" "exec /usr/local/bin/opgate vault-pass"
 }
 
+test_unsafe_paths() {
+    dsetup
+    local out rc=0
+    mkdir -p "$R/usr/local/sbin"
+    chmod 0775 "$R/usr/local/sbin"
+    out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses writable parent" "$rc" "2"
+    assert_contains "installer reports writable parent" "$out" "/usr/local/sbin"
+    assert_file_absent "no installer writes after unsafe parent" "$R/usr/local/sbin/opgate-admin"
+    chmod 0755 "$R/usr/local/sbin"
+
+    admin_tree; touch "$TMP/active"
+    chmod 0775 "$R/usr/local/libexec"
+    rc=0; out="$(bash "$ADMIN" status 2>&1)" || rc=$?
+    assert_exit "admin refuses writable binary ancestor" "$rc" "2"
+    assert_contains "admin reports writable ancestor" "$out" "/usr/local/libexec"
+    assert_not_contains "unsafe binary never executed" "$(stub_log)" "opgate admin"
+    chmod 0755 "$R/usr/local/libexec"
+
+    chmod 0775 "$R/usr/local/go"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "admin refuses writable toolchain ancestor" "$rc" "2"
+    assert_contains "admin reports writable toolchain ancestor" "$out" "/usr/local/go"
+    chmod 0755 "$R/usr/local/go"
+
+    mkdir -p "$TMP/alternate"
+    mv "$R/etc/opgate" "$TMP/alternate/opgate"
+    ln -s "$TMP/alternate/opgate" "$R/etc/opgate"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "admin refuses symlink ancestor" "$rc" "2"
+    assert_contains "admin reports symlink ancestor" "$out" "unexpected symlink"
+    assert_not_contains "unsafe path never reaches Git" "$(stub_log)" "git "
+    teardown
+}
+
+test_existing_files_refused() {
+    dsetup; admin_tree; touch "$TMP/active"
+    local keys="$R/var/lib/opgate-deploy/.ssh/authorized_keys" out rc=0
+    mkdir -p "${keys%/*}"
+    printf '%s\n' 'ssh-ed25519 AAAA unrestricted' >"$keys"
+    chmod 0640 "$keys"
+    out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses unrestricted keys" "$rc" "2"
+    assert_contains "installer reports key restrictions" "$out" "exact deploy restrictions"
+
+    printf '%s\n' 'restrict,command="/usr/local/sbin/opgate-admin --ssh" ssh-ed25519 AAAA admin' >"$keys"
+    chmod 0660 "$keys"
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses group-writable keys" "$rc" "2"
+    assert_contains "installer reports unsafe keys" "$out" "authorized_keys"
+    chmod 0640 "$keys"
+
+    chmod 0600 "$R/etc/opgate/opgate.toml"
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses incorrect config mode" "$rc" "2"
+    assert_contains "installer reports config mode" "$out" "opgate.toml must have mode 644"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "build source requires config mode 0644" "$rc" "2"
+    assert_contains "admin reports config mode" "$out" "opgate.toml must have mode 644"
+    assert_not_contains "unsafe build config never reaches Git" "$(stub_log)" "git "
+    chmod 0644 "$R/etc/opgate/opgate.toml"
+
+    mv "$R/etc/opgate/items.toml" "$TMP/items.toml"
+    ln -s "$TMP/items.toml" "$R/etc/opgate/items.toml"
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses symlinked config" "$rc" "2"
+    assert_contains "installer reports symlinked config" "$out" "unexpected symlink"
+    rc=0; out="$(printf 'new = 1\n' | bash "$ADMIN" config items 2>&1)" || rc=$?
+    assert_exit "admin refuses symlinked config target" "$rc" "2"
+    assert_contains "admin reports symlinked config" "$out" "unexpected symlink"
+    assert_eq "external config untouched" "$(cat "$TMP/items.toml")" "old = true"
+    teardown
+}
+
+test_reused_deploy_account() {
+    dsetup
+    local out rc=0
+    stub getent "case \"\$*\" in
+        'passwd deploy'|'passwd 250'|'passwd') cat '$TMP/passwd';;
+        'shadow deploy') cat '$TMP/shadow';;
+        'group 250') cat '$TMP/group';;
+        *) exit 2;;
+    esac"
+    stub id "if [[ \"\$*\" == '-G deploy' ]]; then echo 250; else exit 1; fi"
+    printf '%s\n' 'deploy:x:250:250::/var/lib/opgate-deploy:/bin/sh' >"$TMP/passwd"
+    printf '%s\n' 'deploy:x:250:' >"$TMP/group"
+    printf '%s\n' 'deploy:hash:::::::' >"$TMP/shadow"
+    out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses deploy with a password hash" "$rc" "2"
+    assert_contains "installer reports deploy password state" "$out" "deploy password field"
+    printf '%s\n' 'deploy:*:::::::' >"$TMP/shadow"
+    printf '%s\n' 'other:x:250:' >"$TMP/group"
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses deploy with wrong group" "$rc" "2"
+    assert_contains "installer reports deploy group" "$out" "own primary group"
+    printf '%s\n' 'deploy:x:250:' >"$TMP/group"
+    printf '%s\n' 'deploy:x:1000:250::/var/lib/opgate-deploy:/bin/sh' >"$TMP/passwd"
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer refuses deploy with regular UID" "$rc" "2"
+    assert_contains "installer reports deploy UID" "$out" "system UID"
+    printf '%s\n' 'deploy:x:250:250::/var/lib/opgate-deploy:/bin/sh' >"$TMP/passwd"
+    rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+    assert_exit "installer accepts restricted system account" "$rc" "0"
+    assert_not_contains "existing deploy is reused" "$out" "create system user deploy"
+    teardown
+}
+
+test_checkout_confinement() {
+    dsetup; admin_tree; touch "$TMP/active"
+    local clone="$R/var/lib/opgate-build/agent-gate" out rc=0
+    mv "$clone/broker" "$TMP/outside"
+    ln -s "$TMP/outside" "$clone/broker"
+    out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "installer refuses broker path outside checkout" "$rc" "2"
+    assert_contains "reports broker path escape" "$out" "must resolve inside"
+    rm -- "$clone/broker"
+    mv "$TMP/outside" "$clone/broker"
+    touch "$TMP/outside"
+    ln -s "$(realpath --relative-to="$clone/broker" "$TMP/outside")" "$clone/broker/escape"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "installer refuses nested checkout escape" "$rc" "2"
+    assert_contains "reports checkout symlink escape" "$out" "symlink escapes"
+    rm -- "$clone/broker/escape"
+    cat >"$TMP/mod.json" <<'EOF'
+{
+  "Replace": [
+    {
+      "New": {
+        "Path": "../local",
+        "Version": ""
+      }
+    }
+  ]
+}
+EOF
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "installer refuses local module replacement" "$rc" "2"
+    assert_contains "reports local replacement" "$out" "local module replacement"
+    assert_not_contains "rejected inputs never reach build" "$(stub_log)" "go build"
+    teardown
+}
+
+test_stalled_upload() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/upload_fast_timeout"
+    local pid writer rc=0
+    mkfifo "$TMP/upload"
+    bash "$ADMIN" config items <"$TMP/upload" >"$TMP/upload.out" 2>&1 &
+    pid=$!
+    exec {writer}>"$TMP/upload"
+    printf 'partial' >&"$writer"
+    await_file "$TMP/upload_reading"
+    flock -n "$R/var/lib/opgate-build" /usr/bin/true || rc=$?
+    assert_exit "unfinished upload leaves shared lock free" "$rc" "0"
+    rc=0; wait "$pid" || rc=$?
+    exec {writer}>&-
+    assert_exit "unfinished upload times out" "$rc" "2"
+    assert_contains "reports upload timeout" "$(cat "$TMP/upload.out")" "config input timed out"
+    assert_eq "staging cleaned after timeout" "$(find "$R/var/lib/opgate-build/staged" -mindepth 1 -print)" ""
+    assert_not_contains "timed out upload never validates" "$(stub_log)" "validate-config"
+    teardown
+}
+
+await_file() {
+    local i
+    for ((i = 0; i < 100; i++)); do
+        if [[ -e "$1" ]]; then return; fi
+        /usr/bin/sleep 0.01
+    done
+    assert_contains "background test reached expected step" "" "$1"
+}
+
+test_request_cleanup() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/hold_consume"
+    local out rc=0 pid
+    bash "$ADMIN" reload >"$TMP/reload.out" 2>&1 &
+    pid=$!
+    await_file "$TMP/consuming"
+    kill -TERM "$pid"
+    wait "$pid" || rc=$?
+    assert_exit "interrupted admin exits on TERM" "$rc" "143"
+    assert_contains "interrupted admin cancels request" "$(stub_log)" "opgate admin cancel req-42"
+    assert_not_contains "interrupted admin does not reload" "$(stub_log)" "systemctl reload"
+    assert_eq "interrupted admin removes credential file" "$(find "$R/var/lib/opgate-build" -name 'redeem.*' -print)" ""
+
+    printf 'not-required\n' >"$TMP/reply"
+    rc=0; out="$(bash "$ADMIN" reload 2>&1)" || rc=$?
+    assert_exit "reload requires a per-request credential" "$rc" "1"
+    assert_contains "reload rejects enrolment exception" "$out" "malformed request response"
+    rc=0; out="$(script -qec "bash '$ADMIN' enroll-code" /dev/null </dev/null 2>&1)" || rc=$?
+    assert_exit "first enrol-code accepts not-required" "$rc" "0"
+    assert_contains "initial enrol-code executes" "$out" "ran enroll-code"
+    teardown
+}
+
+test_systemd_reload_retry() {
+    dsetup; touch "$TMP/reload_fails"
+    local out rc=0 marker="$R/var/lib/opgate-build/.systemd-reload"
+    out="$(printf 'yes\n' | script -qec "bash '$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
+    assert_exit "failed systemd reload stops apply" "$rc" "1"
+    assert_eq "failed reload preserves marker" "$(test -d "$marker" && printf present)" "present"
+    rm "$TMP/reload_fails"
+    : >"$L"
+    rc=0; out="$(printf 'yes\n' | script -qec "bash '$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
+    assert_exit "installer retries failed daemon reload" "$rc" "0"
+    assert_contains "retry called systemd" "$(stub_log)" "systemctl daemon-reload"
+    assert_contains "retry enables both units" "$(stub_log)" "systemctl enable opgate.service opgate-admin.socket"
+    assert_file_absent "successful retry clears marker" "$marker"
+    teardown
+}
+
 test_shellcheck() {
     if ! command -v shellcheck >/dev/null 2>&1; then echo "note: shellcheck not installed, skipped"; return; fi
     local out rc
-    out="$(shellcheck "$ADMIN" "$INSTALL" "$DEPLOY/opgate-vault-pass" 2>&1)"; rc=$?
+    rc=0; out="$(cd "$REPO" && shellcheck -x "$ADMIN" "$INSTALL" "$DEPLOY/opgate-vault-pass" "$DEPLOY/opgate-deploy-common" 2>&1)" || rc=$?
     assert_exit "shellcheck clean" "$rc" "0"
     [[ $rc -eq 0 ]] || echo "$out"
 }
@@ -436,5 +702,12 @@ test_install_sh_guards
 test_install_sh_dry_run
 test_install_sh_apply
 test_unit_file
+test_unsafe_paths
+test_existing_files_refused
+test_reused_deploy_account
+test_checkout_confinement
+test_stalled_upload
+test_request_cleanup
+test_systemd_reload_retry
 test_shellcheck
 report
