@@ -1,0 +1,1274 @@
+// Package web serves the approval page: the owner sees pending agent requests
+// and what is unlocked, ticks what to allow, and approves it with one passkey
+// assertion.
+//
+// The page never decides what gets executed. /api/begin turns the ticked
+// selection into an approve.Payload built from server state (pending entries
+// are looked up by ID; no project or ref text from the browser is trusted),
+// issues a challenge over it, and returns plain-language summary lines built
+// from that stored payload. /api/finish verifies the assertion, redeems the
+// challenge and hands exactly the stored payload to Deps.Apply. Nothing in the
+// finish request other than the assertion and the PRF output is read.
+//
+// Text that agents control (project, ref, reason) and anything derived from
+// it is passed through visible() before it reaches the page or a summary line:
+// format characters such as bidi overrides and zero-width spaces are rendered
+// as ⟦U+XXXX⟧ so a ref cannot display differently from the bytes being signed.
+package web
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"mime"
+	"net/http"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/dszp/agent-gate/broker/internal/approve"
+	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"github.com/dszp/agent-gate/broker/internal/store"
+)
+
+//go:embed static
+var staticFS embed.FS
+
+const (
+	maxBody      = 64 << 10
+	displayMax   = 300 // runes of agent text shown before truncating
+	labelMax     = 64
+	prfMax       = 64
+	rateN        = 10
+	rateWindow   = time.Minute
+	heldTTL      = 2 * time.Minute // registrations and unapproved new credentials live this long
+	heldMax      = 16
+	regMax       = 256
+	activityN    = 50
+	unresolved   = "name unresolved until armed"
+	removePrefix = "remove-passkey "
+)
+
+// Deps are the broker parts the page reads and the daemon hooks it calls.
+type Deps struct {
+	Config     *config.Config
+	Items      *config.Items
+	Store      *store.Store
+	Grants     *grants.State
+	Audit      *audit.Log
+	Challenges *approve.Challenges
+	Verifier   approve.Verifier
+	// PRFSalt is the fixed PRF input the seal's wraps were made with. It is
+	// sent to the browser only in a /api/begin response whose payload needs
+	// sealed data.
+	PRFSalt []byte
+	Clock   grants.Clock
+	// WhoIs maps a request's remote address to the tailnet node's stable ID
+	// (tsnet LocalClient.WhoIs in production). Every request from a node not
+	// in Config.AllowedNodes is refused.
+	WhoIs func(remoteAddr string) (nodeID string, err error)
+	// Apply executes a verified payload: the one stored when the challenge
+	// was issued, never anything from the finish request. pk is the passkey
+	// that signed, prf its PRF output (nil when absent; unauthenticated, so
+	// only the seal unwrap may consume it), platform from approve.Platform.
+	//
+	// The daemon must execute every component: Approvals plus Pending (store
+	// the approvals, answer waiters, remove the pending rows), Once (grant
+	// one-time use bound to each request), Deny (answer waiters with denied,
+	// set the cooldown, remove the rows), Unlock (unseal with prf, then
+	// grants.Apply), Action "revoke" (remove each listed approval) and
+	// Action "admin" with Admin "remove-passkey <id>" (remove the passkey and
+	// its seal wrap). Approval.Passkey is left empty in the payload because
+	// the signing key is not known when it is issued; record pk.ID.
+	//
+	// add-passkey payloads are not passed to Apply: only this package holds
+	// the new credential, and it stores it after checking it against the
+	// signed NewPasskey.
+	Apply func(p approve.Payload, pk store.Passkey, prf []byte, platform string) error
+	// EnrollCode consumes a root-printed one-time code. It is consulted only
+	// while no passkey is registered.
+	EnrollCode func(code string) bool
+}
+
+type regEntry struct {
+	enrol bool
+	exp   time.Time
+}
+
+type heldCred struct {
+	pk  store.Passkey
+	exp time.Time
+}
+
+type server struct {
+	d       Deps
+	allowed map[string]bool
+	static  fs.FS
+	mux     *http.ServeMux
+
+	beginRate, regRate, refusedRate limiter
+
+	mu   sync.Mutex
+	regs map[string]regEntry // registration challenge -> how it was authorized
+	held map[string]heldCred // registration challenge -> credential awaiting approval
+}
+
+// New returns the page's handler. It panics on a nil required dependency,
+// which is a wiring bug.
+func New(d Deps) http.Handler {
+	if d.Config == nil || d.Items == nil || d.Store == nil || d.Grants == nil || d.Audit == nil ||
+		d.Challenges == nil || d.Clock == nil || d.WhoIs == nil || d.Apply == nil || d.EnrollCode == nil {
+		panic("web: missing dependency")
+	}
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		panic(err)
+	}
+	s := &server{
+		d: d, allowed: map[string]bool{}, static: sub, mux: http.NewServeMux(),
+		regs: map[string]regEntry{}, held: map[string]heldCred{},
+	}
+	for _, n := range d.Config.AllowedNodes {
+		s.allowed[n] = true
+	}
+	s.mux.HandleFunc("GET /{$}", s.page)
+	s.mux.HandleFunc("GET /r/{id}", s.page)
+	for _, f := range []string{"app.js", "app.css", "manifest.webmanifest", "icon-192.png", "icon-512.png"} {
+		s.mux.HandleFunc("GET /"+f, s.asset(f))
+	}
+	s.mux.HandleFunc("GET /api/state", s.state)
+	s.mux.HandleFunc("POST /api/begin", s.begin)
+	s.mux.HandleFunc("POST /api/finish", s.finish)
+	s.mux.HandleFunc("POST /api/lock", s.lock)
+	s.mux.HandleFunc("POST /api/register/begin", s.registerBegin)
+	s.mux.HandleFunc("POST /api/register/finish", s.registerFinish)
+	return s
+}
+
+// --- gate: headers, node allowlist, method, origin ---
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+
+	node, err := s.d.WhoIs(r.RemoteAddr)
+	if err != nil || !s.allowed[node] {
+		if s.refusedRate.allow(s.d.Clock.Now()) { // a refused node cannot flood the log
+			detail := "node not allowed: " + node
+			if err != nil {
+				detail = "whois failed"
+			}
+			s.audit(audit.Event{Type: "web-refused", Result: "refused", Detail: visible(detail + " from " + r.RemoteAddr)})
+		}
+		apiError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		apiError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	// Browsers send Origin on every POST; a missing one is not the page.
+	origin := r.Header.Get("Origin")
+	if (origin != "" || r.Method == http.MethodPost) && origin != s.d.Verifier.Origin {
+		apiError(w, http.StatusForbidden, "foreign origin")
+		return
+	}
+	if r.Method == http.MethodPost {
+		if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct != "application/json" {
+			apiError(w, http.StatusUnsupportedMediaType, "send application/json")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *server) audit(e audit.Event) {
+	// A failed audit write must not change what the page answers; the
+	// daemon's own writes surface log failures.
+	_ = s.d.Audit.Write(e)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func apiError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// decode reads one JSON value. strict rejects unknown fields.
+func decode(w http.ResponseWriter, r *http.Request, into any, strict bool) bool {
+	dec := json.NewDecoder(r.Body)
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(into); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			apiError(w, http.StatusRequestEntityTooLarge, "request too large")
+		} else {
+			apiError(w, http.StatusBadRequest, "bad request body")
+		}
+		return false
+	}
+	return true
+}
+
+// limiter allows rateN events per rateWindow across all callers.
+type limiter struct {
+	mu sync.Mutex
+	at []time.Time
+}
+
+func (l *limiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keep := l.at[:0]
+	for _, t := range l.at {
+		if now.Sub(t) < rateWindow {
+			keep = append(keep, t)
+		}
+	}
+	l.at = keep
+	if len(l.at) >= rateN {
+		return false
+	}
+	l.at = append(l.at, now)
+	return true
+}
+
+// --- static ---
+
+var contentTypes = map[string]string{
+	".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+	".css": "text/css; charset=utf-8", ".webmanifest": "application/manifest+json",
+	".png": "image/png",
+}
+
+func (s *server) serveFile(w http.ResponseWriter, name string) {
+	b, err := fs.ReadFile(s.static, name)
+	if err != nil {
+		apiError(w, http.StatusNotFound, "not found")
+		return
+	}
+	w.Header().Set("Content-Type", contentTypes[name[strings.LastIndexByte(name, '.'):]])
+	w.Write(b)
+}
+
+func (s *server) page(w http.ResponseWriter, _ *http.Request) { s.serveFile(w, "index.html") }
+
+func (s *server) asset(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { s.serveFile(w, name) }
+}
+
+// --- display helpers ---
+
+// hidden reports runes that render invisibly or reorder text.
+func hidden(r rune) bool {
+	return r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+		unicode.In(r, unicode.Zl, unicode.Zp, unicode.Co) || (unicode.Is(unicode.Zs, r) && r != ' ') ||
+		unicode.Is(unicode.Variation_Selector, r)
+}
+
+// visible marks hidden runes as ⟦U+XXXX⟧ and truncates after displayMax
+// runes of the original text, saying how many were left out.
+func visible(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n == displayMax {
+			fmt.Fprintf(&b, "… (%d more characters)", utf8.RuneCountInString(s)-n)
+			break
+		}
+		if hidden(r) {
+			fmt.Fprintf(&b, "⟦U+%04X⟧", r)
+		} else {
+			b.WriteRune(r)
+		}
+		n++
+	}
+	return b.String()
+}
+
+func label(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > labelMax {
+		s = string([]rune(s)[:labelMax])
+	}
+	if s == "" {
+		return "passkey"
+	}
+	return s
+}
+
+// displayName looks a ref up in the non-secret names cache.
+func displayName(ref string, names store.NameCache) string {
+	r, err := manifest.ParseRef(ref)
+	if err != nil {
+		return unresolved
+	}
+	keys := []string{r.Vault + "/" + r.Item}
+	if r.Field != "" {
+		keys = append([]string{r.Vault + "/" + r.Item + "/" + r.Field}, keys...)
+	}
+	for _, k := range keys {
+		if item, ok := names.Items[k]; ok {
+			if v, ok := names.Vaults[r.Vault]; ok {
+				return visible(v + " / " + item)
+			}
+			return visible(item)
+		}
+	}
+	return unresolved
+}
+
+func fmtDur(d time.Duration) string {
+	switch {
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", d/time.Hour)
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%dm", d/time.Minute)
+	}
+	return d.String()
+}
+
+// durRe admits what the page's chips and Custom field produce. It keeps
+// ParseFloat's extras (inf, nan, exponents, hex, signs) away from
+// config.ParseDuration, which would otherwise accept them.
+var durRe = regexp.MustCompile(`^[0-9]{1,5}(\.[0-9]{1,3})?[mhd]?$`)
+
+func parseDur(s string, max time.Duration) (time.Duration, error) {
+	if !durRe.MatchString(s) {
+		return 0, fmt.Errorf("invalid duration %q", visible(s))
+	}
+	d, err := config.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 || d > max {
+		return 0, fmt.Errorf("duration must be more than 0 and at most %s", fmtDur(max))
+	}
+	return d, nil
+}
+
+type chip struct {
+	Label   string `json:"label"`
+	Value   string `json:"value"`
+	Default bool   `json:"default,omitempty"`
+}
+
+func chips(def, max time.Duration) []chip {
+	var out []chip
+	for _, d := range config.Chips(def, max) {
+		out = append(out, chip{fmtDur(d), fmtDur(d), d == def})
+	}
+	return out
+}
+
+func approvalID(a store.Approval) string {
+	h := sha256.Sum256([]byte(a.Project + "\x00" + a.Ref))
+	return base64.RawURLEncoding.EncodeToString(h[:12])
+}
+
+func spkiHash(spki []byte) string {
+	h := sha256.Sum256(spki)
+	return hex.EncodeToString(h[:])
+}
+
+func stamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// --- state ---
+
+type pendingView struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Project   string `json:"project"`
+	Ref       string `json:"ref"`
+	Action    string `json:"action,omitempty"`
+	Display   string `json:"display"`
+	Reason    string `json:"reason"`
+	Sensitive bool   `json:"sensitive"`
+	First     string `json:"first"`
+	Last      string `json:"last"`
+	Count     int    `json:"count"`
+	Waiting   int    `json:"waiting"`
+	Selected  bool   `json:"selected"`
+}
+
+type itemView struct {
+	Name     string `json:"name"`
+	Label    string `json:"label"`
+	Kind     string `json:"kind"`
+	Mode     string `json:"mode"`
+	Uses     int    `json:"uses,omitempty"`
+	Max      string `json:"max"`
+	Chips    []chip `json:"chips,omitempty"`
+	Until    string `json:"until,omitempty"`
+	UsesLeft int    `json:"usesLeft,omitempty"`
+}
+
+type presetView struct {
+	Name  string   `json:"name"`
+	Label string   `json:"label"`
+	Items []string `json:"items"`
+	Chips []chip   `json:"chips"`
+}
+
+type tierView struct {
+	Max   string `json:"max"`
+	Chips []chip `json:"chips"`
+}
+
+type unlockView struct {
+	Arm     tierView     `json:"arm"`
+	Open    tierView     `json:"open"`
+	Items   []itemView   `json:"items"`
+	Presets []presetView `json:"presets"`
+}
+
+type statusView struct {
+	Arm      string     `json:"arm,omitempty"`
+	Open     string     `json:"open,omitempty"`
+	OpenSets []string   `json:"openSets"`
+	Items    []itemView `json:"items"`
+}
+
+type refView struct {
+	ID         string `json:"id"`
+	Ref        string `json:"ref"`
+	Display    string `json:"display"`
+	ApprovedAt string `json:"approvedAt"`
+}
+
+type projectView struct {
+	Project string    `json:"project"`
+	Refs    []refView `json:"refs"`
+}
+
+type eventView struct {
+	Time     string `json:"time"`
+	Type     string `json:"type"`
+	Project  string `json:"project,omitempty"`
+	Ref      string `json:"ref,omitempty"`
+	Item     string `json:"item,omitempty"`
+	Tier     string `json:"tier,omitempty"`
+	Result   string `json:"result,omitempty"`
+	Word     string `json:"word,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Duration string `json:"duration,omitempty"`
+}
+
+type passkeyView struct {
+	ID            string          `json:"id"`
+	Label         string          `json:"label"`
+	Authenticator string          `json:"authenticator"`
+	Created       string          `json:"created"`
+	LastUsed      string          `json:"lastUsed,omitempty"`
+	PRF           map[string]bool `json:"prf"`
+}
+
+type stateView struct {
+	RPID       string          `json:"rpId"`
+	Enroll     bool            `json:"enroll"`
+	RequirePRF bool            `json:"requirePrf"`
+	PRF        map[string]bool `json:"prfEvidence"`
+	Status     statusView      `json:"status"`
+	Pending    []pendingView   `json:"pending"`
+	Unlock     unlockView      `json:"unlock"`
+	Approved   []projectView   `json:"approved"`
+	Activity   []eventView     `json:"activity"`
+	Passkeys   []passkeyView   `json:"passkeys"`
+}
+
+// sortedPending lists sensitive requests first, newest first within each.
+func sortedPending(ps []store.Pending) []store.Pending {
+	sort.SliceStable(ps, func(i, j int) bool {
+		if ps[i].Sensitive != ps[j].Sensitive {
+			return ps[i].Sensitive
+		}
+		return ps[i].Last.After(ps[j].Last)
+	})
+	return ps
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *server) state(w http.ResponseWriter, r *http.Request) {
+	selected := r.URL.Query().Get("r")
+	names := s.d.Store.Names()
+	snap := s.d.Grants.Snapshot()
+	tiers := s.d.Config.Tiers
+	v := stateView{
+		RPID: s.d.Verifier.RPID, RequirePRF: s.d.Config.RequirePRF,
+		Status:  statusView{Arm: stamp(snap.Arm), Open: stamp(snap.Open), OpenSets: snap.OpenSets, Items: []itemView{}},
+		Pending: []pendingView{}, Approved: []projectView{}, Activity: []eventView{}, Passkeys: []passkeyView{},
+		Unlock: unlockView{
+			Arm:   tierView{fmtDur(tiers["arm"].Max), chips(tiers["arm"].Default, tiers["arm"].Max)},
+			Open:  tierView{fmtDur(tiers["open"].Max), chips(tiers["open"].Default, tiers["open"].Max)},
+			Items: []itemView{}, Presets: []presetView{},
+		},
+	}
+	ev := s.d.Store.PRFEvidence()
+	v.PRF = map[string]bool{"ios": ev.IOS, "macos": ev.MacOS}
+
+	for _, p := range sortedPending(s.d.Store.Pending()) {
+		v.Pending = append(v.Pending, pendingView{
+			ID: p.ID, Kind: p.Kind, Project: visible(p.Project), Ref: visible(p.Ref), Action: visible(p.Action),
+			Display: displayName(p.Ref, names), Reason: visible(p.Reason), Sensitive: p.Sensitive,
+			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
+			Selected: selected != "" && p.ID == selected,
+		})
+	}
+
+	for _, n := range sortedKeys(s.d.Items.Items) {
+		it := s.d.Items.Items[n]
+		iv := itemView{Name: n, Label: it.Label, Kind: it.Kind, Mode: it.Mode, Uses: it.Uses, Max: fmtDur(it.Max)}
+		if until, ok := snap.Items[n]; ok {
+			st := iv
+			st.Until, st.UsesLeft = stamp(until), snap.Budgets[n]
+			v.Status.Items = append(v.Status.Items, st)
+		}
+		if it.Mode == "per-use" { // approved one use at a time, never as a window
+			continue
+		}
+		iv.Chips = chips(it.Default, it.Max)
+		v.Unlock.Items = append(v.Unlock.Items, iv)
+	}
+	for _, n := range sortedKeys(s.d.Items.Presets) {
+		if pv, ok := s.presetView(s.d.Items.Presets[n]); ok {
+			v.Unlock.Presets = append(v.Unlock.Presets, pv)
+		}
+	}
+
+	byProject := map[string][]refView{}
+	for _, a := range s.d.Store.Approvals() {
+		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), displayName(a.Ref, names), stamp(a.ApprovedAt)})
+	}
+	for _, p := range sortedKeys(byProject) {
+		refs := byProject[p]
+		sort.Slice(refs, func(i, j int) bool { return refs[i].Ref < refs[j].Ref })
+		v.Approved = append(v.Approved, projectView{visible(p), refs})
+	}
+
+	if events, err := s.d.Audit.Tail(activityN); err == nil {
+		for i := len(events) - 1; i >= 0; i-- {
+			e := events[i]
+			ew := eventView{
+				Time: stamp(e.Time), Type: visible(e.Type), Project: visible(e.Project), Ref: visible(e.Ref),
+				Item: visible(e.Item), Tier: visible(e.Tier), Result: visible(e.Result), Word: visible(e.Word),
+				Reason: visible(e.Reason), Detail: visible(e.Detail),
+			}
+			if e.Duration != 0 {
+				ew.Duration = fmtDur(e.Duration)
+			}
+			v.Activity = append(v.Activity, ew)
+		}
+	}
+
+	pks := s.d.Store.Passkeys()
+	v.Enroll = len(pks) == 0
+	for _, p := range pks {
+		prf := map[string]bool{}
+		for k, ok := range p.PRF {
+			prf[k] = ok
+		}
+		v.Passkeys = append(v.Passkeys, passkeyView{p.ID, visible(p.Label), p.Authenticator, stamp(p.Created), stamp(p.LastUsed), prf})
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// presetView offers a preset only if every item in it can be window-unlocked.
+// Its chips run up to the smallest item maximum.
+func (s *server) presetView(p config.Preset) (presetView, bool) {
+	if len(p.Items) == 0 {
+		return presetView{}, false
+	}
+	var def, max time.Duration
+	labels := []string{}
+	for i, n := range p.Items {
+		it, ok := s.d.Items.Items[n]
+		if !ok || it.Mode == "per-use" {
+			return presetView{}, false
+		}
+		if i == 0 || it.Max < max {
+			max = it.Max
+		}
+		if i == 0 || it.Default < def {
+			def = it.Default
+		}
+		labels = append(labels, it.Label)
+	}
+	return presetView{p.Name, p.Label, labels, chips(min(def, max), max)}, true
+}
+
+// --- begin ---
+
+type openSel struct {
+	Duration string   `json:"duration"`
+	Sets     []string `json:"sets"`
+}
+
+type presetSel struct {
+	Name     string `json:"name"`
+	Duration string `json:"duration"`
+}
+
+// selection is what the owner ticked. IDs select server-side records; no
+// project, ref or label text is taken from it.
+type selection struct {
+	Approve       []string          `json:"approve"`
+	Deny          []string          `json:"deny"`
+	Arm           string            `json:"arm"`
+	Open          *openSel          `json:"open"`
+	Items         map[string]string `json:"items"`
+	Preset        *presetSel        `json:"preset"`
+	Revoke        []string          `json:"revoke"`
+	AddPasskey    string            `json:"addPasskey"`
+	RemovePasskey string            `json:"removePasskey"`
+}
+
+// line is one entry of the confirmation shown before the passkey prompt.
+type line struct {
+	Kind      string `json:"kind"`
+	Sensitive bool   `json:"sensitive"`
+	Text      string `json:"text"`
+}
+
+var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Deny": 3, "Revoke": 4, "Add passkey": 5, "Remove passkey": 6}
+
+type badRequest struct{ msg string }
+
+func (e badRequest) Error() string { return e.msg }
+
+func bad(format string, a ...any) error { return badRequest{fmt.Sprintf(format, a...)} }
+
+func uniq(ids []string, what string) error {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			return bad("%s listed twice", what)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+func (s *server) begin(w http.ResponseWriter, r *http.Request) {
+	if !s.beginRate.allow(s.d.Clock.Now()) {
+		apiError(w, http.StatusTooManyRequests, "too many requests; wait a minute")
+		return
+	}
+	var sel selection
+	if !decode(w, r, &sel, true) {
+		return
+	}
+	p, extra, err := s.build(sel)
+	if err != nil {
+		var br badRequest
+		if errors.As(err, &br) {
+			apiError(w, http.StatusBadRequest, br.msg)
+		} else {
+			apiError(w, http.StatusInternalServerError, "could not build the approval")
+		}
+		return
+	}
+	challenge, stored, err := s.d.Challenges.Issue(p)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "the selection cannot be approved: "+err.Error())
+		return
+	}
+	pks := s.d.Store.Passkeys()
+	allow := make([]string, 0, len(pks))
+	for _, pk := range pks {
+		allow = append(allow, pk.ID)
+	}
+	resp := map[string]any{
+		"challenge": challenge,
+		"payload":   string(approve.Canonical(stored)),
+		"summary":   s.summarize(stored, extra),
+		"allow":     allow,
+		"expires":   stamp(stored.Exp),
+	}
+	if needsSealed(stored, extra) && len(s.d.PRFSalt) > 0 {
+		resp["prfSalt"] = base64.RawURLEncoding.EncodeToString(s.d.PRFSalt)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// buildExtra is server-side context for the summary: the records the payload
+// names by ID.
+type buildExtra struct {
+	pending map[string]store.Pending
+	newKey  *store.Passkey
+	oldKey  *store.Passkey
+}
+
+// needsSealed: unlocking tiers or items, and serving a sensitive request,
+// need the sealed tokens, so the assertion should carry PRF output.
+func needsSealed(p approve.Payload, x buildExtra) bool {
+	if p.Unlock != nil {
+		return true
+	}
+	for _, id := range append(append([]string{}, p.Pending...), p.Once...) {
+		if x.pending[id].Sensitive {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
+	x := buildExtra{pending: map[string]store.Pending{}}
+	now := s.d.Clock.Now()
+	general := len(sel.Approve) > 0 || len(sel.Deny) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.Items) > 0 || sel.Preset != nil
+	groups := 0
+	for _, on := range []bool{general, len(sel.Revoke) > 0, sel.AddPasskey != "", sel.RemovePasskey != ""} {
+		if on {
+			groups++
+		}
+	}
+	switch {
+	case groups == 0:
+		return approve.Payload{}, x, bad("nothing selected")
+	case groups > 1:
+		return approve.Payload{}, x, bad("revoke and passkey changes are approved on their own")
+	}
+
+	switch {
+	case len(sel.Revoke) > 0:
+		if err := uniq(sel.Revoke, "approval"); err != nil {
+			return approve.Payload{}, x, err
+		}
+		byID := map[string]store.Approval{}
+		for _, a := range s.d.Store.Approvals() {
+			byID[approvalID(a)] = a
+		}
+		p := approve.Payload{Action: "revoke"}
+		for _, id := range sel.Revoke {
+			a, ok := byID[id]
+			if !ok {
+				return approve.Payload{}, x, bad("an approval no longer exists; reload")
+			}
+			p.Approvals = append(p.Approvals, a)
+		}
+		return p, x, nil
+
+	case sel.AddPasskey != "":
+		s.mu.Lock()
+		s.sweepLocked(now)
+		h, ok := s.held[sel.AddPasskey]
+		s.mu.Unlock()
+		if !ok {
+			return approve.Payload{}, x, bad("the new passkey's registration expired; add it again")
+		}
+		pk := h.pk
+		x.newKey = &pk
+		return approve.Payload{Action: "add-passkey", NewPasskey: &approve.NewPasskey{ID: pk.ID, SPKISHA256: spkiHash(pk.PublicKeySPKI)}}, x, nil
+
+	case sel.RemovePasskey != "":
+		pks := s.d.Store.Passkeys()
+		i := slices.IndexFunc(pks, func(p store.Passkey) bool { return p.ID == sel.RemovePasskey })
+		if i < 0 {
+			return approve.Payload{}, x, bad("the passkey no longer exists; reload")
+		}
+		if len(pks) == 1 {
+			return approve.Payload{}, x, bad("the last passkey cannot be removed; add another first")
+		}
+		x.oldKey = &pks[i]
+		return approve.Payload{Action: "admin", Admin: removePrefix + pks[i].ID}, x, nil
+	}
+
+	// Pending approvals, denials and unlocks, combined into one payload.
+	for _, err := range []error{uniq(sel.Approve, "a request"), uniq(sel.Deny, "a request")} {
+		if err != nil {
+			return approve.Payload{}, x, err
+		}
+	}
+	for _, p := range s.d.Store.Pending() {
+		x.pending[p.ID] = p
+	}
+	var p approve.Payload
+	for _, id := range sel.Approve {
+		pe, ok := x.pending[id]
+		if !ok {
+			return approve.Payload{}, x, bad("a request is no longer pending; reload")
+		}
+		if slices.Contains(sel.Deny, id) {
+			return approve.Payload{}, x, bad("a request cannot be approved and denied")
+		}
+		if pe.Kind == store.KindAction {
+			p.Once = append(p.Once, id)
+			continue
+		}
+		p.Approvals = append(p.Approvals, store.Approval{Project: pe.Project, Ref: pe.Ref, ApprovedAt: now})
+		p.Pending = append(p.Pending, id)
+	}
+	for _, id := range sel.Deny {
+		if _, ok := x.pending[id]; !ok {
+			return approve.Payload{}, x, bad("a request is no longer pending; reload")
+		}
+		p.Deny = append(p.Deny, id)
+	}
+
+	u, err := s.buildUnlock(sel)
+	if err != nil {
+		return approve.Payload{}, x, err
+	}
+	p.Unlock = u
+	switch {
+	case len(p.Approvals) > 0:
+		p.Action = "approve"
+	case len(p.Once) > 0:
+		p.Action = "once"
+	case p.Unlock != nil:
+		p.Action = "unlock"
+	default:
+		p.Action = "deny"
+	}
+	return p, x, nil
+}
+
+func (s *server) buildUnlock(sel selection) (*grants.Unlock, error) {
+	u := grants.Unlock{Items: map[string]time.Duration{}}
+	tiers := s.d.Config.Tiers
+	var err error
+	if sel.Arm != "" {
+		if u.Arm, err = parseDur(sel.Arm, tiers["arm"].Max); err != nil {
+			return nil, bad("daily arm: %v", err)
+		}
+	}
+	if o := sel.Open; o != nil {
+		if u.Open, err = parseDur(o.Duration, tiers["open"].Max); err != nil {
+			return nil, bad("open access: %v", err)
+		}
+		if len(o.Sets) == 0 {
+			return nil, bad("open access: choose shared, project or both")
+		}
+		for _, set := range o.Sets {
+			if set != "shared" && set != "project" {
+				return nil, bad("open access: unknown set")
+			}
+			if !slices.Contains(u.OpenSets, set) {
+				u.OpenSets = append(u.OpenSets, set)
+			}
+		}
+	}
+	item := func(name, dur string) error {
+		it, ok := s.d.Items.Items[name]
+		if !ok {
+			return bad("unknown item")
+		}
+		if it.Mode == "per-use" {
+			return bad("%s is approved one use at a time", it.Label)
+		}
+		d, err := parseDur(dur, it.Max)
+		if err != nil {
+			return bad("%s: %v", it.Label, err)
+		}
+		u.Items[name] = d
+		return nil
+	}
+	if ps := sel.Preset; ps != nil {
+		pr, ok := s.d.Items.Presets[ps.Name]
+		if !ok {
+			return nil, bad("unknown preset")
+		}
+		for _, n := range pr.Items {
+			if _, chosen := sel.Items[n]; chosen {
+				continue // an explicit choice for the item wins
+			}
+			if err := item(n, ps.Duration); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, name := range sortedKeys(sel.Items) {
+		if err := item(name, sel.Items[name]); err != nil {
+			return nil, err
+		}
+	}
+	if u.Arm == 0 && u.Open == 0 && len(u.Items) == 0 {
+		return nil, nil
+	}
+	return &u, nil
+}
+
+// summarize describes the stored payload, not the selection, so what the
+// owner reads is what the challenge covers.
+func (s *server) summarize(p approve.Payload, x buildExtra) []line {
+	out := []line{}
+	add := func(kind string, sensitive bool, text string) { out = append(out, line{kind, sensitive, text}) }
+	names := s.d.Store.Names()
+	if u := p.Unlock; u != nil {
+		if u.Arm > 0 {
+			add("Unlock", false, "Daily arm for "+fmtDur(u.Arm))
+		}
+		if u.Open > 0 {
+			sets := append([]string{}, u.OpenSets...)
+			sort.Strings(sets)
+			add("Unlock", false, "Open access ("+strings.Join(sets, " and ")+") for "+fmtDur(u.Open))
+		}
+		for _, k := range sortedKeys(u.Items) {
+			it := s.d.Items.Items[k]
+			t := fmt.Sprintf("%s (%s) for %s", visible(it.Label), k, fmtDur(u.Items[k]))
+			if it.Mode == "budget" {
+				t += fmt.Sprintf(", %d uses", it.Uses)
+			}
+			add("Unlock", true, t)
+		}
+	}
+	sensitiveRef := map[string]bool{}
+	for _, id := range p.Pending {
+		pe := x.pending[id]
+		sensitiveRef[pe.Project+"\x00"+pe.Ref] = pe.Sensitive
+	}
+	kind := "Approve"
+	if p.Action == "revoke" {
+		kind = "Revoke"
+	}
+	for _, a := range p.Approvals {
+		add(kind, sensitiveRef[a.Project+"\x00"+a.Ref], visible(a.Project)+": "+visible(a.Ref)+" ("+displayName(a.Ref, names)+")")
+	}
+	what := func(pe store.Pending) string {
+		if pe.Kind == store.KindAction && pe.Action != "" {
+			return visible(pe.Action) + " " + visible(pe.Ref)
+		}
+		return visible(pe.Ref)
+	}
+	for _, id := range p.Once {
+		pe := x.pending[id]
+		add("Allow once", pe.Sensitive, visible(pe.Project)+": "+what(pe)+" ("+displayName(pe.Ref, names)+")")
+	}
+	for _, id := range p.Deny {
+		pe := x.pending[id]
+		add("Deny", pe.Sensitive, visible(pe.Project)+": "+what(pe))
+	}
+	if n := p.NewPasskey; n != nil && x.newKey != nil {
+		add("Add passkey", true, fmt.Sprintf("%s (%s): credential %s, key SHA-256 %s", visible(x.newKey.Label), x.newKey.Authenticator, n.ID, n.SPKISHA256))
+	}
+	if k := x.oldKey; k != nil {
+		add("Remove passkey", true, fmt.Sprintf("%s (%s): credential %s", visible(k.Label), k.Authenticator, k.ID))
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Sensitive != out[j].Sensitive {
+			return out[i].Sensitive
+		}
+		return kindOrder[out[i].Kind] < kindOrder[out[j].Kind]
+	})
+	return out
+}
+
+// --- finish ---
+
+type finishReq struct {
+	ID                string  `json:"id"`
+	ClientDataJSON    string  `json:"clientDataJSON"`
+	AuthenticatorData string  `json:"authenticatorData"`
+	Signature         string  `json:"signature"`
+	PRF               *string `json:"prf"`
+}
+
+func unb64(s string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+func (s *server) finish(w http.ResponseWriter, r *http.Request) {
+	var req finishReq
+	// Not strict: other fields are ignored, never read. What runs comes
+	// from the challenge table alone.
+	if !decode(w, r, &req, false) {
+		return
+	}
+	cd, err1 := unb64(req.ClientDataJSON)
+	ad, err2 := unb64(req.AuthenticatorData)
+	sig, err3 := unb64(req.Signature)
+	if err1 != nil || err2 != nil || err3 != nil {
+		apiError(w, http.StatusBadRequest, "malformed assertion")
+		return
+	}
+	var prf []byte
+	if req.PRF != nil && *req.PRF != "" {
+		b, err := unb64(*req.PRF)
+		if err != nil || len(b) == 0 || len(b) > prfMax {
+			apiError(w, http.StatusBadRequest, "malformed PRF output")
+			return
+		}
+		prf = b
+	}
+	pks := s.d.Store.Passkeys()
+	i := slices.IndexFunc(pks, func(p store.Passkey) bool { return p.ID == req.ID })
+	if i < 0 {
+		s.audit(audit.Event{Type: "web-approve", Result: "refused", Detail: "unknown passkey"})
+		apiError(w, http.StatusForbidden, "this passkey is not registered")
+		return
+	}
+	pk := pks[i]
+	// Verify before Take: a junk assertion must not consume the challenge.
+	challenge, _, err := s.d.Verifier.VerifyAssertion(pk, cd, ad, sig)
+	if err != nil {
+		s.audit(audit.Event{Type: "web-approve", Result: "refused", Passkey: pk.ID, Detail: visible(err.Error())})
+		apiError(w, http.StatusForbidden, "the passkey assertion did not verify")
+		return
+	}
+	p, err := s.d.Challenges.Take(challenge)
+	if err != nil {
+		s.audit(audit.Event{Type: "web-approve", Result: "refused", Passkey: pk.ID, Detail: visible(err.Error())})
+		apiError(w, http.StatusConflict, "this approval expired or was already used; start again")
+		return
+	}
+	if p.Action == "add-passkey" {
+		if err := s.storeNewPasskey(p); err != nil {
+			s.audit(audit.Event{Type: "passkey-add", Result: "failed", Passkey: pk.ID, Detail: visible(err.Error())})
+			apiError(w, http.StatusConflict, err.Error())
+			return
+		}
+		s.audit(audit.Event{Type: "passkey-add", Result: "ok", Passkey: pk.ID, Detail: "added " + p.NewPasskey.ID})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	detail := describe(p)
+	if err := s.d.Apply(p, pk, prf, approve.Platform(r.UserAgent())); err != nil {
+		s.audit(audit.Event{Type: "web-approve", Result: "failed", Passkey: pk.ID, Detail: visible(detail + ": " + err.Error())})
+		apiError(w, http.StatusInternalServerError, "approved, but applying it failed: "+visible(err.Error()))
+		return
+	}
+	s.audit(audit.Event{Type: "web-approve", Result: "ok", Passkey: pk.ID, Detail: detail})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func describe(p approve.Payload) string {
+	parts := []string{p.Action}
+	for _, c := range []struct {
+		n    int
+		name string
+	}{{len(p.Approvals), "approvals"}, {len(p.Once), "once"}, {len(p.Deny), "denied"}} {
+		if c.n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", c.n, c.name))
+		}
+	}
+	if p.Unlock != nil {
+		parts = append(parts, "unlock")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// storeNewPasskey adds the held credential whose ID and SPKI hash both match
+// the signed NewPasskey. Matching on both matters: anyone who can reach the
+// page can hold a second registration under the same credential ID with a
+// key of their own.
+func (s *server) storeNewPasskey(p approve.Payload) error {
+	now := s.d.Clock.Now()
+	s.mu.Lock()
+	s.sweepLocked(now)
+	var found *heldCred
+	for k, h := range s.held {
+		if h.pk.ID == p.NewPasskey.ID && spkiHash(h.pk.PublicKeySPKI) == p.NewPasskey.SPKISHA256 {
+			found = &h
+			delete(s.held, k)
+			break
+		}
+	}
+	s.mu.Unlock()
+	if found == nil {
+		return errors.New("the new passkey's registration expired; add it again")
+	}
+	return s.d.Store.AddPasskey(found.pk)
+}
+
+// --- lock ---
+
+func (s *server) lock(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		What string `json:"what"`
+	}
+	if !decode(w, r, &req, true) {
+		return
+	}
+	ev := audit.Event{Type: "web-lock", Result: "ok"}
+	switch req.What {
+	case "all":
+		s.d.Grants.Lock("")
+		ev.Tier = "all"
+	case "arm", "open":
+		s.d.Grants.Lock(req.What)
+		ev.Tier = req.What
+	default:
+		if _, ok := s.d.Items.Items[req.What]; !ok {
+			apiError(w, http.StatusBadRequest, "unknown lock target")
+			return
+		}
+		s.d.Grants.Lock(req.What)
+		ev.Item = req.What
+	}
+	s.audit(ev)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- registration ---
+
+// sweepLocked drops expired registrations and held credentials. Caller holds s.mu.
+func (s *server) sweepLocked(now time.Time) {
+	for k, v := range s.regs {
+		if !now.Before(v.exp) {
+			delete(s.regs, k)
+		}
+	}
+	for k, v := range s.held {
+		if !now.Before(v.exp) {
+			delete(s.held, k)
+		}
+	}
+}
+
+func (s *server) registerBegin(w http.ResponseWriter, r *http.Request) {
+	if !s.regRate.allow(s.d.Clock.Now()) {
+		apiError(w, http.StatusTooManyRequests, "too many requests; wait a minute")
+		return
+	}
+	var req struct {
+		EnrollCode string `json:"enrollCode"`
+	}
+	if !decode(w, r, &req, true) {
+		return
+	}
+	pks := s.d.Store.Passkeys()
+	enrol := len(pks) == 0
+	// The first passkey needs the root-printed code. Later ones may register
+	// here but are only stored after an existing passkey approves them, so
+	// the code is neither needed nor consumed then.
+	if enrol && (req.EnrollCode == "" || !s.d.EnrollCode(req.EnrollCode)) {
+		s.audit(audit.Event{Type: "passkey-enroll", Result: "refused", Detail: "missing or wrong enrolment code"})
+		apiError(w, http.StatusForbidden, "enter the enrolment code from opgate passkey-enroll-code")
+		return
+	}
+	ch, err := s.d.Challenges.IssueRegistration()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "could not start registration")
+		return
+	}
+	// A fresh user handle per registration, so a second passkey in the same
+	// provider is added beside the first instead of replacing it.
+	uid := make([]byte, 16)
+	if _, err := rand.Read(uid); err != nil {
+		apiError(w, http.StatusInternalServerError, "could not start registration")
+		return
+	}
+	now := s.d.Clock.Now()
+	s.mu.Lock()
+	s.sweepLocked(now)
+	if len(s.regs) >= regMax {
+		s.mu.Unlock()
+		apiError(w, http.StatusTooManyRequests, "too many registrations in progress")
+		return
+	}
+	s.regs[ch] = regEntry{enrol: enrol, exp: now.Add(heldTTL)}
+	s.mu.Unlock()
+	exclude := make([]string, 0, len(pks))
+	for _, p := range pks {
+		exclude = append(exclude, p.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"challenge": ch, "userId": base64.RawURLEncoding.EncodeToString(uid), "rpId": s.d.Verifier.RPID, "exclude": exclude,
+	})
+}
+
+func (s *server) registerFinish(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Challenge         string `json:"challenge"`
+		ID                string `json:"id"`
+		Label             string `json:"label"`
+		ClientDataJSON    string `json:"clientDataJSON"`
+		AuthenticatorData string `json:"authenticatorData"`
+		PublicKey         string `json:"publicKey"`
+		Alg               int    `json:"alg"`
+	}
+	if !decode(w, r, &req, true) {
+		return
+	}
+	cd, err1 := unb64(req.ClientDataJSON)
+	ad, err2 := unb64(req.AuthenticatorData)
+	spki, err3 := unb64(req.PublicKey)
+	if err1 != nil || err2 != nil || err3 != nil {
+		apiError(w, http.StatusBadRequest, "malformed registration")
+		return
+	}
+	now := s.d.Clock.Now()
+	s.mu.Lock()
+	s.sweepLocked(now)
+	reg, ok := s.regs[req.Challenge]
+	s.mu.Unlock()
+	if !ok {
+		apiError(w, http.StatusBadRequest, "registration expired; start again")
+		return
+	}
+	// Verify, then consume: a bad registration leaves the challenge usable.
+	pk, err := s.d.Verifier.VerifyRegistration(cd, ad, spki, req.Alg, req.Challenge, req.ID)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, "registration did not verify")
+		return
+	}
+	if err := s.d.Challenges.TakeRegistration(req.Challenge); err != nil {
+		apiError(w, http.StatusBadRequest, "registration expired; start again")
+		return
+	}
+	pk.Label, pk.Created = label(req.Label), now
+
+	s.mu.Lock()
+	delete(s.regs, req.Challenge)
+	s.mu.Unlock()
+	if reg.enrol && len(s.d.Store.Passkeys()) == 0 {
+		if err := s.d.Store.AddPasskey(pk); err != nil {
+			apiError(w, http.StatusInternalServerError, "could not store the passkey")
+			return
+		}
+		s.audit(audit.Event{Type: "passkey-enroll", Result: "ok", Passkey: pk.ID})
+		writeJSON(w, http.StatusOK, map[string]any{"registered": true})
+		return
+	}
+	s.mu.Lock()
+	if len(s.held) >= heldMax {
+		s.mu.Unlock()
+		apiError(w, http.StatusTooManyRequests, "too many new passkeys awaiting approval")
+		return
+	}
+	s.held[req.Challenge] = heldCred{pk: pk, exp: now.Add(heldTTL)}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"held": true, "registration": req.Challenge,
+		"newPasskey": map[string]string{"id": pk.ID, "spkiSha256": spkiHash(pk.PublicKeySPKI)},
+	})
+}

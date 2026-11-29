@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="opgate">
+<meta name="theme-color" content="#1f4e8c">
+<title>opgate</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>opgate</h1>
+  <button type="button" id="reload" class="ghost">Refresh</button>
+</header>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<main>
+  <section id="enroll" hidden>
+    <h2>Register the first passkey</h2>
+    <p class="hint">Run <code>opgate passkey-enroll-code</code> as root on the server and enter the code it prints.</p>
+    <label class="field">Enrolment code <input id="enroll-code" inputmode="numeric" autocomplete="one-time-code"></label>
+    <label class="field">Passkey name <input id="enroll-label" maxlength="64" placeholder="iPhone"></label>
+    <button type="button" id="enroll-go" class="primary">Register passkey</button>
+  </section>
+  <section id="status"><h2>Status</h2><div class="body"></div></section>
+  <section id="pending"><h2>Pending</h2><div class="body"></div></section>
+  <section id="unlock"><h2>Unlock</h2><div class="body"></div></section>
+  <section id="approved"><h2>Approved refs</h2><div class="body"></div></section>
+  <section id="activity"><h2>Activity</h2><div class="body"></div></section>
+  <section id="passkeys"><h2>Passkeys</h2><div class="body"></div></section>
+</main>
+<div class="bar"><button type="button" id="review" class="primary" disabled>Review and approve</button></div>
+<div id="confirm" class="overlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Approve with your passkey</h2>
+    <p class="hint" id="confirm-exp"></p>
+    <div id="confirm-list"></div>
+    <div class="row">
+      <button type="button" id="confirm-cancel" class="ghost">Cancel</button>
+      <button type="button" id="confirm-go" class="primary">Approve</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>
