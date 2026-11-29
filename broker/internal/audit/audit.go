@@ -156,25 +156,31 @@ func (l *Log) openActive() error {
 }
 
 // rotate shifts audit.N.jsonl to audit.N+1.jsonl, the active file to
-// audit.1.jsonl, and reopens a fresh active file. Caller holds l.mu.
+// audit.1.jsonl, and reopens the active file. It always attempts the reopen,
+// even after a failed rename, so a failed rotation falls back to appending to
+// the existing file instead of leaving the log closed. Caller holds l.mu.
 func (l *Log) rotate() error {
-	if err := l.f.Close(); err != nil {
-		return fmt.Errorf("audit: close log: %w", err)
-	}
+	l.f.Close()
 	l.f = nil
+	var rerr error
 	if l.keep < 1 {
 		if err := os.Remove(l.path(0)); err != nil {
-			return fmt.Errorf("audit: rotate: %w", err)
+			rerr = err
 		}
-		return l.openActive()
-	}
-	// Rename overwrites, so the oldest kept file is replaced by its newer neighbor.
-	for n := l.keep - 1; n >= 0; n-- {
-		if err := os.Rename(l.path(n), l.path(n+1)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("audit: rotate: %w", err)
+	} else {
+		// Rename overwrites, so the oldest kept file is replaced by its newer neighbor.
+		for n := l.keep - 1; n >= 0; n-- {
+			if err := os.Rename(l.path(n), l.path(n+1)); err != nil && !os.IsNotExist(err) {
+				rerr = err
+				break
+			}
 		}
 	}
-	return l.openActive()
+	oerr := l.openActive()
+	if rerr != nil {
+		return fmt.Errorf("audit: rotate: %w", rerr)
+	}
+	return oerr
 }
 
 // Write appends e as one JSON line. A zero Time is set to the current UTC time.
@@ -190,12 +196,17 @@ func (l *Log) Write(e Event) error {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// A previous rotation or reopen may have failed; retry rather than stay dead.
 	if l.f == nil {
-		return fmt.Errorf("audit: log is not open")
-	}
-	if l.size > 0 && l.size+int64(len(b)) > l.maxBytes {
-		if err := l.rotate(); err != nil {
+		if err := l.openActive(); err != nil {
 			return err
+		}
+	}
+	var rotErr error
+	if l.size > 0 && l.size+int64(len(b)) > l.maxBytes {
+		rotErr = l.rotate()
+		if l.f == nil {
+			return rotErr
 		}
 	}
 	n, err := l.f.Write(b)
@@ -203,7 +214,8 @@ func (l *Log) Write(e Event) error {
 	if err != nil {
 		return fmt.Errorf("audit: write: %w", err)
 	}
-	return nil
+	// The event is on disk even if rotation failed; the next write retries it.
+	return rotErr
 }
 
 // Tail returns the newest n events, oldest first, reading across rotated

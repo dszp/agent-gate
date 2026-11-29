@@ -201,3 +201,53 @@ func TestConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteSurvivesFailedRotation(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, 200, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func() error { return l.Write(Event{Type: "grant", Item: "rotation-test-item"}) }
+	for i := 0; i < 3; i++ {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A read-only dir makes the rotation rename fail.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	failed := 0
+	for i := 0; i < 5; i++ { // fill the active file until a write needs rotation
+		if write() != nil {
+			failed++
+		}
+	}
+	if failed == 0 {
+		t.Fatal("expected rotation error with read-only dir")
+	}
+	// Failure must not kill the log: the event was still appended.
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(); err != nil {
+		t.Fatalf("write after cause cleared: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "audit.1.jsonl")); err != nil {
+		t.Errorf("rotation did not resume: %v", err)
+	}
+	total := 0
+	for _, n := range []string{"audit.jsonl", "audit.1.jsonl", "audit.2.jsonl"} {
+		if _, err := os.Stat(filepath.Join(dir, n)); err == nil {
+			total += len(readLines(t, filepath.Join(dir, n)))
+		}
+	}
+	if total != 9 { // 3 + 5 + 1 writes, none dropped (keep=2 retains all here)
+		t.Errorf("lines on disk = %d, want 9", total)
+	}
+}
