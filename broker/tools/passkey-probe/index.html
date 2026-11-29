@@ -30,7 +30,7 @@
 <div class="card"><dl id="env"></dl></div>
 
 <h2>1. Register a passkey</h2>
-<p class="mut">When 1Password offers to save it, choose your Private vault.</p>
+<p class="mut">When 1Password offers to save it, choose the vault you want it saved in.</p>
 <div id="creds" class="mut"></div>
 <button id="reg">Register passkey</button>
 
@@ -120,7 +120,7 @@ $('approve').onclick = async () => {
       id: a.id, clientDataJSON: b64u(r.clientDataJSON), authenticatorData: b64u(r.authenticatorData), signature: b64u(r.signature),
       prf: (() => { const f = a.getClientExtensionResults().prf?.results?.first; return f ? b64u(f) : null; })(),
     });
-    show('ok', `Verified. Approved:\n${res.approved.map((x) => `• ${x.project}: ${x.ref}`).join('\n')}\n\nflags: UP=${res.flags.UP} UV=${res.flags.UV} BE=${res.flags.BE} BS=${res.flags.BS}\nplatform: ${res.platform}\nprf: ${res.prf}\nprf stable vs previous approval: ${res.prfStable === null ? 'n/a' : res.prfStable}`);
+    show('ok', `Verified. Approved:\n${res.approved.map((x) => `• ${x.project}: ${x.ref}`).join('\n')}\n\nflags: UP=${res.flags.UP} UV=${res.flags.UV} BE=${res.flags.BE} BS=${res.flags.BS}\nplatform: ${res.platform}\nprf: ${res.prf}\nprf stable vs previous approval: ${res.prfStable === null ? 'n/a' : res.prfStable}\nprf same as other platforms: ${res.prfCross}`);
   } catch (e) { show('bad', `Approve failed: ${e.name || ''} ${e.message}`); }
 };
 

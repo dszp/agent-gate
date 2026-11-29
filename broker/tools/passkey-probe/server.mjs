@@ -46,7 +46,7 @@ const challenges = new Map(); // b64url challenge -> { kind, exp, payload? }
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 const unb64u = (s) => Buffer.from(s, 'base64url');
 const sha256 = (...parts) => { const h = crypto.createHash('sha256'); parts.forEach((p) => h.update(p)); return h.digest(); };
-const log = (event, detail) => console.log(JSON.stringify({ t: new Date().toISOString(), event, ...detail }));
+const log = (event, detail) => console.log(JSON.stringify({ t: new Date().toISOString(), ...detail, event }));
 
 function issueChallenge(kind, extra = {}) {
   const nonce = crypto.randomBytes(32);
@@ -138,17 +138,20 @@ const routes = {
     // PRF: compare a hash of this output with the previous one for the same
     // credential on the same platform. The value itself is never logged or returned.
     const platform = platformOf(req.headers['user-agent']);
-    let prf = 'absent', prfStable = null;
+    let prf = 'absent', prfStable = null, prfCross = 'n/a';
     if (typeof body.prf === 'string' && body.prf.length > 0 && body.prf.length < 256) {
       prf = 'present';
       const digest = sha256(unb64u(body.prf)).toString('hex');
-      const key = `${cred.id}|${platform}`;
-      const prev = prfLast.get(key);
+      const prfKey = `${cred.id}|${platform}`;
+      const prev = prfLast.get(prfKey);
       prfStable = prev === undefined ? 'first' : prev === digest;
-      prfLast.set(key, digest);
+      // Same credential, other platforms: do they derive the same secret?
+      const others = [...prfLast].filter(([k]) => k.startsWith(`${cred.id}|`) && k !== prfKey).map(([, v]) => v);
+      if (others.length) prfCross = others.every((v) => v === digest) ? 'match' : 'differ';
+      prfLast.set(prfKey, digest);
     }
-    log('approve', { credential: cred.id, authenticator: cred.authenticator, platform, prf, prf_stable: prfStable, approved: approved.map((a) => a.id), flags: ad, ua: req.headers['user-agent'] });
-    return { ok: true, approved, flags: ad, platform, prf, prfStable };
+    log('approve', { credential: cred.id, authenticator: cred.authenticator, platform, prf, prf_stable: prfStable, prf_cross_platform: prfCross, approved: approved.map((a) => a.id), flags: ad, ua: req.headers['user-agent'] });
+    return { ok: true, approved, flags: ad, platform, prf, prfStable, prfCross };
   },
 
   'POST /api/env': (body, req) => { log('env', { ...body, ua: req.headers['user-agent'], via: req.headers['x-forwarded-for'] || req.socket.remoteAddress }); return { ok: true }; },
