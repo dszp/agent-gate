@@ -6,7 +6,7 @@
 //	machine-always.key   32 random bytes; permanent; seals always/* only, never the data key
 //	require-prf          empty marker; once present Open never recreates machine.key
 //	wraps/machine.bin    data key sealed under machine.key
-//	wraps/<credID>.bin   data key sealed under HKDF(PRF output) for one passkey credential
+//	wraps/prf-<credID>.bin data key sealed under HKDF(PRF output) for one passkey credential
 //	values/<name>.bin    secrets sealed under the data key
 //	always/<name>.bin    secrets sealed under machine-always.key (readable while locked)
 //
@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 )
 
@@ -43,9 +44,11 @@ const (
 	machineWrapName = "machine"
 	prfKEKInfo      = "opgate prf kek v1"
 
-	adWrap   = "opgate wrap v1|"
-	adValue  = "opgate value v1|"
-	adAlways = "opgate always v1|"
+	adWrap    = "opgate wrap v1|"
+	adPRFWrap = "opgate prf wrap v1|"
+	prfLen    = 32
+	adValue   = "opgate value v1|"
+	adAlways  = "opgate always v1|"
 )
 
 var (
@@ -59,6 +62,8 @@ var (
 	ErrInvalidCredID = errors.New("seal: invalid credential id")
 	// ErrUnlockFailed covers an unknown credential and a wrong key alike.
 	ErrUnlockFailed = errors.New("seal: unlock failed")
+	// ErrInvalidPRF means a PRF output was not exactly 32 bytes.
+	ErrInvalidPRF = errors.New("seal: prf output must be 32 bytes")
 	// ErrRequirePRF means RequirePRF refused to remove the machine wrap.
 	ErrRequirePRF = errors.New("seal: require-prf refused")
 
@@ -75,6 +80,7 @@ type Store struct {
 
 	mu        sync.RWMutex
 	dataKey   []byte // nil while locked
+	prfUnlock bool   // current unlock went through a PRF wrap; cleared by Lock
 	alwaysKey []byte
 }
 
@@ -92,13 +98,16 @@ func Open(dir string) (*Store, error) {
 		}
 	}
 
-	ak, err := s.loadOrCreateKey(alwaysKeyFile)
+	ak, err := s.loadOrCreateAlwaysKey()
 	if err != nil {
 		return nil, err
 	}
 	s.alwaysKey = ak
 
-	required := exists(s.path(requirePRFFile))
+	required, err := exists(s.path(requirePRFFile))
+	if err != nil {
+		return nil, fmt.Errorf("seal: check %s: %w", requirePRFFile, err)
+	}
 	if required {
 		// Finish a RequirePRF that crashed part-way.
 		if err := s.removeMachine(); err != nil {
@@ -112,6 +121,13 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	if fresh {
+		// A store with sealed data but no wraps is damaged; minting a new
+		// data key would orphan that data and hide the damage.
+		if has, err := dirHasEntries(s.path("values")); err != nil {
+			return nil, err
+		} else if has {
+			return nil, errors.New("seal: values/ is non-empty but no wraps exist; refusing to re-key")
+		}
 		if err := s.initFresh(); err != nil {
 			return nil, err
 		}
@@ -149,25 +165,26 @@ func (s *Store) initFresh() error {
 // On failure the previous lock state is unchanged.
 func (s *Store) Unlock(prf []byte, credID string) error {
 	var kek []byte
-	var wrapName string
+	var wrapName, ad string
+	prfPath := false
 	if prf == nil && credID == "" {
 		mk, err := os.ReadFile(s.path(machineKeyFile))
 		if err != nil {
 			return ErrUnlockFailed
 		}
-		kek, wrapName = mk, machineWrapName
+		kek, wrapName, ad = mk, machineWrapName, adWrap+machineWrapName
 	} else {
 		if !credIDRE.MatchString(credID) {
 			return ErrInvalidCredID
 		}
-		if len(prf) == 0 {
-			return ErrUnlockFailed
+		if len(prf) != prfLen {
+			return ErrInvalidPRF
 		}
 		k, err := deriveKEK(prf)
 		if err != nil {
 			return err
 		}
-		kek, wrapName = k, credID
+		kek, wrapName, ad, prfPath = k, prfWrapName(credID), adPRFWrap+credID, true
 	}
 	defer zero(kek)
 
@@ -175,7 +192,7 @@ func (s *Store) Unlock(prf []byte, credID string) error {
 	if err != nil {
 		return ErrUnlockFailed
 	}
-	dk, err := decrypt(kek, blob, adWrap+wrapName)
+	dk, err := decrypt(kek, blob, ad)
 	if err != nil || len(dk) != keyLen {
 		zero(dk)
 		return ErrUnlockFailed
@@ -185,6 +202,7 @@ func (s *Store) Unlock(prf []byte, credID string) error {
 	defer s.mu.Unlock()
 	zero(s.dataKey)
 	s.dataKey = dk
+	s.prfUnlock = prfPath
 	return nil
 }
 
@@ -194,6 +212,7 @@ func (s *Store) Lock() {
 	defer s.mu.Unlock()
 	zero(s.dataKey)
 	s.dataKey = nil
+	s.prfUnlock = false
 }
 
 // Put seals value under the data key as values/<name>.bin.
@@ -254,8 +273,8 @@ func (s *Store) AddPRFWrap(credID string, prf []byte) error {
 	if !credIDRE.MatchString(credID) {
 		return ErrInvalidCredID
 	}
-	if len(prf) == 0 {
-		return errors.New("seal: empty prf")
+	if len(prf) != prfLen {
+		return ErrInvalidPRF
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -267,11 +286,11 @@ func (s *Store) AddPRFWrap(credID string, prf []byte) error {
 		return err
 	}
 	defer zero(kek)
-	blob, err := encrypt(kek, s.dataKey, adWrap+credID)
+	blob, err := encrypt(kek, s.dataKey, adPRFWrap+credID)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(s.wrapPath(credID), blob)
+	return writeAtomic(s.wrapPath(prfWrapName(credID)), blob)
 }
 
 // RequirePRF removes the machine wrap and machine.key so only a PRF wrap can
@@ -284,6 +303,11 @@ func (s *Store) RequirePRF(ev PRFEvidence) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Only a PRF unlock proves a PRF wrap opens; without it the machine wrap
+	// could be shredded while the PRF wraps are unusable.
+	if s.dataKey == nil || !s.prfUnlock {
+		return fmt.Errorf("%w: store must be unlocked via a PRF wrap", ErrRequirePRF)
+	}
 	has, err := s.hasPRFWrap()
 	if err != nil {
 		return err
@@ -312,7 +336,7 @@ func (s *Store) hasPRFWrap() (bool, error) {
 		return false, fmt.Errorf("seal: read wraps: %w", err)
 	}
 	for _, e := range ents {
-		if e.Type().IsRegular() && filepath.Ext(e.Name()) == ".bin" && e.Name() != machineWrapName+".bin" {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), prfWrapPrefix) && filepath.Ext(e.Name()) == ".bin" {
 			return true, nil
 		}
 	}
@@ -332,7 +356,8 @@ func (s *Store) noWraps() (bool, error) {
 	return true, nil
 }
 
-func (s *Store) loadOrCreateKey(file string) ([]byte, error) {
+func (s *Store) loadOrCreateAlwaysKey() ([]byte, error) {
+	const file = alwaysKeyFile
 	p := s.path(file)
 	if b, err := os.ReadFile(p); err == nil {
 		if len(b) != keyLen {
@@ -341,6 +366,11 @@ func (s *Store) loadOrCreateKey(file string) ([]byte, error) {
 		return b, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("seal: read %s: %w", file, err)
+	}
+	if has, err := dirHasEntries(s.path("always")); err != nil {
+		return nil, err
+	} else if has {
+		return nil, errors.New("seal: machine-always.key missing but always/ has data; refusing to re-key")
 	}
 	k := make([]byte, keyLen)
 	if _, err := rand.Read(k); err != nil {
@@ -487,6 +517,34 @@ func syncDir(dir string) error {
 	return nil
 }
 
-func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+func exists(p string) (bool, error) {
+	_, err := os.Stat(p)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// dirHasEntries reports whether dir holds anything besides leftover temp files.
+func dirHasEntries(dir string) (bool, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false, fmt.Errorf("seal: read %s: %w", filepath.Base(dir), err)
+	}
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), ".tmp-") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+const prfWrapPrefix = "prf-"
+
+// prfWrapName keeps PRF wraps out of the machine wrap's namespace.
+func prfWrapName(credID string) string { return prfWrapPrefix + credID }
 
 func zero(b []byte) { clear(b) }

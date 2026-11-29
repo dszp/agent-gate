@@ -29,6 +29,18 @@ func unlockMachine(t *testing.T, s *Store) {
 
 func prfBytes(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
 
+// unlockViaPRF adds a PRF wrap to an unlocked store, then re-unlocks through it.
+func unlockViaPRF(t *testing.T, s *Store, credID string, prf []byte) {
+	t.Helper()
+	if err := s.AddPRFWrap(credID, prf); err != nil {
+		t.Fatalf("AddPRFWrap: %v", err)
+	}
+	s.Lock()
+	if err := s.Unlock(prf, credID); err != nil {
+		t.Fatalf("Unlock(prf): %v", err)
+	}
+}
+
 func TestPutGetRoundTripMachine(t *testing.T) {
 	s, dir := openStore(t)
 	unlockMachine(t, s)
@@ -106,7 +118,7 @@ func TestPRFWrapUnlocks(t *testing.T) {
 	if got, err := s.Get("v"); err != nil || string(got) != "data" {
 		t.Fatalf("Get = %q, %v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "wraps", "cred_A-1.bin")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "wraps", "prf-cred_A-1.bin")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -141,9 +153,7 @@ func TestInvalidNamesAndCredIDs(t *testing.T) {
 func TestRequirePRFRefusedWithoutEvidence(t *testing.T) {
 	s, dir := openStore(t)
 	unlockMachine(t, s)
-	if err := s.AddPRFWrap("c1", prfBytes(1)); err != nil {
-		t.Fatal(err)
-	}
+	unlockViaPRF(t, s, "c1", prfBytes(1))
 	for _, ev := range []PRFEvidence{{}, {IOS: true}, {MacOS: true}} {
 		if err := s.RequirePRF(ev); err == nil {
 			t.Fatalf("RequirePRF(%+v) succeeded", ev)
@@ -157,14 +167,36 @@ func TestRequirePRFRefusedWithoutEvidence(t *testing.T) {
 	}
 }
 
-func TestRequirePRFRefusedWithoutPRFWrap(t *testing.T) {
+func TestRequirePRFRefusedWhenUnlockedViaMachine(t *testing.T) {
 	s, dir := openStore(t)
 	unlockMachine(t, s)
 	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err == nil {
 		t.Fatal("RequirePRF succeeded with no PRF wrap")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "machine.key")); err != nil {
+	if err := s.AddPRFWrap("c1", prfBytes(1)); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err == nil {
+		t.Fatal("RequirePRF succeeded while unlocked via machine wrap")
+	}
+	// Locked: also refused.
+	s.Lock()
+	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err == nil {
+		t.Fatal("RequirePRF succeeded while locked")
+	}
+	// Lock clears the PRF-unlock record: machine re-unlock is refused again.
+	if err := s.Unlock(prfBytes(1), "c1"); err != nil {
+		t.Fatal(err)
+	}
+	s.Lock()
+	unlockMachine(t, s)
+	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err == nil {
+		t.Fatal("RequirePRF succeeded after PRF unlock was cleared by Lock")
+	}
+	for _, f := range []string{"machine.key", filepath.Join("wraps", "machine.bin")} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -174,9 +206,7 @@ func TestRequirePRFRemovesMachine(t *testing.T) {
 	if err := s.Put("v", []byte("data")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddPRFWrap("c1", prfBytes(7)); err != nil {
-		t.Fatal(err)
-	}
+	unlockViaPRF(t, s, "c1", prfBytes(7))
 	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err != nil {
 		t.Fatalf("RequirePRF: %v", err)
 	}
@@ -220,9 +250,7 @@ func TestFilesAre0600(t *testing.T) {
 	if err := s.PutAlways("pushover", []byte("p")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddPRFWrap("c1", prfBytes(1)); err != nil {
-		t.Fatal(err)
-	}
+	unlockViaPRF(t, s, "c1", prfBytes(1))
 	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -315,9 +343,7 @@ func TestAlwaysReadableWhileLockedAndAfterRequirePRF(t *testing.T) {
 		t.Fatalf("GetAlways missing = %v", err)
 	}
 	unlockMachine(t, s)
-	if err := s.AddPRFWrap("c1", prfBytes(3)); err != nil {
-		t.Fatal(err)
-	}
+	unlockViaPRF(t, s, "c1", prfBytes(3))
 	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -389,4 +415,117 @@ func TestConcurrentPutGetLock(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestCredIDMachineCannotTouchMachineWrap(t *testing.T) {
+	s, dir := openStore(t)
+	unlockMachine(t, s)
+	mp := filepath.Join(dir, "wraps", "machine.bin")
+	before, _ := os.ReadFile(mp)
+	if err := s.AddPRFWrap("machine", prfBytes(4)); err != nil {
+		t.Fatalf("AddPRFWrap(machine): %v", err)
+	}
+	after, _ := os.ReadFile(mp)
+	if !bytes.Equal(before, after) {
+		t.Fatal("credID \"machine\" overwrote the machine wrap")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "wraps", "prf-machine.bin")); err != nil {
+		t.Fatal(err)
+	}
+	s.Lock()
+	unlockMachine(t, s) // machine wrap still intact
+	s.Lock()
+	if err := s.Unlock(prfBytes(4), "machine"); err != nil {
+		t.Fatalf("PRF unlock with credID machine: %v", err)
+	}
+	if err := s.RequirePRF(PRFEvidence{IOS: true, MacOS: true}); err != nil {
+		t.Fatalf("RequirePRF: %v", err)
+	}
+	// The PRF wrap named "machine" survives the shredding of the machine wrap.
+	s.Lock()
+	if err := s.Unlock(prfBytes(4), "machine"); err != nil {
+		t.Fatalf("PRF wrap lost after RequirePRF: %v", err)
+	}
+}
+
+func TestPRFWrapBoundToCredID(t *testing.T) {
+	s, dir := openStore(t)
+	unlockMachine(t, s)
+	if err := s.AddPRFWrap("a", prfBytes(5)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "wraps", "prf-a.bin"))
+	if err := os.WriteFile(filepath.Join(dir, "wraps", "prf-b.bin"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.Lock()
+	if err := s.Unlock(prfBytes(5), "b"); err == nil {
+		t.Fatal("wrap copied to another credID unlocked")
+	}
+}
+
+func TestPRFLengthEnforced(t *testing.T) {
+	s, _ := openStore(t)
+	unlockMachine(t, s)
+	for _, n := range []int{0, 1, 31, 33, 64} {
+		prf := bytes.Repeat([]byte{9}, n)
+		if err := s.AddPRFWrap("c1", prf); !errors.Is(err, ErrInvalidPRF) {
+			t.Errorf("AddPRFWrap len %d = %v, want ErrInvalidPRF", n, err)
+		}
+		if n > 0 {
+			if err := s.Unlock(prf, "c1"); !errors.Is(err, ErrInvalidPRF) {
+				t.Errorf("Unlock len %d = %v, want ErrInvalidPRF", n, err)
+			}
+		}
+	}
+	if err := s.Unlock([]byte{}, "c1"); !errors.Is(err, ErrInvalidPRF) {
+		t.Errorf("Unlock empty = %v", err)
+	}
+}
+
+func TestOpenFailsClosedOnMarkerStatError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sealed")
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink loop makes Stat fail with ELOOP (not ErrNotExist), even as root.
+	if err := os.Symlink("require-prf", filepath.Join(dir, "require-prf")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); err == nil {
+		t.Fatal("Open succeeded although the marker could not be checked")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "machine.key")); err != nil {
+		t.Fatalf("machine.key disturbed: %v", err)
+	}
+}
+
+func TestOpenRefusesToRekeyWithValuesButNoWraps(t *testing.T) {
+	s, dir := openStore(t)
+	unlockMachine(t, s)
+	if err := s.Put("v", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(dir, "wraps", "machine.bin"))
+	os.Remove(filepath.Join(dir, "machine.key"))
+	if _, err := Open(dir); err == nil {
+		t.Fatal("Open re-keyed a store that has values but no wraps")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "wraps", "machine.bin")); !os.IsNotExist(err) {
+		t.Fatalf("machine wrap recreated: %v", err)
+	}
+}
+
+func TestOpenRefusesToRecreateAlwaysKeyWithAlwaysData(t *testing.T) {
+	s, dir := openStore(t)
+	if err := s.PutAlways("pushover", []byte("p")); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(dir, "machine-always.key"))
+	if _, err := Open(dir); err == nil {
+		t.Fatal("Open recreated machine-always.key over existing always data")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "machine-always.key")); !os.IsNotExist(err) {
+		t.Fatalf("always key recreated: %v", err)
+	}
 }
