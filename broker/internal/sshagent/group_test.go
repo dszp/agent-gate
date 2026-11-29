@@ -46,6 +46,10 @@ func appendStr(b []byte, s string) []byte {
 // userauth builds the signed blob exactly as x/crypto's client does for a
 // publickey auth attempt (RFC 4252 section 7).
 func userauth(pub ssh.PublicKey, user string) []byte {
+	return userauthAlg(pub, user, pub.Type())
+}
+
+func userauthAlg(pub ssh.PublicKey, user, alg string) []byte {
 	var b []byte
 	b = appendStr(b, "session-id-0123456789abcdef0123456789")
 	b = append(b, 50)
@@ -53,8 +57,24 @@ func userauth(pub ssh.PublicKey, user string) []byte {
 	b = appendStr(b, "ssh-connection")
 	b = appendStr(b, "publickey")
 	b = append(b, 1)
+	b = appendStr(b, alg)
+	b = appendStr(b, string(pub.Marshal()))
+	return b
+}
+
+func userauthHostbound(pub ssh.PublicKey, user string, tail ...string) []byte {
+	var b []byte
+	b = appendStr(b, "session-id-0123456789abcdef0123456789")
+	b = append(b, 50)
+	b = appendStr(b, user)
+	b = appendStr(b, "ssh-connection")
+	b = appendStr(b, "publickey-hostbound-v00@openssh.com")
+	b = append(b, 1)
 	b = appendStr(b, pub.Type())
 	b = appendStr(b, string(pub.Marshal()))
+	for _, s := range tail {
+		b = appendStr(b, s)
+	}
 	return b
 }
 
@@ -118,7 +138,7 @@ func TestUnlockedSignsAndLogs(t *testing.T) {
 	if e.Type != "ssh-sign" || e.Item != "deploy" || e.Result != "served" {
 		t.Errorf("event = %+v", e)
 	}
-	for _, want := range []string{"fp=" + ssh.FingerprintSHA256(f.pub), "alg=ssh-ed25519", "user=alice"} {
+	for _, want := range []string{"fp=" + ssh.FingerprintSHA256(f.pub), "alg=ssh-ed25519", `user="alice"`} {
 		if !strings.Contains(e.Detail, want) {
 			t.Errorf("detail %q missing %q", e.Detail, want)
 		}
@@ -243,11 +263,11 @@ func TestRSAFlagsHonored(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := setup(t, s)
-	data := userauth(f.pub, "alice")
 	for flag, alg := range map[agent.SignatureFlags]string{
 		agent.SignatureFlagRsaSha256: ssh.KeyAlgoRSASHA256,
 		agent.SignatureFlagRsaSha512: ssh.KeyAlgoRSASHA512,
 	} {
+		data := userauthAlg(f.pub, "alice", alg)
 		sig, err := f.client.SignWithFlags(f.pub, data, flag)
 		if err != nil {
 			t.Fatalf("flag %d: %v", flag, err)
@@ -511,4 +531,102 @@ func TestConnectionCap(t *testing.T) {
 		t.Fatalf("over-cap connection not closed: %v", err)
 	}
 	_ = held
+}
+
+func TestHostboundUserauth(t *testing.T) {
+	f := setup(t, edSigner(t))
+	host := edSigner(t).PublicKey()
+	data := userauthHostbound(f.pub, "alice", string(host.Marshal()))
+	sig, err := f.client.Sign(f.pub, data)
+	if err != nil {
+		t.Fatalf("hostbound refused: %v", err)
+	}
+	if err := f.pub.Verify(data, sig); err != nil {
+		t.Fatal(err)
+	}
+	evs := f.events()
+	if len(evs) != 1 || !strings.Contains(evs[0].Detail, "host="+ssh.FingerprintSHA256(host)) {
+		t.Errorf("events = %+v", evs)
+	}
+}
+
+func TestHostboundBadTailRefused(t *testing.T) {
+	f := setup(t, edSigner(t))
+	host := edSigner(t).PublicKey()
+	good := string(host.Marshal())
+	cases := map[string][]byte{
+		"garbage-hostkey": userauthHostbound(f.pub, "a", "not a key"),
+		"missing-hostkey": userauthHostbound(f.pub, "a"),
+		"two-strings":     userauthHostbound(f.pub, "a", good, good),
+		"trailing-bytes":  append(userauthHostbound(f.pub, "a", good), 0),
+	}
+	for name, data := range cases {
+		if _, err := f.client.Sign(f.pub, data); err == nil {
+			t.Errorf("%s: signed", name)
+		}
+	}
+	// Plain publickey with a trailing host key is not hostbound: refused.
+	plain := append(userauth(f.pub, "a"), appendStr(nil, good)...)
+	if _, err := f.client.Sign(f.pub, plain); err == nil {
+		t.Error("plain publickey with trailing bytes signed")
+	}
+	for _, e := range f.events() {
+		if e.Result != "refused" || e.Word != "not-userauth" {
+			t.Errorf("event = %+v", e)
+		}
+	}
+	if f.keyCalls.Load() != 0 {
+		t.Error("key() called")
+	}
+}
+
+func TestAlgMustMatchKeyAndFlags(t *testing.T) {
+	// ed25519: alg must be the key type.
+	f := setup(t, edSigner(t))
+	bad := userauth(f.pub, "a")
+	bad = []byte(strings.Replace(string(bad), "ssh-ed25519", "ssh-ed25518", 1)) // same length, different name
+	if _, err := f.client.Sign(f.pub, bad); err == nil {
+		t.Error("ed25519 with wrong alg signed")
+	}
+	if len(f.events()) != 1 || f.events()[0].Word != "not-userauth" {
+		t.Errorf("events = %+v", f.events())
+	}
+
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := ssh.NewSignerFromKey(k)
+	r := setup(t, s)
+	ua := func(alg string) []byte { return userauthAlg(r.pub, "u", alg) }
+	type tc struct {
+		alg   string
+		flags agent.SignatureFlags
+		ok    bool
+	}
+	for _, c := range []tc{
+		{"rsa-sha2-256", agent.SignatureFlagRsaSha256, true},
+		{"rsa-sha2-512", agent.SignatureFlagRsaSha512, true},
+		{"ssh-rsa", 0, true},
+		{"rsa-sha2-256", agent.SignatureFlagRsaSha512, false},
+		{"rsa-sha2-512", 0, false},
+		{"ssh-rsa", agent.SignatureFlagRsaSha256, false},
+		{"ssh-ed25519", 0, false},
+	} {
+		_, err := r.client.SignWithFlags(r.pub, ua(c.alg), c.flags)
+		if (err == nil) != c.ok {
+			t.Errorf("alg %s flags %d: err=%v, want ok=%v", c.alg, c.flags, err, c.ok)
+		}
+	}
+}
+
+func TestUserIsQuotedInDetail(t *testing.T) {
+	f := setup(t, edSigner(t))
+	if _, err := f.client.Sign(f.pub, userauth(f.pub, "x fp=forged")); err != nil {
+		t.Fatal(err)
+	}
+	d := f.events()[0].Detail
+	if !strings.Contains(d, `user="x fp=forged"`) {
+		t.Errorf("detail = %q", d)
+	}
 }

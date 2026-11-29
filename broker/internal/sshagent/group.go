@@ -80,7 +80,7 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if !bytes.Equal(key.Marshal(), g.pub.Marshal()) {
 		return g.refuse("unknown-key", errors.New("unknown key"))
 	}
-	user, err := parseUserauth(data, g.pub)
+	user, host, err := parseUserauth(data, g.pub, flags)
 	if err != nil {
 		return g.refuse("not-userauth", err)
 	}
@@ -95,20 +95,28 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if err != nil {
 		return g.refuse("sign-failed", err)
 	}
+	detail := fmt.Sprintf("fp=%s alg=%s data=%d bytes user=%q", ssh.FingerprintSHA256(g.pub), sig.Format, len(data), user)
+	if host != "" {
+		detail += " host=" + host
+	}
 	g.log(audit.Event{
 		Type:   "ssh-sign",
 		Item:   g.name,
 		Result: "served",
-		Detail: fmt.Sprintf("fp=%s alg=%s data=%d bytes user=%s", ssh.FingerprintSHA256(g.pub), sig.Format, len(data), user),
+		Detail: detail,
 	})
 	return sig, nil
 }
 
 // parseUserauth checks that data is an SSH_MSG_USERAUTH_REQUEST (RFC 4252
-// section 7) for the publickey method with a signature, naming pub, and
-// returns the remote user. Anything else (git commit signing, SSHSIG, an
+// section 7) with a signature, naming pub, and returns the remote user. Two
+// methods are accepted: "publickey", and OpenSSH's hostbound variant
+// "publickey-hostbound-v00@openssh.com", which appends the server host key as
+// one more string after the key blob; that host key's SHA256 fingerprint is
+// returned. The algorithm string must agree with the key type and, for RSA,
+// with the signature flags. Anything else (git commit signing, SSHSIG, an
 // arbitrary blob) is refused so the agent cannot be used as a signing oracle.
-func parseUserauth(data []byte, pub ssh.PublicKey) (string, error) {
+func parseUserauth(data []byte, pub ssh.PublicKey, flags agent.SignatureFlags) (user, hostFP string, err error) {
 	bad := errors.New("not an ssh userauth request")
 	r := data
 	str := func() ([]byte, bool) {
@@ -124,36 +132,76 @@ func parseUserauth(data []byte, pub ssh.PublicKey) (string, error) {
 		return v, true
 	}
 	if _, ok := str(); !ok { // session id
-		return "", bad
+		return "", "", bad
 	}
 	if len(r) < 1 || r[0] != 50 {
-		return "", bad
+		return "", "", bad
 	}
 	r = r[1:]
-	user, ok := str()
+	u, ok := str()
 	if !ok {
-		return "", bad
+		return "", "", bad
 	}
 	service, ok := str()
 	if !ok || string(service) != "ssh-connection" {
-		return "", bad
+		return "", "", bad
 	}
 	method, ok := str()
-	if !ok || string(method) != "publickey" {
-		return "", bad
+	if !ok {
+		return "", "", bad
+	}
+	hostbound := false
+	switch string(method) {
+	case "publickey":
+	case "publickey-hostbound-v00@openssh.com":
+		hostbound = true
+	default:
+		return "", "", bad
 	}
 	if len(r) < 1 || r[0] != 1 {
-		return "", bad
+		return "", "", bad
 	}
 	r = r[1:]
-	if alg, ok := str(); !ok || len(alg) == 0 {
-		return "", bad
+	alg, ok := str()
+	if !ok || !algAgrees(string(alg), pub, flags) {
+		return "", "", bad
 	}
 	blob, ok := str()
-	if !ok || !bytes.Equal(blob, pub.Marshal()) || len(r) != 0 {
-		return "", bad
+	if !ok || !bytes.Equal(blob, pub.Marshal()) {
+		return "", "", bad
 	}
-	return string(user), nil
+	if hostbound {
+		hk, ok := str()
+		if !ok {
+			return "", "", bad
+		}
+		hpub, err := ssh.ParsePublicKey(hk)
+		if err != nil {
+			return "", "", bad
+		}
+		hostFP = ssh.FingerprintSHA256(hpub)
+	}
+	if len(r) != 0 {
+		return "", "", bad
+	}
+	return string(u), hostFP, nil
+}
+
+// algAgrees reports whether the userauth algorithm name matches the key type
+// and, for RSA, the flags the client sent with the sign request.
+func algAgrees(alg string, pub ssh.PublicKey, flags agent.SignatureFlags) bool {
+	if pub.Type() != ssh.KeyAlgoRSA {
+		return alg == pub.Type()
+	}
+	switch alg {
+	case ssh.KeyAlgoRSASHA256:
+		return flags == agent.SignatureFlagRsaSha256
+	case ssh.KeyAlgoRSASHA512:
+		return flags == agent.SignatureFlagRsaSha512
+	case ssh.KeyAlgoRSA:
+		return flags == 0
+	}
+	return false
 }
 
 func signWith(s ssh.Signer, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
