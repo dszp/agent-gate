@@ -361,3 +361,15 @@ Not code; a checklist run together with the owner. Each step names who acts.
 - [ ] Agent: second build through the full path (one-time install approval on the page showing commit, subject, diff stat and SHA-256 as root read them) to prove the post-bootstrap install flow.
 - [ ] Together: `opgate-admin config items` with a small change; approve the diff on the page; confirm reload.
 - [ ] Update the spec's open items with what was learned (PRF results, sandbox options dropped) and commit.
+
+---
+
+## Rulings made during execution (supersede the task text above)
+
+- **One-time grants (K):** redeemed only on the held-open `--wait` connection. `--once` implies a wait (`rpc.WaitServerMax` = -1, resolved by the server to `wait_max`). No request secret ever leaves the daemon↔client connection; `--request` / `OPGATE_REQUEST_SECRET` do not exist. With `--wait` the daemon sends exactly one final response.
+- **Handler contract:** `Handle(ctx, caller, req, manifest *os.File) (rpc.Resp, func(delivered bool))`; the commit callback reports whether the response write succeeded, so a one-time grant can be released when delivery fails. `rpc.Serve(ctx, l, h, rpc.Limits{WaitMax, MaxConns, MaxPerUID})`.
+- **Policy API:** `policy.Request{..., OnceAvailable}`; `policy.Decision{..., NeedsOnce, Key, DenyKey}`. The daemon redeems a one-time grant only when `NeedsOnce` is true. Approvals key on `Decision.Key` (`manifest.Ref.String()`); deny cooldowns on `Decision.DenyKey` (`<vaultID>/<itemID>`). `Vaults.ByName(name, account) (vaultID, opcli.TokenKey, error)` — the daemon adapts `opcli.VaultMap`.
+- **Sensitive items:** classified by resolved (vault ID, item ID); `op-ref` item refs must be ID-only and unique per (vault, item) (config load fails otherwise). The daemon refuses to start if an `op-ref` item's vault is not in the `sensitive` set.
+- **Approvals (approve package):** `Challenges.Issue(p) (challenge, stored Payload, error)` generates the nonce and clamps expiry; `NewVerifier(rpID, origin)`; registration uses `IssueRegistration`/`TakeRegistration`, and a new passkey must be authorized by an existing passkey's assertion over an `add-passkey` payload carrying `NewPasskey{ID, SPKISHA256}`, or (first passkey only) the root-printed enrolment code. Verify the assertion before `Take`.
+- **Project identity:** stays the client-supplied root label (same-UID agents can open any manifest; the spec lists project identity as a claim).
+- **Race detector:** unavailable on the build host (no cgo); concurrency tests run without `-race`.
