@@ -227,6 +227,12 @@ exist:
   and one macOS assertion, so it cannot be set before it is proven.
 - The first build step is a PRF probe on the test page, run from both
   devices, before the sealing code is written.
+- **Probe result (2026-11-29):** 1Password returned a PRF value on iOS
+  (Safari and home-screen app) and macOS. The value was stable across
+  approvals on each platform and identical across platforms for the same
+  synced passkey. 1Password reported `prf.enabled` as false/absent at
+  registration, so support must be detected at assertion time. The
+  passkey-extraction check (review item 8) is still open.
 
 Decrypted tokens live only in opgate's memory, and only while some unlock that
 needs them is active. They are dropped (best effort: overwritten, references
