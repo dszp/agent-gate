@@ -134,6 +134,7 @@ func TestOpgateValidation(t *testing.T) {
 	cases := map[string]string{
 		"bad duration":     `wait_max = "abc"`,
 		"tier default>max": "[tier.arm]\ndefault = \"5h\"\nmax = \"1h\"",
+		"unknown tier":     "[tier.opn]\nmax = \"1h\"",
 		"unknown key":      `wait_mx = "1m"`,
 		"origin no rp_id":  "[[origin]]\norigin = \"https://x\"",
 	}
@@ -151,7 +152,7 @@ func TestItemValidation(t *testing.T) {
 	cases := []struct {
 		name, body, wantIn string
 	}{
-		{"default>max", "[item.a]\nkind=\"ssh-group\"\nlabel=\"A\"\ndefault=\"5h\"\nmax=\"1h\"", "a"},
+		{"default>max", "[item.toolong]\nkind=\"ssh-group\"\nlabel=\"A\"\ndefault=\"5h\"\nmax=\"1h\"", `item "toolong"`},
 		{"unknown kind", "[item.b]\nkind=\"nope\"\nlabel=\"B\"\ndefault=\"1h\"\nmax=\"2h\"", "kind"},
 		{"unknown mode", "[item.c]\nkind=\"ssh-group\"\nlabel=\"C\"\nmode=\"forever\"\ndefault=\"1h\"\nmax=\"2h\"", "mode"},
 		{"budget without uses", "[item.d]\nkind=\"ssh-group\"\nlabel=\"D\"\nmode=\"budget\"\ndefault=\"1h\"\nmax=\"2h\"", "uses"},

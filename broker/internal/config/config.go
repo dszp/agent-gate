@@ -187,7 +187,10 @@ func loadConfig(path string) (*Config, error) {
 		c.Origins = append(c.Origins, Origin{o.Origin, o.RPID})
 	}
 	for name, rt := range r.Tier {
-		t := c.Tiers[name] // zero value for a new tier name; both fields then required
+		if _, ok := c.Tiers[name]; !ok {
+			return nil, fmt.Errorf("unknown tier %q (want arm or open)", name)
+		}
+		t := c.Tiers[name]
 		if t.Default, err = durOr("tier."+name+".default", rt.Default, t.Default); err != nil {
 			return nil, err
 		}
