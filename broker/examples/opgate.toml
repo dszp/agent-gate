@@ -1,0 +1,32 @@
+# opgate.toml: broker settings. Durations are "30m", "4h", "1d"; a bare number is hours.
+op_bin = "/usr/bin/op"
+ts_hostname = "opgate"
+ts_state_dir = "/var/lib/opgate/tsnet"
+pushover_user = "<pushover-user-key>"
+
+require_id_refs = true
+require_prf = false
+wait_max = "10m"
+
+# Stable tailnet node IDs allowed to load the approval page.
+allowed_nodes = ["<node-id>"]
+
+# One entry in phase 1. Add more (for example a tunnel hostname) with their own rp_id.
+[[origin]]
+origin = "https://opgate.<tailnet>.ts.net"
+rp_id = "opgate.<tailnet>.ts.net"
+
+[tier.arm]
+default = "10h"
+max = "24h"
+
+[tier.open]
+default = "2h"
+max = "12h"
+
+# Each service account serves one or more vault sets; the value names the
+# sealed token that unlocks that account.
+[[account]]
+name = "example-account"
+[account.sets]
+example-set = "example-token"

@@ -1,0 +1,277 @@
+// Package config loads and validates opgate.toml and items.toml.
+package config
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+type Origin struct{ Origin, RPID string }
+
+type Tier struct{ Default, Max time.Duration }
+
+type Account struct {
+	Name string
+	Sets map[string]string // set -> sealed token name
+}
+
+type Config struct {
+	OpBin, TSHostname, TSStateDir, PushoverUser, BuildSource string
+	Origins                                                  []Origin
+	AllowedNodes                                             []string
+	RequireIDRefs, RequirePRF                                bool
+	WaitMax, DenyCooldown, NotifyWindow                      time.Duration
+	MaxWaiters, NotifyMax, ReasonMax                         int
+	Tiers                                                    map[string]Tier
+	Accounts                                                 []Account
+}
+
+type Item struct {
+	Name, Kind, Label, Ref, Storage, Mode string
+	Uses                                  int
+	Default, Max                          time.Duration
+	Projects                              []string
+}
+
+type Preset struct {
+	Name, Label string
+	Items       []string
+}
+
+type Items struct {
+	Items   map[string]Item
+	Presets map[string]Preset
+}
+
+// Wire shapes. Durations arrive as strings so they can use ParseDuration;
+// pointers distinguish "absent" from a zero value so defaults apply.
+type rawConfig struct {
+	OpBin         string             `toml:"op_bin"`
+	TSHostname    string             `toml:"ts_hostname"`
+	TSStateDir    string             `toml:"ts_state_dir"`
+	PushoverUser  string             `toml:"pushover_user"`
+	BuildSource   string             `toml:"build_source"`
+	AllowedNodes  []string           `toml:"allowed_nodes"`
+	RequireIDRefs *bool              `toml:"require_id_refs"`
+	RequirePRF    bool               `toml:"require_prf"`
+	WaitMax       string             `toml:"wait_max"`
+	DenyCooldown  string             `toml:"deny_cooldown"`
+	NotifyWindow  string             `toml:"notify_window"`
+	MaxWaiters    *int               `toml:"max_waiters"`
+	NotifyMax     *int               `toml:"notify_max"`
+	ReasonMax     *int               `toml:"reason_max"`
+	Origin        []rawOrigin        `toml:"origin"`
+	Tier          map[string]rawTier `toml:"tier"`
+	Account       []rawAccount       `toml:"account"`
+}
+
+type rawOrigin struct {
+	Origin string `toml:"origin"`
+	RPID   string `toml:"rp_id"`
+}
+
+type rawTier struct {
+	Default string `toml:"default"`
+	Max     string `toml:"max"`
+}
+
+type rawAccount struct {
+	Name string            `toml:"name"`
+	Sets map[string]string `toml:"sets"`
+}
+
+type rawItems struct {
+	Item   map[string]rawItem   `toml:"item"`
+	Preset map[string]rawPreset `toml:"preset"`
+}
+
+type rawItem struct {
+	Kind     string   `toml:"kind"`
+	Label    string   `toml:"label"`
+	Ref      string   `toml:"ref"`
+	Storage  string   `toml:"storage"`
+	Mode     string   `toml:"mode"`
+	Uses     int      `toml:"uses"`
+	Default  string   `toml:"default"`
+	Max      string   `toml:"max"`
+	Projects []string `toml:"projects"`
+}
+
+type rawPreset struct {
+	Label string   `toml:"label"`
+	Items []string `toml:"items"`
+}
+
+// Load reads and validates both files. Absent keys take their defaults.
+func Load(opgatePath, itemsPath string) (*Config, *Items, error) {
+	cfg, err := loadConfig(opgatePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", opgatePath, err)
+	}
+	items, err := loadItems(itemsPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", itemsPath, err)
+	}
+	return cfg, items, nil
+}
+
+func decodeStrict(path string, v any) error {
+	md, err := toml.DecodeFile(path, v)
+	if err != nil {
+		return err
+	}
+	if u := md.Undecoded(); len(u) > 0 {
+		return fmt.Errorf("unknown key %q", u[0].String())
+	}
+	return nil
+}
+
+// durOr parses s, or returns def when s is empty.
+func durOr(key, s string, def time.Duration) (time.Duration, error) {
+	if s == "" {
+		return def, nil
+	}
+	d, err := ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return d, nil
+}
+
+func loadConfig(path string) (*Config, error) {
+	var r rawConfig
+	if err := decodeStrict(path, &r); err != nil {
+		return nil, err
+	}
+	c := &Config{
+		OpBin: "/usr/bin/op", TSHostname: r.TSHostname, TSStateDir: r.TSStateDir,
+		PushoverUser: r.PushoverUser, BuildSource: r.BuildSource,
+		AllowedNodes: r.AllowedNodes, RequirePRF: r.RequirePRF,
+		RequireIDRefs: true, MaxWaiters: 3, NotifyMax: 10, ReasonMax: 300,
+		Tiers: map[string]Tier{
+			"arm":  {10 * time.Hour, 24 * time.Hour},
+			"open": {2 * time.Hour, 12 * time.Hour},
+		},
+	}
+	if r.OpBin != "" {
+		c.OpBin = r.OpBin
+	}
+	if r.RequireIDRefs != nil {
+		c.RequireIDRefs = *r.RequireIDRefs
+	}
+	if r.MaxWaiters != nil {
+		c.MaxWaiters = *r.MaxWaiters
+	}
+	if r.NotifyMax != nil {
+		c.NotifyMax = *r.NotifyMax
+	}
+	if r.ReasonMax != nil {
+		c.ReasonMax = *r.ReasonMax
+	}
+	var err error
+	if c.WaitMax, err = durOr("wait_max", r.WaitMax, 10*time.Minute); err != nil {
+		return nil, err
+	}
+	if c.DenyCooldown, err = durOr("deny_cooldown", r.DenyCooldown, 5*time.Minute); err != nil {
+		return nil, err
+	}
+	if c.NotifyWindow, err = durOr("notify_window", r.NotifyWindow, 10*time.Minute); err != nil {
+		return nil, err
+	}
+	for _, o := range r.Origin {
+		if o.Origin == "" || o.RPID == "" {
+			return nil, fmt.Errorf("origin entries need both origin and rp_id")
+		}
+		c.Origins = append(c.Origins, Origin{o.Origin, o.RPID})
+	}
+	for name, rt := range r.Tier {
+		t := c.Tiers[name] // zero value for a new tier name; both fields then required
+		if t.Default, err = durOr("tier."+name+".default", rt.Default, t.Default); err != nil {
+			return nil, err
+		}
+		if t.Max, err = durOr("tier."+name+".max", rt.Max, t.Max); err != nil {
+			return nil, err
+		}
+		if t.Default <= 0 || t.Max <= 0 || t.Default > t.Max {
+			return nil, fmt.Errorf("tier %q: need 0 < default <= max", name)
+		}
+		c.Tiers[name] = t
+	}
+	for _, a := range r.Account {
+		if a.Name == "" {
+			return nil, fmt.Errorf("account without a name")
+		}
+		c.Accounts = append(c.Accounts, Account{a.Name, a.Sets})
+	}
+	return c, nil
+}
+
+func loadItems(path string) (*Items, error) {
+	var r rawItems
+	if err := decodeStrict(path, &r); err != nil {
+		return nil, err
+	}
+	out := &Items{Items: map[string]Item{}, Presets: map[string]Preset{}}
+	for name, ri := range r.Item {
+		it := Item{
+			Name: name, Kind: ri.Kind, Label: ri.Label, Ref: ri.Ref,
+			Storage: ri.Storage, Mode: ri.Mode, Uses: ri.Uses, Projects: ri.Projects,
+		}
+		if it.Mode == "" {
+			it.Mode = "window"
+		}
+		var err error
+		if it.Default, err = durOr("default", ri.Default, 0); err != nil {
+			return nil, fmt.Errorf("item %q: %w", name, err)
+		}
+		if it.Max, err = durOr("max", ri.Max, 0); err != nil {
+			return nil, fmt.Errorf("item %q: %w", name, err)
+		}
+		if err := validateItem(it); err != nil {
+			return nil, fmt.Errorf("item %q: %w", name, err)
+		}
+		out.Items[name] = it
+	}
+	for name, rp := range r.Preset {
+		for _, in := range rp.Items {
+			if _, ok := out.Items[in]; !ok {
+				return nil, fmt.Errorf("preset %q: unknown item %q", name, in)
+			}
+		}
+		out.Presets[name] = Preset{Name: name, Label: rp.Label, Items: rp.Items}
+	}
+	return out, nil
+}
+
+func validateItem(it Item) error {
+	switch it.Kind {
+	case "ssh-group":
+	case "op-ref":
+		if it.Ref == "" {
+			return fmt.Errorf("kind op-ref needs ref")
+		}
+	default:
+		return fmt.Errorf("unknown kind %q (want ssh-group or op-ref)", it.Kind)
+	}
+	switch it.Mode {
+	case "window", "per-use":
+	case "budget":
+		if it.Uses <= 0 {
+			return fmt.Errorf("mode budget needs uses > 0")
+		}
+	default:
+		return fmt.Errorf("unknown mode %q (want window, budget or per-use)", it.Mode)
+	}
+	if it.Mode != "budget" && it.Uses != 0 {
+		return fmt.Errorf("uses is only valid with mode budget")
+	}
+	if it.Default <= 0 || it.Max <= 0 {
+		return fmt.Errorf("default and max are required")
+	}
+	if it.Default > it.Max {
+		return fmt.Errorf("default %v exceeds max %v", it.Default, it.Max)
+	}
+	return nil
+}

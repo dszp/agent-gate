@@ -1,0 +1,30 @@
+# items.toml: sensitive items and presets. Reloaded on SIGHUP.
+
+[item.ssh-example]
+kind = "ssh-group"
+label = "SSH: example fleet"
+default = "4h"
+max = "12h"
+storage = "sealed"
+
+[item.example-vault-password]
+kind = "op-ref"
+label = "Example vault password"
+ref = "op://<sensitive-vault>/<item>/vault-pass"
+default = "4h"
+max = "12h"
+projects = ["/home/<owner>/workspace/<playbooks-repo>"]
+
+[item.example-api-token]
+kind = "op-ref"
+label = "Example API token"
+ref = "op://<sensitive-vault>/<item>/credential"
+mode = "budget"
+uses = 3
+default = "1h"
+max = "4h"
+projects = ["*"]
+
+[preset.deploy]
+label = "Deploy (example SSH + vault password)"
+items = ["ssh-example", "example-vault-password"]
