@@ -5,24 +5,19 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"github.com/dszp/agent-gate/broker/internal/client"
 )
 
-const usage = "usage: opgate serve | read | lock | status | ref-id | admin ..."
-
-// Verbs recognised so far. Each moves to its own package as it is built.
-var verbs = map[string]bool{
-	"serve": true,
-	"read":  true, "lock": true, "status": true, "ref-id": true,
-	"admin": true,
-}
+// Verbs handled by the daemon and admin tooling, not yet implemented.
+var pending = map[string]bool{"serve": true, "admin": true}
 
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
-	if len(args) == 0 || !verbs[args[0]] {
-		fmt.Fprintln(os.Stderr, usage)
-		return 64
+	if len(args) > 0 && pending[args[0]] {
+		fmt.Fprintf(os.Stderr, "opgate: %s: not implemented yet\n", args[0])
+		return 70
 	}
-	fmt.Fprintf(os.Stderr, "opgate: %s: not implemented yet\n", args[0])
-	return 70
+	return client.Main(args)
 }

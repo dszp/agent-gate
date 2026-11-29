@@ -10,7 +10,8 @@ func TestRunExitCodes(t *testing.T) {
 		{nil, 64},
 		{[]string{"bogus"}, 64},
 		{[]string{"serve"}, 70},
-		{[]string{"read"}, 70},
+		{[]string{"admin"}, 70},
+		{[]string{"read"}, 64},
 	}
 	for _, c := range cases {
 		if got := run(c.args); got != c.want {

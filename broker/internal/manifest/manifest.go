@@ -83,7 +83,7 @@ func Open(root string) (*os.File, string, error) {
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
 		return nil, "", &Error{Word: "no_manifest", Detail: "no " + manifestRel + " under " + canon}
 	}
-	fd, err := syscall.Open(filepath.Join(canon, manifestRel), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(filepath.Join(canon, manifestRel), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil, "", &Error{Word: "no_manifest", Detail: "no " + manifestRel + " under " + canon}
@@ -93,7 +93,15 @@ func Open(root string) (*os.File, string, error) {
 		}
 		return nil, "", unsupported("cannot open %s: %v", manifestRel, err)
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(canon, manifestRel)), canon, nil
+	// O_NONBLOCK above keeps a FIFO at this path from blocking the open until
+	// a writer appears; reject anything that is not a regular file here so
+	// the client fails fast instead of handing the daemon a pipe.
+	f := os.NewFile(uintptr(fd), filepath.Join(canon, manifestRel))
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, "", unsupported("%s is not a regular file", manifestRel)
+	}
+	return f, canon, nil
 }
 
 // FindRoot returns the canonical nearest ancestor of cwd (inclusive) that

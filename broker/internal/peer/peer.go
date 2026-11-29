@@ -7,7 +7,11 @@
 // connection. RecvFD reads exactly that one payload byte, so the request
 // line stays unread in the connection for the caller.
 //
-// RecvFD never times out: it blocks until the peer sends. The caller must set
+// opgate's daemon always sends one leading message so it knows whether a
+// descriptor is coming: SendFD ("F" plus the fd) or SendNoFD ("N"); it reads
+// it with RecvFirst.
+//
+// RecvFD and RecvFirst never time out: it blocks until the peer sends. The caller must set
 // a read deadline on the connection before calling it.
 package peer
 
@@ -95,12 +99,31 @@ func SendFD(c *net.UnixConn, f *os.File) error {
 	return werr
 }
 
+// SendNoFD tells the peer that no descriptor follows: a single "N" byte. The
+// daemon's framing needs one leading byte per connection either way.
+func SendNoFD(c *net.UnixConn) error {
+	_, err := c.Write([]byte("N"))
+	return err
+}
+
 // RecvFD receives exactly one descriptor. Blocks until the peer sends; the
 // caller must set a read deadline on c first.
 //
 // It accepts exactly one descriptor. Anything other than one fd is an
 // error and every received fd is closed. The fd is close-on-exec.
 func RecvFD(c *net.UnixConn) (*os.File, error) {
+	f, err := recvFirst(c, false)
+	return f, err
+}
+
+// RecvFirst reads the connection's leading message: either SendFD's (returns
+// the descriptor) or SendNoFD's (returns nil, nil). Same blocking and
+// one-fd rules as RecvFD; the caller must set a read deadline first.
+func RecvFirst(c *net.UnixConn) (*os.File, error) {
+	return recvFirst(c, true)
+}
+
+func recvFirst(c *net.UnixConn, allowNone bool) (*os.File, error) {
 	buf := make([]byte, 1)
 	oob := make([]byte, unix.CmsgSpace(4))
 	n, oobn, flags, _, err := c.ReadMsgUnix(buf, oob)
@@ -131,11 +154,16 @@ func RecvFD(c *net.UnixConn) (*os.File, error) {
 	case len(fds) > 1:
 		closeAll()
 		return nil, fmt.Errorf("expected 1 fd, got %d", len(fds))
+	case allowNone && len(fds) == 0 && n == 1 && buf[0] == 'N':
+		return nil, nil
 	case len(fds) == 0:
 		return nil, errors.New("no fd received")
 	case n != 1:
 		closeAll()
 		return nil, errors.New("empty fd message")
+	case allowNone && buf[0] != 'F':
+		closeAll()
+		return nil, errors.New("bad leading message")
 	}
 	// Go's recvmsg already passes MSG_CMSG_CLOEXEC; set it again so the
 	// guarantee does not depend on the runtime.

@@ -154,3 +154,60 @@ func TestCleanCmdline(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestRecvFirstNoFD(t *testing.T) {
+	a, b := pair(t)
+	if err := SendNoFD(a); err != nil {
+		t.Fatal(err)
+	}
+	f, err := RecvFirst(b)
+	if err != nil || f != nil {
+		t.Fatalf("RecvFirst = %v, %v; want nil, nil", f, err)
+	}
+}
+
+func TestRecvFirstWithFD(t *testing.T) {
+	a, b := pair(t)
+	src, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := SendFD(a, src); err != nil {
+		t.Fatal(err)
+	}
+	f, err := RecvFirst(b)
+	if err != nil || f == nil {
+		t.Fatalf("RecvFirst = %v, %v; want fd", f, err)
+	}
+	f.Close()
+}
+
+func TestRecvFirstRejectsJunk(t *testing.T) {
+	a, b := pair(t)
+	if _, err := a.Write([]byte("X")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := RecvFirst(b); err == nil {
+		f.Close()
+		t.Fatal("junk leading byte accepted")
+	}
+}
+
+func TestRecvFirstRejectsNWithFD(t *testing.T) {
+	a, b := pair(t)
+	src, _ := os.Open("/dev/null")
+	defer src.Close()
+	rc, _ := src.SyscallConn()
+	rc.Control(func(fd uintptr) {
+		a.WriteMsgUnix([]byte("N"), unix.UnixRights(int(fd)), nil)
+	})
+	before := fdCount(t)
+	if f, err := RecvFirst(b); err == nil {
+		f.Close()
+		t.Fatal("N with fd accepted")
+	}
+	if got := fdCount(t); got != before {
+		t.Errorf("fd leak: %d -> %d", before, got)
+	}
+}

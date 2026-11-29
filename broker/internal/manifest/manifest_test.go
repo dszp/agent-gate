@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -262,5 +264,45 @@ func TestFindRootWalksUp(t *testing.T) {
 	_, err = FindRoot(t.TempDir())
 	if err == nil || wordOf(t, err) != "no_manifest" {
 		t.Errorf("none: %v", err)
+	}
+}
+
+// A FIFO at .agents/vault.json must not hang the client: a blocking
+// O_RDONLY open of a FIFO waits for a writer.
+func TestOpenFIFOFailsFast(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, ".agents", "vault.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		f, _, err := Open(root)
+		if f != nil {
+			f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO manifest accepted")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open blocked on a FIFO")
+	}
+}
+
+func TestRefStringCanonical(t *testing.T) {
+	for _, in := range []string{"op://v/i", "op://v/i/f", "op://v/i/s/f"} {
+		r, err := ParseRef(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.String(); got != in {
+			t.Errorf("String() = %q, want %q", got, in)
+		}
 	}
 }
