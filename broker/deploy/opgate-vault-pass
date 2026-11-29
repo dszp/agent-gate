@@ -1,0 +1,6 @@
+#!/bin/sh
+# Ansible vault password client: ansible runs this with no arguments and reads
+# the password from stdout. Installed root 0755 at /usr/local/bin/opgate-vault-pass.
+OPGATE_REASON="ansible vault password"
+export OPGATE_REASON
+exec /usr/local/bin/opgate vault-pass

@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+# opgate-admin: the only root path into opgate. Installed root:root 0755 at
+# /usr/local/sbin/opgate-admin by install.sh.
+#
+#   opgate-admin --ssh                    forced command for the deploy user (reads $SSH_ORIGINAL_COMMAND)
+#   opgate-admin status
+#   opgate-admin install <commit>         fetch, build as root, approve, install, restart
+#   opgate-admin config opgate|items      new file on stdin; approve the diff, install, reload
+#   opgate-admin restart | reload
+#   opgate-admin enroll-code | enroll-token <account> <set> | enroll-pushover
+#   opgate-admin ssh-import <group> | ssh-new <group>        (owner as root on a terminal only)
+#
+# Once opgate runs, every verb except status needs a one-time approval on the
+# opgate page. Before it runs (bootstrap), the owner types "yes" on the terminal.
+# See broker/deploy/README.md for the admin socket protocol.
+set -euo pipefail
+IFS=$' \t\n'
+export LC_ALL=C
+umask 077
+
+die()  { printf 'opgate-admin: %s\n' "$*" >&2; exit 1; }
+deny() { printf 'opgate-admin: refused: %s\n' "$*" >&2; exit 2; }
+say()  { printf '%s\n' "$*"; }
+
+# Test mode (OPGATE_TEST=1) prefixes every path with OPGATE_ROOT and keeps the
+# caller's PATH so stubs answer for git, go, systemctl and sudo. It never runs
+# as root. In production both variables are ignored and PATH is fixed.
+R=""
+TEST=0
+if [[ "${OPGATE_TEST:-}" == 1 ]]; then
+    TEST=1
+    [[ $EUID -ne 0 ]] || deny "test mode never runs as root"
+    R="${OPGATE_ROOT:-}"
+    [[ "$R" == /* ]] || deny "test mode needs an absolute OPGATE_ROOT"
+else
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    export PATH
+fi
+
+SUDO_PATH=/usr/local/sbin/opgate-admin          # the one path the sudoers line allows
+OPGATE="$R/usr/local/libexec/opgate/opgate"
+CONF="$R/etc/opgate"
+B="$R/var/lib/opgate-build"
+CLONE="$B/agent-gate"
+GO="$R/usr/local/go/bin/go"
+MAX_STDIN=65536
+POLL_EVERY=3
+POLL_TRIES=200                                   # 200 x 3s = 10 minutes
+
+# ---- the SSH allowlist ------------------------------------------------------
+# Shared by --ssh (before sudo) and by root mode when sudo was invoked by deploy,
+# so a deploy session that somehow ran sudo directly gets the same set.
+ssh_allowed() { # words...
+    case "$#:${1:-}" in
+        1:status|1:restart|1:reload) return 0;;
+        2:install) [[ "$2" =~ ^[0-9a-f]{40}$ ]];;
+        2:config)  [[ "$2" == opgate || "$2" == items ]];;
+        *) return 1;;
+    esac
+}
+
+ssh_mode() {
+    [[ $# -eq 0 ]] || deny "--ssh takes no arguments"
+    local cmd="${SSH_ORIGINAL_COMMAND:-}" words
+    # Only lowercase letters, digits and single spaces: no shell metacharacters,
+    # no newlines, nothing a later word-split could reinterpret.
+    [[ -n "$cmd" && ${#cmd} -le 128 && "$cmd" =~ ^[a-z0-9]+( [a-z0-9]+)*$ ]] \
+        || deny "command not allowed"
+    read -r -a words <<<"$cmd"
+    ssh_allowed "${words[@]}" || deny "command not allowed: ${words[0]}"
+    # Arguments go to sudo as separate argv; no shell sees them. Only config reads stdin.
+    if [[ "${words[0]}" == config ]]; then
+        exec sudo -n "$SUDO_PATH" "${words[@]}"
+    fi
+    exec sudo -n "$SUDO_PATH" "${words[@]}" </dev/null
+}
+
+# ---- helpers ----------------------------------------------------------------
+have_tty() { ( : </dev/tty ) 2>/dev/null; }
+
+# Print agent-influenced text without terminal control sequences.
+clean() { tr -d '\000-\010\013-\037\177'; }
+
+# Root executes this binary, so it must be root-owned and not writable by others.
+check_root_file() { # path
+    [[ -f "$1" && ! -L "$1" ]] || die "$1 is missing or not a regular file"
+    [[ $TEST -eq 1 ]] && return 0
+    local st; st="$(stat -c '%u %a' "$1")"
+    [[ "${st%% *}" == 0 ]] || die "$1 is not owned by root"
+    (( (8#${st##* } & 8#022) == 0 )) || die "$1 is group- or world-writable"
+}
+
+check_build_dir() {
+    [[ -d "$B" && ! -L "$B" ]] || die "$B is missing; run install.sh first"
+    [[ $TEST -eq 1 ]] && return 0
+    [[ "$(stat -c '%u %a' "$B")" == "0 700" ]] || die "$B must be root-owned 0700"
+}
+
+own_root() { # mode path
+    chmod "$1" "$2"
+    [[ $TEST -eq 1 ]] || chown root:root "$2"
+}
+
+lock_build() {
+    exec 9>"$B/.lock"
+    flock -n 9 || die "another opgate-admin is running"
+}
+
+daemon_active() { systemctl is-active --quiet opgate; }
+
+admin() { check_root_file "$OPGATE"; "$OPGATE" admin "$@"; }
+
+sha256_of() { local s; s="$(sha256sum <"$1")"; printf '%s' "${s%% *}"; }
+
+# Bootstrap confirmation: the owner types yes on a terminal (never stdin). The
+# agent drives the deploy SSH client, so a terminal there proves nothing: a
+# deploy session can never confirm, even if its key is given a pty.
+confirm_tty() {
+    [[ "${SUDO_USER:-}" != deploy ]] || deny "opgate is not running; bootstrap needs the owner as root on a terminal"
+    have_tty || deny "opgate is not running and there is no terminal to confirm on; run this as root on a terminal"
+    local answer=""
+    printf 'Type yes to continue: ' >/dev/tty
+    IFS= read -r answer </dev/tty || true
+    [[ "$answer" == yes ]] || deny "not confirmed"
+}
+
+# Poll the daemon for a one-time grant: 0 consumed, 77 not yet, anything else stops.
+await_grant() { # key
+    local i rc
+    for ((i = 0; i < POLL_TRIES; i++)); do
+        rc=0; admin consume "$1" || rc=$?
+        case $rc in
+            0)  return 0;;
+            77) sleep "$POLL_EVERY";;
+            *)  printf 'opgate-admin: not approved: %s (exit %s)\n' "$1" "$rc" >&2; exit "$rc";;
+        esac
+    done
+    printf 'opgate-admin: not approved within 10 minutes: %s\n' "$1" >&2
+    exit 77
+}
+
+print_request() { # id
+    [[ "$1" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "daemon returned a malformed request ID"
+    say "Request $1: approve on the opgate page."
+}
+
+# Admin verbs (restart, reload, enrolment) need a grant once opgate runs.
+admin_grant() { # op
+    local id
+    id="$(admin request admin --op "$1")"
+    # The daemon answers not-required only where no approver can exist yet (the
+    # first enroll-code, before any passkey); it enforces that itself.
+    [[ "$id" == not-required ]] && return 0
+    print_request "$id"
+    await_grant "admin:$1"
+}
+
+need_terminal_owner() {
+    [[ "${SUDO_USER:-}" != deploy ]] || deny "not available to deploy"
+    have_tty || deny "enrolment runs only as root on a terminal"
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]]; }
+
+# Read stdin into a file, refusing more than MAX_STDIN bytes.
+read_capped() { # dest
+    head -c $((MAX_STDIN + 1)) >"$1"
+    (( $(stat -c '%s' "$1") <= MAX_STDIN )) || { rm -f "$1"; deny "input larger than $MAX_STDIN bytes"; }
+}
+
+# ---- build_source -----------------------------------------------------------
+# One line, build_source = "<absolute path or https URL>", nothing clever.
+build_source() {
+    local f="$CONF/opgate.toml" lines v
+    [[ -f "$f" ]] || deny "build_source: $f is missing"
+    lines="$(grep -E '^[[:space:]]*build_source[[:space:]]*=' "$f" || true)"
+    [[ -n "$lines" ]] || deny "build_source is not set in $f"
+    [[ "$lines" != *$'\n'* ]] || deny "build_source is set more than once in $f"
+    [[ "$lines" =~ ^[[:space:]]*build_source[[:space:]]*=[[:space:]]*\"([^\"\\]*)\"[[:space:]]*$ ]] \
+        || deny "build_source must be a plain quoted string"
+    v="${BASH_REMATCH[1]}"
+    [[ "$v" =~ ^/[A-Za-z0-9._/@+-]*$ || "$v" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/@%+-]*)?$ ]] \
+        || deny "build_source must be an absolute path or an https URL"
+    printf '%s' "$v"
+}
+
+# git with no hooks, no submodules, no fsmonitor, and only file/https transports.
+rgit() {
+    GIT_TERMINAL_PROMPT=0 git -C "$CLONE" \
+        -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+        -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+        -c protocol.allow=never -c protocol.file.allow=always -c protocol.https.allow=always \
+        "$@"
+}
+
+# ---- verbs ------------------------------------------------------------------
+cmd_status() {
+    [[ $# -eq 0 ]] || deny "status takes no arguments"
+    local state installed="none"
+    state="$(systemctl is-active opgate || true)"
+    [[ -f "$B/installed-commit" ]] && installed="$(clean <"$B/installed-commit")"
+    say "opgate.service: ${state:-unknown}"
+    say "installed commit: $installed"
+    if daemon_active && [[ -f "$OPGATE" ]]; then admin status; fi
+}
+
+cmd_install() {
+    [[ $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || deny "usage: install <40-hex commit>"
+    local commit="$1" src head prev subject ds sha id new="$B/opgate.new" dst
+    check_build_dir
+    src="$(build_source)"
+    lock_build
+
+    if [[ ! -d "$CLONE/.git" ]]; then
+        mkdir -p "$CLONE"
+        git init -q "$CLONE"
+    fi
+    chmod 0700 "$CLONE"
+    rgit fetch --no-tags --quiet "$src" "$commit"
+    rgit -c advice.detachedHead=false checkout --quiet --force --detach "$commit"
+    rgit clean -ffdxq
+    head="$(rgit rev-parse HEAD)"
+    [[ "$head" == "$commit" ]] || die "checked-out HEAD $head is not $commit"
+
+    # Truncate in bash, not with head: an early-closing pipe would trip pipefail.
+    subject="$(rgit log -1 --format=%s "$commit" | clean)"
+    printf '%s\n' "${subject:0:300}" >"$B/subject"
+    prev=""
+    [[ -f "$B/installed-commit" ]] && prev="$(cat "$B/installed-commit")"
+    if [[ "$prev" =~ ^[0-9a-f]{40}$ ]]; then
+        rgit diff --stat "$prev..$commit" >"$B/diffstat.full" || printf 'diff unavailable from %s\n' "$prev" >"$B/diffstat.full"
+    else
+        printf 'initial install\n' >"$B/diffstat.full"
+    fi
+    ds="$(clean <"$B/diffstat.full")"
+    printf '%s\n' "${ds:0:16384}" >"$B/diffstat"
+
+    mkdir -p "$B/cache" "$B/modcache"
+    rm -f "$new"
+    ( cd "$CLONE/broker" && env -i PATH="$R/usr/local/go/bin:/usr/bin:/bin" HOME="$B" \
+        GOCACHE="$B/cache" GOMODCACHE="$B/modcache" GOFLAGS=-mod=readonly GOTOOLCHAIN=local \
+        GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOENV=off GOWORK=off CGO_ENABLED=0 \
+        "$GO" build -trimpath -o "$new" ./cmd/opgate )
+    [[ -f "$new" ]] || die "build produced no binary"
+    sha="$(sha256_of "$new")"
+
+    if daemon_active; then
+        id="$(admin request install --commit "$commit" --subject-file "$B/subject" \
+                --diffstat-file "$B/diffstat" --sha256 "$sha")"
+        print_request "$id"
+        await_grant "install:$commit:$sha"
+    else
+        say "opgate is not running: bootstrap install."
+        say "  commit:  $commit"
+        say "  subject: ${subject:0:300}"
+        say "  SHA-256: $sha"
+        say "  changes:"
+        sed 's/^/    /' "$B/diffstat"
+        confirm_tty
+    fi
+
+    # The approved hash must still be the file we install.
+    [[ "$(sha256_of "$new")" == "$sha" ]] || die "build changed after approval"
+    dst="$R/usr/local/libexec/opgate"
+    cp -- "$new" "$dst/opgate.new"
+    own_root 0755 "$dst/opgate.new"
+    [[ "$(sha256_of "$dst/opgate.new")" == "$sha" ]] || { rm -f "$dst/opgate.new"; die "copy does not match"; }
+    mv -f -- "$dst/opgate.new" "$dst/opgate"
+    printf '%s\n' "$commit" >"$B/installed-commit.new"
+    mv -f -- "$B/installed-commit.new" "$B/installed-commit"
+    systemctl restart opgate
+    say "Installed $commit ($sha) and restarted opgate."
+}
+
+cmd_config() {
+    [[ $# -eq 1 && ( "$1" == opgate || "$1" == items ) ]] || deny "usage: config opgate|items (new file on stdin)"
+    local kind="$1" staged diff sha id target="$CONF/$1.toml" rc
+    check_build_dir
+    lock_build
+    mkdir -p "$B/staged"; chmod 0700 "$B/staged"
+    staged="$B/staged/$kind.toml"
+    diff="$B/staged/$kind.diff"
+    read_capped "$staged"
+    admin validate-config --file "$staged" --kind "$kind" || die "$kind.toml does not validate"
+    rc=0
+    if [[ -f "$target" ]]; then
+        diff -u --label "$kind.toml (installed)" --label "$kind.toml (new)" "$target" "$staged" >"$diff" || rc=$?
+    else
+        diff -u --label "$kind.toml (none)" --label "$kind.toml (new)" /dev/null "$staged" >"$diff" || rc=$?
+    fi
+    case $rc in 0) say "No change to $kind.toml."; return 0;; 1) ;; *) die "diff failed";; esac
+    sha="$(sha256_of "$staged")"
+
+    if daemon_active; then
+        id="$(admin request config --file "$kind" --diff-file "$diff" --sha256 "$sha")"
+        print_request "$id"
+        await_grant "config:$kind:$sha"
+    else
+        say "opgate is not running. Proposed change to $kind.toml:"
+        clean <"$diff"
+        confirm_tty
+    fi
+
+    [[ "$(sha256_of "$staged")" == "$sha" ]] || die "staged file changed after approval"
+    cp -- "$staged" "$CONF/.$kind.toml.new"
+    own_root 0644 "$CONF/.$kind.toml.new"
+    mv -f -- "$CONF/.$kind.toml.new" "$target"
+    if daemon_active; then
+        systemctl reload opgate
+        say "Installed $kind.toml and reloaded opgate."
+    else
+        say "Installed $kind.toml; opgate is not running, nothing to reload."
+    fi
+}
+
+cmd_service() { # restart|reload
+    local op="$1"; shift
+    [[ $# -eq 0 ]] || deny "$op takes no arguments"
+    if daemon_active; then
+        admin_grant "$op"
+    else
+        [[ "$op" == restart ]] || deny "opgate is not running; nothing to reload"
+        say "opgate is not running; this starts it."
+        confirm_tty
+    fi
+    systemctl "$op" opgate
+    say "opgate: $op done."
+}
+
+# Enrolment talks to the running daemon, which enforces its own approval rules.
+enrol_prepare() { # op
+    need_terminal_owner
+    daemon_active || die "opgate is not running"
+    admin_grant "$1"
+}
+
+# A secret typed at the terminal is read without echo; a piped one passes through.
+pipe_secret() { # admin args...
+    if [[ -t 0 ]]; then
+        local s=""
+        printf 'Paste the value (not echoed): ' >/dev/tty
+        IFS= read -rs s </dev/tty || true
+        printf '\n' >/dev/tty
+        printf '%s\n' "$s" | admin "$@"
+    else
+        admin "$@"
+    fi
+}
+
+cmd_enroll_code() {
+    [[ $# -eq 0 ]] || deny "enroll-code takes no arguments"
+    enrol_prepare enroll-code
+    admin enroll-code </dev/null
+}
+
+cmd_enroll_token() {
+    if [[ $# -ne 2 ]] || ! valid_name "$1" || ! valid_name "$2"; then
+        deny "usage: enroll-token <account> <set> (token on stdin)"
+    fi
+    enrol_prepare enroll-token
+    pipe_secret enroll-token "$1" "$2"
+}
+
+cmd_enroll_pushover() {
+    [[ $# -eq 0 ]] || deny "usage: enroll-pushover (token on stdin)"
+    enrol_prepare enroll-pushover
+    pipe_secret enroll-pushover
+}
+
+cmd_ssh_import() {
+    if [[ $# -ne 1 ]] || ! valid_name "$1"; then
+        deny "usage: ssh-import <group> (private key on stdin; no path argument)"
+    fi
+    local group="$1" pem pass=""
+    need_terminal_owner
+    [[ ! -t 0 ]] || deny "pipe the private key on stdin"
+    pem="$(head -c $((MAX_STDIN + 1)))"
+    (( ${#pem} <= MAX_STDIN )) || deny "key larger than $MAX_STDIN bytes"
+    [[ "$pem" == -----BEGIN* ]] || deny "stdin is not a PEM private key"
+    printf 'Key passphrase (empty if none, not echoed): ' >/dev/tty
+    IFS= read -rs pass </dev/tty || true
+    printf '\n' >/dev/tty
+    enrol_prepare ssh-import
+    printf '%s\n%s\n' "$pem" "$pass" | admin ssh-import "$group"
+}
+
+cmd_ssh_new() {
+    if [[ $# -ne 1 ]] || ! valid_name "$1"; then deny "usage: ssh-new <group>"; fi
+    enrol_prepare ssh-new
+    admin ssh-new "$1" </dev/null
+}
+
+# ---- main -------------------------------------------------------------------
+[[ $# -ge 1 ]] || deny "usage: opgate-admin status|install|config|restart|reload|enroll-code|enroll-token|enroll-pushover|ssh-import|ssh-new|--ssh"
+
+if [[ "$1" == --ssh ]]; then
+    shift
+    ssh_mode "$@"
+fi
+
+[[ $TEST -eq 1 || $EUID -eq 0 ]] || deny "must run as root"
+if [[ "${SUDO_USER:-}" == deploy ]]; then
+    ssh_allowed "$@" || deny "not available to deploy: $1"
+fi
+
+verb="$1"; shift
+case "$verb" in
+    status)          cmd_status "$@";;
+    install)         cmd_install "$@";;
+    config)          cmd_config "$@";;
+    restart|reload)  cmd_service "$verb" "$@";;
+    enroll-code)     cmd_enroll_code "$@";;
+    enroll-token)    cmd_enroll_token "$@";;
+    enroll-pushover) cmd_enroll_pushover "$@";;
+    ssh-import)      cmd_ssh_import "$@";;
+    ssh-new)         cmd_ssh_new "$@";;
+    *)               deny "unknown command: $verb";;
+esac
