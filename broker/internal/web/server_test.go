@@ -290,11 +290,13 @@ type beginResp struct {
 	Allow     []string `json:"allow"`
 	PRFSalt   string   `json:"prfSalt"`
 	Summary   []struct {
-		Kind      string `json:"kind"`
-		Sensitive bool   `json:"sensitive"`
-		Project   string `json:"project"`
-		Ref       string `json:"ref"`
-		Display   string `json:"display"`
+		Kind       string `json:"kind"`
+		Sensitive  bool   `json:"sensitive"`
+		Project    string `json:"project"`
+		Ref        string `json:"ref"`
+		Display    string `json:"display"`
+		Credential string `json:"credential"`
+		SPKI       string `json:"spki"`
 	} `json:"summary"`
 }
 
@@ -733,6 +735,11 @@ func TestFailedDenyAuditBounds(t *testing.T) {
 
 func TestStrictRoutesRejectDuplicateMembers(t *testing.T) {
 	e := newEnv(t)
+	denyCalls := 0
+	e.denyFn = func([]string) error {
+		denyCalls++
+		return nil
+	}
 	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
 	ids, err := json.Marshal([]string{p.ID})
 	if err != nil {
@@ -741,6 +748,17 @@ func TestStrictRoutesRejectDuplicateMembers(t *testing.T) {
 	for _, member := range []string{`"ids"`, `"IDS"`, `"\u0069ds"`} {
 		body := fmt.Sprintf(`{"ids":["stale"],%s:%s}`, member, ids)
 		e.json(e.do(http.MethodPost, "/api/deny", json.RawMessage(body)), http.StatusBadRequest, nil)
+		events, err := e.au.Tail(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 1 || events[0].Type != "web-deny" || events[0].Result != "failed" ||
+			events[0].Detail != "ids: null; omitted/invalid: count unavailable" {
+			t.Fatalf("duplicate member %s: unexpected deny audit: %+v", member, events)
+		}
+	}
+	if denyCalls != 0 {
+		t.Fatalf("duplicate members called Deny %d times", denyCalls)
 	}
 	for _, body := range []string{
 		`{"arm":"2h","arm":"1h"}`,
@@ -1259,6 +1277,86 @@ func TestFirstPasskeyNeedsEnrollCode(t *testing.T) {
 	}
 	if !e.codes["654321"] {
 		t.Fatal("enrolment code consumed while passkeys exist")
+	}
+}
+
+func TestRegistrationRejectsOversizedCredentialID(t *testing.T) {
+	for _, mode := range []string{"first passkey", "additional passkey"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newEnv(t)
+			begin := map[string]string{"enrollCode": "123456"}
+			if mode == "additional passkey" {
+				e.withPasskey()
+				begin = map[string]string{}
+			}
+			before := len(e.st.Passkeys())
+			var rb struct {
+				Challenge string `json:"challenge"`
+			}
+			e.json(e.do(http.MethodPost, "/api/register/begin", begin), http.StatusOK, &rb)
+			key := newSoft(t)
+			key.credID = bytes.Repeat([]byte{0xff}, 256)
+			var failure map[string]string
+			e.json(e.do(http.MethodPost, "/api/register/finish", key.registerBody(rb.Challenge, "phone")), http.StatusBadRequest, &failure)
+			if failure["error"] != "credential ID exceeds 255 bytes" {
+				t.Fatalf("registration error: %v", failure)
+			}
+			if len(e.st.Passkeys()) != before {
+				t.Fatal("oversized credential was stored")
+			}
+			e.json(e.do(http.MethodPost, "/api/begin", map[string]string{"addPasskey": rb.Challenge}), http.StatusBadRequest, nil)
+			key.credID = key.credID[:255]
+			e.json(e.do(http.MethodPost, "/api/register/finish", key.registerBody(rb.Challenge, "phone")), http.StatusOK, nil)
+		})
+	}
+}
+
+func TestAddAndRemovePasskeyWithLongCredentialID(t *testing.T) {
+	e := newEnv(t)
+	old := e.withPasskey()
+	key := newSoft(t)
+	key.credID = bytes.Repeat([]byte{0xfb, 0xff, 0xfe}, 85)
+	var rb struct {
+		Challenge string `json:"challenge"`
+	}
+	e.json(e.do(http.MethodPost, "/api/register/begin", map[string]string{}), http.StatusOK, &rb)
+	var registration struct {
+		Held         bool   `json:"held"`
+		Registration string `json:"registration"`
+	}
+	e.json(e.do(http.MethodPost, "/api/register/finish", key.registerBody(rb.Challenge, "long key")), http.StatusOK, &registration)
+	if !registration.Held || registration.Registration != rb.Challenge || len(e.st.Passkeys()) != 1 {
+		t.Fatalf("registration %+v did not hold the new passkey", registration)
+	}
+	checkSummary := func(b beginResp, kind, spki string) {
+		t.Helper()
+		if len(b.Summary) != 1 {
+			t.Fatalf("%s summary: %+v", kind, b.Summary)
+		}
+		l := b.Summary[0]
+		if l.Kind != kind || !l.Sensitive || l.Credential != key.id() || l.SPKI != spki || l.Ref != "" {
+			t.Fatalf("%s summary: %+v", kind, l)
+		}
+	}
+	add := e.begin(map[string]string{"addPasskey": registration.Registration})
+	sum := sha256.Sum256(key.spki())
+	checkSummary(add, "Add passkey", hex.EncodeToString(sum[:]))
+	e.json(e.do(http.MethodPost, "/api/finish", old.finishBody(add.Challenge)), http.StatusOK, nil)
+	if pks := e.st.Passkeys(); len(pks) != 2 || pks[1].ID != key.id() || !bytes.Equal(pks[1].PublicKeySPKI, key.spki()) {
+		t.Fatalf("addition did not store the expected key: %+v", pks)
+	}
+
+	e.applyFn = func(p approve.Payload) error {
+		if p.Action != "admin" || p.Admin != "remove-passkey "+key.id() {
+			t.Fatalf("unexpected remove payload: %+v", p)
+		}
+		return e.st.RemovePasskey(key.id())
+	}
+	remove := e.begin(map[string]string{"removePasskey": key.id()})
+	checkSummary(remove, "Remove passkey", "")
+	e.json(e.do(http.MethodPost, "/api/finish", old.finishBody(remove.Challenge)), http.StatusOK, nil)
+	if pks := e.st.Passkeys(); len(pks) != 1 || pks[0].ID != old.id() || len(e.applied) != 1 {
+		t.Fatalf("removal did not leave only the original key: %+v", pks)
 	}
 }
 

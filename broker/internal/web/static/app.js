@@ -326,7 +326,13 @@ function showConfirm(b) {
       ul = el('ul', {});
       list.append(el('div', { class: l.sensitive ? 'group-sensitive' : '' }, el('h3', {}, k), ul));
     }
-    ul.append(el('li', {}, field('div', 'title', l.project), field('div', 'display', l.display), field('code', 'ref', l.ref)));
+    ul.append(el('li', {},
+      field('div', 'title', l.project),
+      field('div', 'display', l.display),
+      field('code', 'ref', l.ref),
+      l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
+      l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
+    ));
   }
   $('confirm-exp').textContent = `This approval is valid ${until(b.expires)}.` + (b.prfSalt ? ' It unlocks sealed tokens.' : '');
   $('confirm').hidden = false;

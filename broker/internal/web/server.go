@@ -69,6 +69,9 @@ const (
 	activityN    = 50
 	unresolved   = "name unresolved until armed"
 	removePrefix = "remove-passkey "
+
+	credentialIDMax      = 255 // bytes in a registered credential ID
+	credentialDisplayMax = 344 // base64url characters in a confirmation
 )
 
 // Deps are the broker parts the page reads and the daemon hooks it calls.
@@ -820,6 +823,8 @@ type line struct {
 	Kind      string `json:"kind"`
 	Sensitive bool   `json:"sensitive"`
 	refFields
+	Credential string `json:"credential,omitempty"`
+	SPKI       string `json:"spki,omitempty"`
 }
 
 var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Revoke": 3, "Add passkey": 4, "Remove passkey": 5}
@@ -1089,7 +1094,22 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			err = bad("cannot display %s", cut)
 			return
 		}
-		out = append(out, line{kind, sensitive, fields})
+		out = append(out, line{Kind: kind, Sensitive: sensitive, refFields: fields})
+	}
+	addPasskey := func(kind, credential, spki string, pk *store.Passkey) {
+		if len(credential) > credentialDisplayMax {
+			err = bad("cannot display credential ID")
+			return
+		}
+		if spki != "" && len(spki) != hex.EncodedLen(sha256.Size) {
+			err = bad("cannot display SPKI fingerprint")
+			return
+		}
+		display, _ := renderVisible(pk.Label+" ("+pk.Authenticator+")", 0, nameMax, false)
+		out = append(out, line{
+			Kind: kind, Sensitive: true, refFields: refFields{Display: display},
+			Credential: credential, SPKI: spki,
+		})
 	}
 	names := s.d.Store.Names()
 	if u := p.Unlock; u != nil {
@@ -1131,10 +1151,10 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		add("Allow once", pe.Sensitive, pe.Project, pe.Ref, name)
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {
-		add("Add passkey", true, "", "Key SHA-256 "+n.SPKISHA256+", credential "+n.ID, x.newKey.Label+" ("+x.newKey.Authenticator+")")
+		addPasskey("Add passkey", n.ID, n.SPKISHA256, x.newKey)
 	}
 	if k := x.oldKey; k != nil {
-		add("Remove passkey", true, "", "Credential "+k.ID, k.Label+" ("+k.Authenticator+")")
+		addPasskey("Remove passkey", k.ID, "", k)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Sensitive != out[j].Sensitive {
@@ -1272,6 +1292,7 @@ func (s *server) deny(w http.ResponseWriter, r *http.Request) {
 	}
 	var ids, samples []string
 	omitted := 0
+	countAvailable := true
 	result := "failed"
 	defer func() {
 		logIDs := ids
@@ -1281,12 +1302,17 @@ func (s *server) deny(w http.ResponseWriter, r *http.Request) {
 		encoded, _ := json.Marshal(logIDs)
 		detail := "ids: " + string(encoded)
 		if result == "failed" {
-			detail += fmt.Sprintf("; omitted/invalid: %d", omitted)
+			if countAvailable {
+				detail += fmt.Sprintf("; omitted/invalid: %d", omitted)
+			} else {
+				detail += "; omitted/invalid: count unavailable"
+			}
 		}
 		s.audit(audit.Event{Type: "web-deny", Result: result, Detail: detail})
 	}()
 	if !decode(w, r, &req, true) {
-		omitted = len(req.IDs)
+		// Strict decoding may reject the body before it can populate req.IDs.
+		countAvailable = false
 		return
 	}
 	s.decisionMu.Lock()
@@ -1472,6 +1498,11 @@ func (s *server) registerFinish(w http.ResponseWriter, r *http.Request) {
 	pk, err := s.d.Verifier.VerifyRegistration(cd, ad, spki, req.Alg, req.Challenge, req.ID)
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "registration did not verify")
+		return
+	}
+	// VerifyRegistration returns the canonical unpadded encoding of the attested ID.
+	if base64.RawURLEncoding.DecodedLen(len(pk.ID)) > credentialIDMax {
+		apiError(w, http.StatusBadRequest, fmt.Sprintf("credential ID exceeds %d bytes", credentialIDMax))
 		return
 	}
 	if err := s.d.Challenges.TakeRegistration(req.Challenge); err != nil {
