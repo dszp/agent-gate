@@ -10,6 +10,8 @@ import (
 	"errors"
 	"sort"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -26,18 +28,23 @@ var actions = map[string]bool{
 
 // Payload is the exact content an assertion approves.
 type Payload struct {
-	Action    string
-	Approvals []store.Approval
-	Unlock    *grants.Unlock
-	Pending   []string // pending request IDs being approved
-	Once      []string // pending request IDs granted once
-	Deny      []string // pending request IDs denied
-	Install   *Install
-	Config    *ConfigChange
-	Admin     string
-	Exp       time.Time
-	Nonce     []byte
+	Action     string
+	Approvals  []store.Approval
+	Unlock     *grants.Unlock
+	Pending    []string // pending request IDs being approved
+	Once       []string // pending request IDs granted once
+	Deny       []string // pending request IDs denied
+	Install    *Install
+	Config     *ConfigChange
+	NewPasskey *NewPasskey // required for add-passkey, rejected otherwise
+	Admin      string
+	Exp        time.Time
+	Nonce      []byte // Challenges.Issue overwrites this with 32 random bytes
 }
+
+// NewPasskey names the credential an add-passkey approval authorizes: its
+// base64url credential id and the hex SHA-256 of its SPKI public key.
+type NewPasskey struct{ ID, SPKISHA256 string }
 
 // Install describes a broker/binary install the owner is approving.
 type Install struct{ Commit, Subject, DiffStat, SHA256 string }
@@ -48,17 +55,72 @@ type ConfigChange struct{ File, Diff, NewSHA256 string }
 // ErrInvalidPayload is returned by Validate.
 var ErrInvalidPayload = errors.New("approve: invalid payload")
 
-// Validate checks that Action is known and at least one component is set.
+// Validate checks that Action is known, at least one component is set,
+// NewPasskey is present exactly when Action is add-passkey, and every string
+// is valid UTF-8 (encoding/json would otherwise map distinct invalid bytes to
+// U+FFFD and make Canonical non-injective). Identifier-like fields (projects,
+// refs, accounts, ids, hashes, map keys) also reject control characters;
+// free-text fields (subject, diff, diffstat, admin) may contain newlines.
 func (p Payload) Validate() error {
 	if !actions[p.Action] {
 		return ErrInvalidPayload
 	}
 	if len(p.Approvals) == 0 && p.Unlock == nil && len(p.Pending) == 0 &&
 		len(p.Once) == 0 && len(p.Deny) == 0 && p.Install == nil &&
-		p.Config == nil && p.Admin == "" {
+		p.Config == nil && p.NewPasskey == nil && p.Admin == "" {
 		return ErrInvalidPayload
 	}
+	if (p.Action == "add-passkey") != (p.NewPasskey != nil) {
+		return ErrInvalidPayload
+	}
+	if p.NewPasskey != nil && (p.NewPasskey.ID == "" || p.NewPasskey.SPKISHA256 == "") {
+		return ErrInvalidPayload
+	}
+	ident := []string{p.Action}
+	ident = append(ident, p.Pending...)
+	ident = append(ident, p.Once...)
+	ident = append(ident, p.Deny...)
+	for _, a := range p.Approvals {
+		ident = append(ident, a.Project, a.Ref, a.Account, a.Passkey)
+	}
+	if u := p.Unlock; u != nil {
+		ident = append(ident, u.OpenSets...)
+		for k := range u.Items {
+			ident = append(ident, k)
+		}
+	}
+	free := []string{p.Admin}
+	if i := p.Install; i != nil {
+		ident = append(ident, i.Commit, i.SHA256)
+		free = append(free, i.Subject, i.DiffStat)
+	}
+	if c := p.Config; c != nil {
+		ident = append(ident, c.File, c.NewSHA256)
+		free = append(free, c.Diff)
+	}
+	if n := p.NewPasskey; n != nil {
+		ident = append(ident, n.ID, n.SPKISHA256)
+	}
+	for _, s := range ident {
+		if !utf8.ValidString(s) || containsControl(s) {
+			return ErrInvalidPayload
+		}
+	}
+	for _, s := range free {
+		if !utf8.ValidString(s) {
+			return ErrInvalidPayload
+		}
+	}
 	return nil
+}
+
+func containsControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // The canon* types fix field order and wire shape independently of the
@@ -79,18 +141,37 @@ type canonUnlock struct {
 	ItemsNS  map[string]int64 `json:"items_ns"` // encoding/json sorts map keys
 }
 
+type canonInstall struct {
+	Commit   string `json:"commit"`
+	Subject  string `json:"subject"`
+	DiffStat string `json:"diff_stat"`
+	SHA256   string `json:"sha256"`
+}
+
+type canonConfig struct {
+	File      string `json:"file"`
+	Diff      string `json:"diff"`
+	NewSHA256 string `json:"new_sha256"`
+}
+
+type canonNewPasskey struct {
+	ID         string `json:"id"`
+	SPKISHA256 string `json:"spki_sha256"`
+}
+
 type canonPayload struct {
-	Action    string          `json:"action"`
-	Approvals []canonApproval `json:"approvals"`
-	Unlock    *canonUnlock    `json:"unlock"`
-	Pending   []string        `json:"pending"`
-	Once      []string        `json:"once"`
-	Deny      []string        `json:"deny"`
-	Install   *Install        `json:"install"`
-	Config    *ConfigChange   `json:"config"`
-	Admin     string          `json:"admin"`
-	Exp       string          `json:"exp"`
-	Nonce     string          `json:"nonce"`
+	Action     string           `json:"action"`
+	Approvals  []canonApproval  `json:"approvals"`
+	Unlock     *canonUnlock     `json:"unlock"`
+	Pending    []string         `json:"pending"`
+	Once       []string         `json:"once"`
+	Deny       []string         `json:"deny"`
+	Install    *canonInstall    `json:"install"`
+	Config     *canonConfig     `json:"config"`
+	NewPasskey *canonNewPasskey `json:"new_passkey"`
+	Admin      string           `json:"admin"`
+	Exp        string           `json:"exp"`
+	Nonce      string           `json:"nonce"`
 }
 
 func utc(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -111,8 +192,6 @@ func Canonical(p Payload) []byte {
 		Pending:   sortedCopy(p.Pending),
 		Once:      sortedCopy(p.Once),
 		Deny:      sortedCopy(p.Deny),
-		Install:   p.Install,
-		Config:    p.Config,
 		Admin:     p.Admin,
 		Exp:       utc(p.Exp),
 		Nonce:     base64.RawURLEncoding.EncodeToString(p.Nonce),
@@ -136,6 +215,15 @@ func Canonical(p Payload) []byte {
 		}
 		return x.Passkey < y.Passkey
 	})
+	if i := p.Install; i != nil {
+		c.Install = &canonInstall{i.Commit, i.Subject, i.DiffStat, i.SHA256}
+	}
+	if f := p.Config; f != nil {
+		c.Config = &canonConfig{f.File, f.Diff, f.NewSHA256}
+	}
+	if n := p.NewPasskey; n != nil {
+		c.NewPasskey = &canonNewPasskey{n.ID, n.SPKISHA256}
+	}
 	if u := p.Unlock; u != nil {
 		cu := &canonUnlock{ArmNS: int64(u.Arm), OpenNS: int64(u.Open), OpenSets: sortedCopy(u.OpenSets), ItemsNS: map[string]int64{}}
 		for k, v := range u.Items {

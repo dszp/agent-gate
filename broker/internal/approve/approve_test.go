@@ -60,9 +60,9 @@ func TestRegisterAndApprove(t *testing.T) {
 			}
 			ch := NewChallenges(&fakeClock{now: t0})
 			p := samplePayload(1)
-			c := ch.Issue(p)
-			if c == "" {
-				t.Fatal("Issue rejected a valid payload")
+			c, stored, err := ch.Issue(p)
+			if err != nil {
+				t.Fatal(err)
 			}
 			cd, ad, sig := a.assert(c)
 			got, flags, err := verifier().VerifyAssertion(pk, cd, ad, sig)
@@ -79,7 +79,7 @@ func TestRegisterAndApprove(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(Canonical(back), Canonical(p)) {
+			if !bytes.Equal(Canonical(back), Canonical(stored)) {
 				t.Fatal("Take returned a different payload")
 			}
 		})
@@ -88,11 +88,215 @@ func TestRegisterAndApprove(t *testing.T) {
 
 func TestChallengeIsPayloadHash(t *testing.T) {
 	ch := NewChallenges(&fakeClock{now: t0})
-	p := samplePayload(1)
-	sum := sha256.Sum256(Canonical(p))
-	want := fmt.Sprintf("%s", b64(sum[:]))
-	if got := ch.Issue(p); got != want {
+	got, stored, err := ch.Issue(samplePayload(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(Canonical(stored))
+	if want := b64(sum[:]); got != want {
 		t.Fatalf("challenge %q, want %q", got, want)
+	}
+}
+
+func TestIssueOwnsNonceAndExp(t *testing.T) {
+	clk := &fakeClock{now: t0}
+	ch := NewChallenges(clk)
+	p := samplePayload(1)
+	p.Nonce = []byte("caller-chosen")
+	p.Exp = time.Time{}
+	_, s1, err := ch.Issue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, s2, _ := ch.Issue(p)
+	if len(s1.Nonce) != 32 || bytes.Equal(s1.Nonce, []byte("caller-chosen")) || bytes.Equal(s1.Nonce, s2.Nonce) {
+		t.Fatalf("nonce not random per issue: %x %x", s1.Nonce, s2.Nonce)
+	}
+	if !s1.Exp.Equal(t0.Add(2 * time.Minute)) {
+		t.Fatalf("zero Exp -> %v", s1.Exp)
+	}
+	p.Exp = t0.Add(time.Hour)
+	if _, s, _ := ch.Issue(p); !s.Exp.Equal(t0.Add(2 * time.Minute)) {
+		t.Fatalf("far Exp not clamped: %v", s.Exp)
+	}
+	p.Exp = t0.Add(10 * time.Second)
+	if _, s, _ := ch.Issue(p); !s.Exp.Equal(t0.Add(10 * time.Second)) {
+		t.Fatalf("shorter Exp must be kept: %v", s.Exp)
+	}
+}
+
+// constReader yields the same bytes forever, forcing a repeated nonce.
+type constReader struct{}
+
+func (constReader) Read(b []byte) (int, error) {
+	for i := range b {
+		b[i] = 7
+	}
+	return len(b), nil
+}
+
+func TestTakenChallengeCannotBeRevived(t *testing.T) {
+	ch := NewChallenges(&fakeClock{now: t0})
+	ch.rand = constReader{}
+	p := samplePayload(1)
+	c, _, err := ch.Issue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ch.Issue(p); !errors.Is(err, ErrCollision) {
+		t.Fatalf("re-issue of outstanding id = %v, want ErrCollision", err)
+	}
+	if _, err := ch.Take(c); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ch.Issue(p); !errors.Is(err, ErrCollision) {
+		t.Fatalf("re-issue of consumed id = %v, want ErrCollision", err)
+	}
+	if _, err := ch.Take(c); !errors.Is(err, ErrReused) {
+		t.Fatalf("Take after refused revive = %v, want ErrReused", err)
+	}
+}
+
+func TestRegistrationChallenges(t *testing.T) {
+	clk := &fakeClock{now: t0}
+	ch := NewChallenges(clk)
+	c, err := ch.IssueRegistration()
+	if err != nil || len(c) != 43 {
+		t.Fatalf("challenge %q err %v", c, err)
+	}
+	// Not redeemable as an approval challenge, and vice versa.
+	if _, err := ch.Take(c); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("registration challenge via Take = %v", err)
+	}
+	ac, _, _ := ch.Issue(samplePayload(1))
+	if err := ch.TakeRegistration(ac); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("approval challenge via TakeRegistration = %v", err)
+	}
+	if err := ch.TakeRegistration(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.TakeRegistration(c); !errors.Is(err, ErrReused) {
+		t.Fatalf("second TakeRegistration = %v, want ErrReused", err)
+	}
+	c2, _ := ch.IssueRegistration()
+	clk.Advance(2*time.Minute + time.Nanosecond)
+	if err := ch.TakeRegistration(c2); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expired = %v, want ErrExpired", err)
+	}
+	if err := ch.TakeRegistration("nope"); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("unknown = %v", err)
+	}
+	// Bound.
+	for i := 0; i < 300; i++ {
+		ch.IssueRegistration()
+	}
+	if n := len(ch.reg.open); n > 256 {
+		t.Fatalf("%d outstanding registration challenges", n)
+	}
+}
+
+func TestValidateRejectsBadStrings(t *testing.T) {
+	mk := func(ref string) Payload {
+		return Payload{Action: "approve", Approvals: []store.Approval{{Project: "p", Ref: ref, Account: "a"}}}
+	}
+	// Two refs differing only by an invalid byte would canonicalize to the same JSON.
+	if !bytes.Equal(Canonical(mk("op://V/I/\xff")), Canonical(mk("op://V/I/\xfe"))) {
+		t.Log("encoding/json no longer collapses invalid UTF-8; Validate still rejects it")
+	}
+	for name, p := range map[string]Payload{
+		"invalid utf8 ref a":  mk("op://V/I/\xff"),
+		"invalid utf8 ref b":  mk("op://V/I/\xfe"),
+		"newline in ref":      mk("op://V/I/\nf"),
+		"NUL in ref":          mk("op://V/I/\x00"),
+		"DEL in ref":          mk("op://V/I/\x7f"),
+		"bad utf8 once id":    {Action: "once", Once: []string{"r\xff"}},
+		"control in deny id":  {Action: "deny", Deny: []string{"r\t1"}},
+		"bad utf8 item key":   {Action: "unlock", Unlock: &grants.Unlock{Items: map[string]time.Duration{"op://V/\xff/f": time.Hour}}},
+		"bad utf8 open set":   {Action: "unlock", Unlock: &grants.Unlock{Open: time.Hour, OpenSets: []string{"sh\xffared"}}},
+		"bad utf8 install":    {Action: "install", Install: &Install{Commit: "abc", Subject: "ok", SHA256: "h\xff"}},
+		"bad utf8 subject":    {Action: "install", Install: &Install{Commit: "abc", Subject: "s\xff"}},
+		"bad utf8 diff":       {Action: "config", Config: &ConfigChange{File: "f", Diff: "d\xff"}},
+		"bad utf8 admin":      {Action: "admin", Admin: "a\xff"},
+		"bad utf8 newpasskey": {Action: "add-passkey", NewPasskey: &NewPasskey{ID: "i\xff", SPKISHA256: "h"}},
+	} {
+		if err := p.Validate(); !errors.Is(err, ErrInvalidPayload) {
+			t.Errorf("%s: Validate = %v", name, err)
+		}
+		if c, _, err := NewChallenges(&fakeClock{now: t0}).Issue(p); err == nil || c != "" {
+			t.Errorf("%s: Issue accepted it", name)
+		}
+	}
+	// Newlines stay legal in free text.
+	ok := Payload{Action: "config", Config: &ConfigChange{File: "f", Diff: "-a\n+b\n", NewSHA256: "h"}}
+	if err := ok.Validate(); err != nil {
+		t.Errorf("multi-line diff rejected: %v", err)
+	}
+}
+
+func TestNewPasskeyPayload(t *testing.T) {
+	np := &NewPasskey{ID: "cred", SPKISHA256: "ab12"}
+	if err := (Payload{Action: "add-passkey", NewPasskey: np}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]Payload{
+		"add-passkey without NewPasskey": {Action: "add-passkey", Admin: "x"},
+		"NewPasskey on approve":          {Action: "approve", Pending: []string{"r1"}, NewPasskey: np},
+		"empty id":                       {Action: "add-passkey", NewPasskey: &NewPasskey{SPKISHA256: "h"}},
+		"empty hash":                     {Action: "add-passkey", NewPasskey: &NewPasskey{ID: "i"}},
+	} {
+		if !errors.Is(p.Validate(), ErrInvalidPayload) {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	a := Payload{Action: "add-passkey", NewPasskey: np, Nonce: []byte{1}}
+	b := a
+	b.NewPasskey = &NewPasskey{ID: "cred", SPKISHA256: "ab13"}
+	if bytes.Equal(Canonical(a), Canonical(b)) {
+		t.Fatal("NewPasskey.SPKISHA256 not covered by canonical bytes")
+	}
+	if !bytes.Contains(Canonical(a), []byte(`"new_passkey":{"id":"cred","spki_sha256":"ab12"}`)) {
+		t.Fatalf("shape: %s", Canonical(a))
+	}
+}
+
+func TestCanonicalKeysAreSnakeCase(t *testing.T) {
+	c := string(Canonical(Payload{
+		Action:  "install",
+		Install: &Install{Commit: "c", Subject: "s", DiffStat: "d", SHA256: "h"},
+		Config:  &ConfigChange{File: "f", Diff: "x", NewSHA256: "n"},
+	}))
+	for _, want := range []string{`"install":{"commit":"c","subject":"s","diff_stat":"d","sha256":"h"}`, `"config":{"file":"f","diff":"x","new_sha256":"n"}`} {
+		if !bytes.Contains([]byte(c), []byte(want)) {
+			t.Errorf("missing %s in %s", want, c)
+		}
+	}
+}
+
+func TestNewVerifier(t *testing.T) {
+	if v, err := NewVerifier(testRP, testOrigin); err != nil || v.RPID != testRP || v.Origin != testOrigin {
+		t.Fatalf("valid: %+v %v", v, err)
+	}
+	for _, tc := range [][2]string{
+		{"", testOrigin}, {testRP, ""}, {"", ""},
+		{testRP, "http://" + testRP}, {testRP, testOrigin + ":8443"},
+		{testRP, testOrigin + "/"}, {testRP, "https://other.example.net"},
+	} {
+		if _, err := NewVerifier(tc[0], tc[1]); err == nil {
+			t.Errorf("NewVerifier(%q, %q) accepted", tc[0], tc[1])
+		}
+	}
+}
+
+func TestZeroVerifierFails(t *testing.T) {
+	a, pk := registered(t, AlgES256)
+	var v Verifier
+	cd, ad, sig := a.assert("c")
+	if _, _, err := v.VerifyAssertion(pk, cd, ad, sig); err == nil {
+		t.Fatal("zero Verifier verified an assertion")
+	}
+	cd, ad, spki := a.register("c")
+	if _, err := v.VerifyRegistration(cd, ad, spki, AlgES256, "c", a.id()); err == nil {
+		t.Fatal("zero Verifier verified a registration")
 	}
 }
 
@@ -127,7 +331,7 @@ func TestAAGUIDLabels(t *testing.T) {
 func TestReusedChallenge(t *testing.T) {
 	clk := &fakeClock{now: t0}
 	ch := NewChallenges(clk)
-	c := ch.Issue(samplePayload(1))
+	c := issue(t, ch, samplePayload(1))
 	if _, err := ch.Take(c); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +350,7 @@ func TestReusedChallenge(t *testing.T) {
 
 func TestConcurrentTake(t *testing.T) {
 	ch := NewChallenges(&fakeClock{now: t0})
-	c := ch.Issue(samplePayload(1))
+	c := issue(t, ch, samplePayload(1))
 	var ok, reused atomic.Int32
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -176,9 +380,9 @@ func TestConcurrentTake(t *testing.T) {
 func TestExpiredChallenge(t *testing.T) {
 	clk := &fakeClock{now: t0}
 	ch := NewChallenges(clk)
-	c := ch.Issue(samplePayload(1))
+	c := issue(t, ch, samplePayload(1))
 	clk.Advance(2 * time.Minute)
-	c2 := ch.Issue(samplePayload(2))
+	c2 := issue(t, ch, samplePayload(2))
 	if _, err := ch.Take(c); err != nil {
 		t.Fatalf("exactly 2m must still be valid: %v", err)
 	}
@@ -196,7 +400,7 @@ func TestPayloadExpIsEnforced(t *testing.T) {
 	ch := NewChallenges(clk)
 	p := samplePayload(1)
 	p.Exp = t0.Add(30 * time.Second)
-	c := ch.Issue(p)
+	c := issue(t, ch, p)
 	clk.Advance(31 * time.Second)
 	if _, err := ch.Take(c); !errors.Is(err, ErrExpired) {
 		t.Fatalf("Take = %v, want ErrExpired", err)
@@ -209,12 +413,12 @@ func TestChallengeMapBounded(t *testing.T) {
 	var first string
 	for i := 0; i < 300; i++ {
 		clk.Advance(time.Millisecond)
-		c := ch.Issue(samplePayload(uint16(i)))
+		c := issue(t, ch, samplePayload(uint16(i)))
 		if i == 0 {
 			first = c
 		}
 		ch.mu.Lock()
-		n := len(ch.open)
+		n := len(ch.app.open)
 		ch.mu.Unlock()
 		if n > 256 {
 			t.Fatalf("after %d issues: %d outstanding", i+1, n)
@@ -223,7 +427,7 @@ func TestChallengeMapBounded(t *testing.T) {
 	if _, err := ch.Take(first); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("oldest should have been evicted, got %v", err)
 	}
-	last := ch.Issue(samplePayload(1000))
+	last := issue(t, ch, samplePayload(1000))
 	if _, err := ch.Take(last); err != nil {
 		t.Fatalf("newest must survive: %v", err)
 	}
@@ -236,15 +440,19 @@ func TestIssueRejectsInvalidPayload(t *testing.T) {
 		"empty action":   {Once: []string{"r1"}},
 		"no components":  {Action: "approve"},
 	} {
-		if c := ch.Issue(p); c != "" {
-			t.Errorf("%s: Issue returned %q", name, c)
+		if c, _, err := ch.Issue(p); err == nil || c != "" {
+			t.Errorf("%s: Issue returned %q, %v", name, c, err)
 		}
 		if !errors.Is(p.Validate(), ErrInvalidPayload) {
 			t.Errorf("%s: Validate = %v", name, p.Validate())
 		}
 	}
 	for _, act := range []string{"approve", "unlock", "revoke", "deny", "add-passkey", "once", "require-prf", "install", "config", "admin"} {
-		if err := (Payload{Action: act, Admin: "x"}).Validate(); err != nil {
+		p := Payload{Action: act, Admin: "x"}
+		if act == "add-passkey" {
+			p = Payload{Action: act, NewPasskey: &NewPasskey{ID: "i", SPKISHA256: "h"}}
+		}
+		if err := p.Validate(); err != nil {
 			t.Errorf("action %s: %v", act, err)
 		}
 	}
@@ -503,6 +711,15 @@ func TestPlatform(t *testing.T) {
 			t.Errorf("Platform(%q) = %q, want %q", ua, got, want)
 		}
 	}
+}
+
+func issue(t *testing.T, ch *Challenges, p Payload) string {
+	t.Helper()
+	c, _, err := ch.Issue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func b64(b []byte) string { return base64RawURL(b) }

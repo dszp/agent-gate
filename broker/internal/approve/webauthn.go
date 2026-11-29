@@ -52,6 +52,20 @@ type Verifier struct {
 	RPID, Origin string
 }
 
+// NewVerifier requires a non-empty rpID and origin == "https://"+rpID (no
+// port, no trailing slash). A zero Verifier fails every verification.
+func NewVerifier(rpID, origin string) (Verifier, error) {
+	if rpID == "" || origin == "" {
+		return Verifier{}, errors.New("approve: rpID and origin are required")
+	}
+	if origin != "https://"+rpID {
+		return Verifier{}, fmt.Errorf("approve: origin %q must be https://%s", origin, rpID)
+	}
+	return Verifier{RPID: rpID, Origin: origin}, nil
+}
+
+var errUnconfigured = errors.New("approve: verifier has no RPID/Origin")
+
 type clientData struct {
 	Type        string `json:"type"`
 	Challenge   string `json:"challenge"`
@@ -61,6 +75,9 @@ type clientData struct {
 
 func (v Verifier) checkClientData(raw []byte, wantType string) (clientData, error) {
 	var cd clientData
+	if v.RPID == "" || v.Origin == "" {
+		return cd, errUnconfigured
+	}
 	if err := json.Unmarshal(raw, &cd); err != nil {
 		return cd, fmt.Errorf("approve: clientDataJSON: %w", err)
 	}
@@ -140,13 +157,20 @@ func parsePublicKey(spki []byte, alg int) (crypto.PublicKey, error) {
 	return nil, fmt.Errorf("approve: public key type %T does not match algorithm %d", pub, alg)
 }
 
-// VerifyRegistration checks a webauthn.create ceremony and returns the new
-// Passkey (Label and Created are left for the caller). credID is the
-// base64url credential id the browser reported; it must equal the id inside
-// the attested credential data. spki is the browser's getPublicKey() output;
-// it is parsed and type-checked but not cross-checked against the COSE key in
-// authData (no CBOR parser; attestation is "none"), so registration trusts the
-// owner's authenticated session for key provenance.
+// VerifyRegistration checks the shape of a webauthn.create ceremony and
+// returns the new Passkey (Label and Created are left for the caller). credID
+// is the base64url credential id the browser reported; it must equal the id
+// inside the attested credential data. wantChallenge should come from
+// Challenges.TakeRegistration.
+//
+// This proves nothing about who is registering. With attestation "none"
+// nothing in a registration is signed by a key the broker already trusts, so
+// anyone who can reach the endpoint and holds a fresh challenge can register
+// a key they control. The web layer must authorize registration separately:
+// either an existing passkey's assertion over an add-passkey Payload whose
+// NewPasskey names this credential (ID and SHA-256 of the SPKI), or, for the
+// first key only, a root-printed one-time enrolment code. spki is parsed and
+// type-checked against alg but not otherwise vetted.
 func (v Verifier) VerifyRegistration(clientDataJSON, authData, spki []byte, alg int, wantChallenge, credID string) (store.Passkey, error) {
 	cd, err := v.checkClientData(clientDataJSON, "webauthn.create")
 	if err != nil {
@@ -189,6 +213,10 @@ func (v Verifier) VerifyRegistration(clientDataJSON, authData, spki []byte, alg 
 // VerifyAssertion checks a webauthn.get ceremony against pk and returns the
 // challenge from clientDataJSON, which the caller must redeem with
 // Challenges.Take. The signature covers authData || SHA-256(clientDataJSON).
+//
+// Order matters: verify the assertion first, then Take. Taking before
+// verifying lets anyone who knows a challenge id burn it with a junk
+// signature.
 func (v Verifier) VerifyAssertion(pk store.Passkey, clientDataJSON, authData, sig []byte) (string, Flags, error) {
 	cd, err := v.checkClientData(clientDataJSON, "webauthn.get")
 	if err != nil {
