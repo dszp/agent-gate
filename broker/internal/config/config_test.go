@@ -134,7 +134,6 @@ func TestOpgateValidation(t *testing.T) {
 	cases := map[string]string{
 		"bad duration":     `wait_max = "abc"`,
 		"tier default>max": "[tier.arm]\ndefault = \"5h\"\nmax = \"1h\"",
-		"unknown tier":     "[tier.opn]\nmax = \"1h\"",
 		"unknown key":      `wait_mx = "1m"`,
 		"origin no rp_id":  "[[origin]]\norigin = \"https://x\"",
 	}
@@ -145,6 +144,14 @@ func TestOpgateValidation(t *testing.T) {
 				t.Fatal("want error")
 			}
 		})
+	}
+}
+
+func TestUnknownTier(t *testing.T) {
+	body := "[tier.opn]\ndefault = \"1h\"\nmax = \"1h\""
+	_, _, err := Load(write(t, "opgate.toml", body), write(t, "items.toml", ""))
+	if err == nil || !strings.Contains(err.Error(), `unknown tier "opn"`) {
+		t.Fatalf("err = %v, want unknown tier \"opn\"", err)
 	}
 }
 

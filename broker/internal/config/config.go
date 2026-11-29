@@ -3,6 +3,8 @@ package config
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -104,6 +106,21 @@ type rawPreset struct {
 	Items []string `toml:"items"`
 }
 
+// defaultTiers is the allow-list of tier names and their defaults.
+var defaultTiers = map[string]Tier{
+	"arm":  {10 * time.Hour, 24 * time.Hour},
+	"open": {2 * time.Hour, 12 * time.Hour},
+}
+
+func tierNames() string {
+	n := make([]string, 0, len(defaultTiers))
+	for k := range defaultTiers {
+		n = append(n, k)
+	}
+	sort.Strings(n)
+	return strings.Join(n, " or ")
+}
+
 // Load reads and validates both files. Absent keys take their defaults.
 func Load(opgatePath, itemsPath string) (*Config, *Items, error) {
 	cfg, err := loadConfig(opgatePath)
@@ -150,10 +167,10 @@ func loadConfig(path string) (*Config, error) {
 		PushoverUser: r.PushoverUser, BuildSource: r.BuildSource,
 		AllowedNodes: r.AllowedNodes, RequirePRF: r.RequirePRF,
 		RequireIDRefs: true, MaxWaiters: 3, NotifyMax: 10, ReasonMax: 300,
-		Tiers: map[string]Tier{
-			"arm":  {10 * time.Hour, 24 * time.Hour},
-			"open": {2 * time.Hour, 12 * time.Hour},
-		},
+		Tiers: map[string]Tier{},
+	}
+	for name, t := range defaultTiers {
+		c.Tiers[name] = t
 	}
 	if r.OpBin != "" {
 		c.OpBin = r.OpBin
@@ -188,7 +205,7 @@ func loadConfig(path string) (*Config, error) {
 	}
 	for name, rt := range r.Tier {
 		if _, ok := c.Tiers[name]; !ok {
-			return nil, fmt.Errorf("unknown tier %q (want arm or open)", name)
+			return nil, fmt.Errorf("unknown tier %q (want %s)", name, tierNames())
 		}
 		t := c.Tiers[name]
 		if t.Default, err = durOr("tier."+name+".default", rt.Default, t.Default); err != nil {
