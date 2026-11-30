@@ -859,6 +859,7 @@ async function refresh() {
     if (passkeyOperations) { refreshWanted = true; return; } // redraw after the prompt
     S = state;
     noteSeen(state.pending);
+    closeStaleNotes(state.pending);
     // Requests the page ticks after the initial load count as arrived.
     for (const id of syncPending()) if (loaded) arrived.add(id);
     loaded = true;
@@ -984,6 +985,7 @@ async function checkNotify() {
   notifyCheck = true;
   try {
     const state = await api('/api/state');
+    closeStaleNotes(state.pending);
     if (!document.hidden) return;
     for (const p of noteSeen(state.pending)) showNotification(p);
   } catch { /* the next push or the visible refresh catches up */ }
@@ -991,6 +993,14 @@ async function checkNotify() {
     notifyCheck = false;
     if (notifyAgain) { notifyAgain = false; checkNotify(); }
   }
+}
+
+// Notifications stay on screen until clicked or until the request is no longer
+// pending (requireInteraction); openNotes lets a refresh close the stale ones.
+const openNotes = new Map();
+function closeStaleNotes(pending) {
+  const live = new Set((pending || []).map((p) => p.id));
+  for (const [id, n] of openNotes) if (!live.has(id)) { n.close(); openNotes.delete(id); }
 }
 
 // showNotification fails quietly where the API exists but a page cannot
@@ -1001,7 +1011,10 @@ function showNotification(p) {
     const n = new Notification(show('opgate: ' + rowName(p)), {
       body: show([p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
       tag: p.id,
+      requireInteraction: true,
     });
+    openNotes.set(p.id, n);
+    n.onclose = () => openNotes.delete(p.id);
     n.onclick = () => { window.focus(); n.close(); };
   } catch {
     try { localStorage.setItem(NOTIFY_KEY, 'off'); } catch { /* not remembered */ }
