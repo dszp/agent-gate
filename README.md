@@ -53,11 +53,11 @@ LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
 
 ## opgate
 
-opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains them. The owner approves requests with a passkey on a web page. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
+opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains the ones it manages. The old gates' files stay in your account until you remove them. The owner approves requests with a passkey on a web page. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
 
-When `/run/opgate/opgate.sock` exists, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run `opgate` with the same arguments, and `1p -p <profile>` becomes `--account <profile>`. Name your opgate accounts after your `1p` profiles if you use `-p`. `1p unlock` and `1p enroll` point to the opgate page and `opgate-admin`. `1p internal-token` exits 2: read secrets with `opgate read` instead. When opgate stops, its socket goes away and `1p` uses the old gate again.
+When opgate is usable, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run the installed client, `/usr/local/bin/opgate`, with the same arguments. Usable means `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and you can write. `1p -p <profile>` becomes `--account <profile>`; don't combine `-p` with `--account`. Name your opgate accounts after your `1p` profiles if you use `-p`. opgate supports fewer item and document commands than the old gate; [`broker/skill/opgate.md`](broker/skill/opgate.md) lists them. `1p unlock` and `1p enroll` point to the opgate page and `opgate-admin`. `1p internal-token` exits 2: read secrets with `opgate read` instead. `1p status` and `1p lock` still act on the old `1p` profiles. When opgate stops, its socket goes away and `1p` uses the old gate again.
 
-Your user must be in the `opgate-clients` group to reach the socket. After the installer adds you, log in again. Until then `1p` warns that it cannot reach opgate and uses the old gate.
+Your user must be in the `opgate-clients` group to reach the socket. If `/run/opgate` exists but `1p` finds no usable socket, it warns once and uses the old gate. If you were just added to the group, log out and back in. An error from opgate itself, such as `unavailable`, does not fall back.
 
 Give agents [`broker/skill/opgate.md`](broker/skill/opgate.md). It tells them when to give a reason, how to write ID-only refs, when to wait for approval, and what each failure word means.
 

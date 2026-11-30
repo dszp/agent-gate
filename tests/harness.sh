@@ -2,7 +2,9 @@
 # Shared test harness. Source from a *_test.sh. Dependency-free: every external
 # binary the gates touch is replaced by a stub on a temp PATH that logs its argv.
 set -uo pipefail
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$(dirname "${BASH_SOURCE[0]}")/sandbox.sh"
+# Tests run a private copy whose opgate locations point into a temp dir.
+REPO="$GATE_SANDBOX"
 PASS=0; FAIL=0
 
 setup() {
@@ -14,8 +16,8 @@ setup() {
     unset GATE_SSH_KEY GATE_SSH_SOCK GATE_OP_BIN GATE_DEFAULT_TIMEOUT GATE_OP_READ_TIMEOUT GATE_OWNER \
           GATE_RT_BASE GATE_DIR GATE_1P_RT GATE_PASSPHRASE GATE_1P_PASSPHRASE OP_BIN \
           CLAUDE_UNLOCK_TIMEOUT CLAUDE_1P_TIMEOUT CLAUDE_1P_PASSPHRASE 2>/dev/null
-    # bin/1p routes to opgate when its socket exists; keep a host's real broker out.
-    export OPGATE_SOCKET="$TMP/no-opgate/opgate.sock"   # its directory must not exist either
+    # The sandbox's opgate locations stay absent until a test creates them.
+    unset OPGATE_SOCKET; gate_sandbox_reset
     stub systemd-run 'exit 0'
     stub systemctl   'exit 0'
 }

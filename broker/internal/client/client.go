@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -407,6 +409,12 @@ func (s *session) call(req rpc.Req, mf *os.File) (rpc.Resp, error) {
 	c := nc.(*net.UnixConn)
 	defer c.Close()
 	c.SetDeadline(deadline)
+	// Authenticate the listener before anything leaves this process: the
+	// socket path (OPGATE_SOCKET included) is caller-controlled, so only the
+	// kernel-attested peer UID says the broker is on the other end.
+	if err := verifyServer(c); err != nil {
+		return rpc.Resp{}, fail("unavailable", "%s is not the opgate broker: %v", sock, err)
+	}
 
 	if mf != nil {
 		err = peer.SendFD(c, mf)
@@ -428,6 +436,50 @@ func (s *session) call(req rpc.Req, mf *os.File) (rpc.Resp, error) {
 		return rpc.Resp{}, fail("internal", "malformed response from opgate")
 	}
 	return resp, nil
+}
+
+// brokerUser is the system account the daemon runs as.
+const brokerUser = "opgate"
+
+// expectedServerUID returns the UID the connected peer must have. A variable
+// so tests in this package can substitute their own UID; there is no
+// environment or flag override.
+var expectedServerUID = func() (int, error) {
+	u, err := user.Lookup(brokerUser)
+	if err != nil {
+		return 0, fmt.Errorf("cannot look up user %s: %v", brokerUser, err)
+	}
+	var uid int
+	if _, err := fmt.Sscan(u.Uid, &uid); err != nil {
+		return 0, fmt.Errorf("user %s has a non-numeric uid %q", brokerUser, u.Uid)
+	}
+	return uid, nil
+}
+
+// verifyServer checks the SO_PEERCRED UID of the listening process.
+func verifyServer(c *net.UnixConn) error {
+	want, err := expectedServerUID()
+	if err != nil {
+		return err
+	}
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var cred *unix.Ucred
+	var serr error
+	if err := rc.Control(func(fd uintptr) {
+		cred, serr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return err
+	}
+	if serr != nil {
+		return fmt.Errorf("SO_PEERCRED: %v", serr)
+	}
+	if int(cred.Uid) != want {
+		return fmt.Errorf("listener runs as uid %d, not %s (uid %d)", cred.Uid, brokerUser, want)
+	}
+	return nil
 }
 
 func (s *session) printOut(r rpc.Resp) error {

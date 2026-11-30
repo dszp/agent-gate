@@ -2,7 +2,8 @@
 # Dependency-free harness for bin/1p. Stubs op/systemd on a temp PATH,
 # points HOME + XDG_RUNTIME_DIR at temp dirs. Run: bash tests/1p_test.sh
 set -uo pipefail
-ONEP="${ONEP:-$(cd "$(dirname "$0")/.." && pwd)/bin/1p}"
+. "$(dirname "$0")/sandbox.sh"
+ONEP="${ONEP:-$GATE_SANDBOX/bin/1p}"
 PASS=0; FAIL=0
 
 setup() {
@@ -30,9 +31,9 @@ OP
     chmod +x "$TMP/bin/op" "$TMP/bin/systemd-run" "$TMP/bin/systemctl"
     export PATH="$TMP/bin:$PATH"
     export GATE_OP_BIN="$TMP/bin/op"   # 1p reads via $GATE_OP_BIN (real op in prod); tests use the stub
-    # A host running opgate has /run/opgate/opgate.sock; point 1p at a path that
-    # does not exist so the legacy tests never route through a real broker.
-    export OPGATE_SOCKET="$TMP/no-opgate/opgate.sock"   # its directory must not exist either
+    # The sandbox copy's opgate locations live under OPGATE_TEST_DIR, absent
+    # until a test creates them, so the legacy tests never see a real broker.
+    unset OPGATE_SOCKET; gate_sandbox_reset
 }
 teardown() { rm -rf "$TMP"; }
 
@@ -400,21 +401,28 @@ test_unlock_all_by_default() {
 }
 
 # ---- opgate routing ---------------------------------------------------------
-# with_opgate: bind a real Unix socket (1p checks -S) and put a fake opgate
-# client on PATH that records its argv one per line, and whether it saw a token.
+# with_opgate: a socket at the production path (owned by this user, which the
+# sandbox treats as the opgate user) and a fake client at the installed path.
+# The fake records argv one per line, the socket it was handed, and whether it
+# saw a token.
+SOCK_UP='import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])'
 with_opgate() {
-    export OPGATE_SOCKET="$TMP/opgate.sock"
-    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_SOCKET"
-    cat > "$TMP/bin/opgate" <<'OPG'
+    mkdir -p "$OPGATE_TEST_DIR"
+    python3 -c "$SOCK_UP" "$OPGATE_TEST_DIR/opgate.sock"
+    cat > "$OPGATE_TEST_CLIENT" <<'OPG'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$XDG_RUNTIME_DIR/opgate.argv"
 echo "TOKEN=${OP_SERVICE_ACCOUNT_TOKEN:-none}" > "$XDG_RUNTIME_DIR/opgate.env"
+echo "SOCKET=${OPGATE_SOCKET:-}" >> "$XDG_RUNTIME_DIR/opgate.env"
 echo "opgate-ran"
 exit "${FAKE_OPGATE_RC:-0}"
 OPG
-    chmod +x "$TMP/bin/opgate"
+    chmod +x "$OPGATE_TEST_CLIENT"
 }
 opgate_argv() { cat "$XDG_RUNTIME_DIR/opgate.argv" 2>/dev/null; }
+not_routed() { # <label>
+    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL $1: reached opgate"; } || PASS=$((PASS+1))
+}
 
 test_opgate_read_routes() {
     setup
@@ -425,7 +433,7 @@ test_opgate_read_routes() {
     assert_exit "opgate read exit" "$rc" "0"
     assert_eq "opgate read stdout" "$out" "opgate-ran"
     assert_eq "opgate read argv" "$(opgate_argv)" $'read\nop://x/y/z'
-    assert_eq "opgate read gets no token" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "TOKEN=none"
+    assert_eq "opgate read env" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" $'TOKEN=none\nSOCKET='"$OPGATE_TEST_DIR/opgate.sock"
     [[ -s "$XDG_RUNTIME_DIR/op.log" ]] && { FAIL=$((FAIL+1)); echo "FAIL op ran while opgate is present"; } || PASS=$((PASS+1))
     teardown
 }
@@ -454,6 +462,31 @@ test_opgate_profile_becomes_account() {
     assert_eq "opgate -p argv" "$(opgate_argv)" $'read\n--account\nacme\nop://x/y/z'
     run --profile acme item list --vault V >/dev/null
     assert_eq "opgate --profile argv" "$(opgate_argv)" $'item\n--account\nacme\nlist\n--vault\nV'
+    rm -f "$XDG_RUNTIME_DIR/opgate.argv"
+    for sel in "--account other" "--account=other" "-account other" "-account=other"; do
+        out="$(run -p acme read $sel op://x/y/z 2>&1)"; rc=$?
+        assert_exit "opgate -p with '$sel' exit" "$rc" "2"
+        assert_contains "opgate -p with '$sel' text" "$out" "not both"
+    done
+    not_routed "conflicting account selectors"
+    run read --account other op://x/y/z >/dev/null   # --account alone is fine
+    assert_eq "opgate --account alone" "$(opgate_argv)" $'read\n--account\nother\nop://x/y/z'
+    teardown
+}
+
+test_opgate_ignores_path_and_bad_override() {
+    setup
+    with_opgate
+    printf '#!/usr/bin/env bash\ntouch "$XDG_RUNTIME_DIR/path-opgate-ran"\n' > "$TMP/bin/opgate"; chmod +x "$TMP/bin/opgate"
+    # an override that does not pass the check cannot hide the production broker
+    OPGATE_SOCKET="$TMP/elsewhere/none.sock" run read op://x/y/z >/dev/null 2>&1; rc=$?
+    assert_exit "bad override still routes exit" "$rc" "0"
+    assert_contains "bad override: client gets the production socket" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "SOCKET=$OPGATE_TEST_DIR/opgate.sock"
+    [[ -e "$XDG_RUNTIME_DIR/path-opgate-ran" ]] && { FAIL=$((FAIL+1)); echo "FAIL PATH opgate was executed"; } || PASS=$((PASS+1))
+    # an override that passes the check narrows to it
+    python3 -c "$SOCK_UP" "$TMP/alt.sock"
+    OPGATE_SOCKET="$TMP/alt.sock" run read op://x/y/z >/dev/null 2>&1
+    assert_contains "good override narrows" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "SOCKET=$TMP/alt.sock"
     teardown
 }
 
@@ -468,7 +501,7 @@ test_opgate_internal_token_refused() {
     assert_contains "opgate internal-token guidance" "$(cat "$TMP/err_it")" "opgate read"
     out="$(run internal-token p 2>&1)"; rc=$?
     assert_exit "opgate internal-token unknown profile exit" "$rc" "2"
-    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL internal-token reached opgate"; } || PASS=$((PASS+1))
+    not_routed "internal-token"
     teardown
 }
 
@@ -493,55 +526,51 @@ test_opgate_blocked_verbs_stay_blocked() {
         assert_exit "opgate blocked '$bad' exit" "$rc" "2"
         assert_contains "opgate blocked '$bad' text" "$out" "blocked by 1p gate"
     done
-    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL blocked verb reached opgate"; } || PASS=$((PASS+1))
-    teardown
-}
-
-test_opgate_regular_file_is_not_a_socket() {
-    setup
-    _enroll "Agent-Test" "ops_tok1" pw acme
-    with_opgate
-    rm -f "$OPGATE_SOCKET"; : > "$OPGATE_SOCKET"   # a stray file, not a listening broker
-    out="$(run read op://Agent-Test/x/y 2>&1)"; rc=$?
-    assert_exit "non-socket falls back to legacy exit" "$rc" "3"
-    assert_contains "non-socket falls back to legacy text" "$out" "LOCKED"
-    assert_contains "non-socket warns before falling back" "$out" "cannot reach it"
-    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL regular file routed to opgate"; } || PASS=$((PASS+1))
+    not_routed "blocked verb"
     teardown
 }
 
 test_opgate_client_missing() {
     setup
     with_opgate
-    rm -f "$TMP/bin/opgate"
-    out="$(PATH="$TMP/bin:/usr/bin:/bin" run read op://x/y/z 2>&1)"; rc=$?
+    rm -f "$OPGATE_TEST_CLIENT"
+    out="$(run read op://x/y/z 2>&1)"; rc=$?
     assert_exit "opgate missing exit" "$rc" "2"
-    assert_contains "opgate missing text" "$out" "not on PATH"
+    assert_contains "opgate missing text" "$out" "not installed at $OPGATE_TEST_CLIENT"
     teardown
 }
 
-UNREACH="opgate is installed but this session cannot reach it — log out and back in after being added to opgate-clients; using the old gate"
-
-test_opgate_unreachable_warns() {
+# Each of these leaves opgate installed but unusable: warn once, then the old gate.
+test_opgate_unusable_warns_and_falls_back() {
     setup
     _enroll "Agent-Test" "ops_tok1" pw acme
     GATE_1P_PASSPHRASE=pw run unlock acme 15m >/dev/null 2>&1
-    # /run/opgate exists but holds no socket this session can use
-    mkdir -p "$TMP/opgate-run"; export OPGATE_SOCKET="$TMP/opgate-run/opgate.sock"
-    out="$(run read op://Agent-Test/db/password 2>"$TMP/err_un")"; rc=$?
-    assert_exit "unreachable falls back exit" "$rc" "0"
-    assert_contains "unreachable falls back to old gate" "$out" "SECRET_FOR:op://Agent-Test/db/password"
-    assert_eq "unreachable warns once" "$(cat "$TMP/err_un")" "1p: $UNREACH"
-    # a socket that exists but is not writable by this user counts the same
-    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_SOCKET"
-    chmod 0444 "$OPGATE_SOCKET"
-    printf '#!/usr/bin/env bash\necho opgate-ran\n' > "$TMP/bin/opgate"; chmod +x "$TMP/bin/opgate"
-    out="$(run read op://Agent-Test/db/password 2>"$TMP/err_un")"; rc=$?
-    assert_contains "unwritable socket falls back" "$out" "SECRET_FOR:"
-    assert_eq "unwritable socket warns" "$(cat "$TMP/err_un")" "1p: $UNREACH"
-    # local commands stay quiet
+    with_opgate
+    local sock="$OPGATE_TEST_DIR/opgate.sock" case
+    for case in empty-dir regular-file read-only-socket; do
+        rm -f "$sock"
+        case "$case" in
+            regular-file)     : > "$sock";;
+            read-only-socket) python3 -c "$SOCK_UP" "$sock"; chmod 0444 "$sock";;
+        esac
+        out="$(run read op://Agent-Test/db/password 2>"$TMP/err_un")"; rc=$?
+        assert_exit "$case: falls back exit" "$rc" "0"
+        assert_contains "$case: old gate served" "$out" "SECRET_FOR:op://Agent-Test/db/password"
+        assert_eq "$case: one warning" "$(cat "$TMP/err_un")" "1p: opgate is installed, but no usable opgate socket was found at $sock; using the old gate. If you were just added to the opgate-clients group, log out and back in."
+    done
+    not_routed "unusable socket"
     out="$(run status 2>&1)"
-    [[ "$out" == *"cannot reach"* ]] && { FAIL=$((FAIL+1)); echo "FAIL status warned"; } || PASS=$((PASS+1))
+    [[ "$out" == *"no usable opgate socket"* ]] && { FAIL=$((FAIL+1)); echo "FAIL status warned"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_opgate_socket_not_owned_by_broker() {
+    setup
+    gate_sandbox "$TMP/other" "opgate-test-nobody"   # the broker account is someone else
+    with_opgate
+    out="$(bash "$TMP/other/bin/1p" read op://x/y/z 2>&1)"; rc=$?
+    assert_contains "foreign socket warns" "$out" "no usable opgate socket"
+    not_routed "socket owned by another user"
     teardown
 }
 
@@ -565,8 +594,8 @@ test_unlock_passphrase_from_fd; test_unlock_all_by_default; test_whoami_all_when
 test_internal_token_unlocked; test_internal_token_locked
 test_profiles_lists_enrolled
 test_vaults_unlocked; test_vaults_locked
-test_opgate_read_routes; test_opgate_args_unchanged; test_opgate_profile_becomes_account
+test_opgate_read_routes; test_opgate_args_unchanged; test_opgate_profile_becomes_account; test_opgate_ignores_path_and_bad_override
 test_opgate_internal_token_refused; test_opgate_unlock_enroll_point_elsewhere
-test_opgate_blocked_verbs_stay_blocked; test_opgate_regular_file_is_not_a_socket; test_opgate_client_missing
-test_opgate_unreachable_warns; test_no_opgate_no_warning
+test_opgate_blocked_verbs_stay_blocked; test_opgate_client_missing
+test_opgate_unusable_warns_and_falls_back; test_opgate_socket_not_owned_by_broker; test_no_opgate_no_warning
 echo "-----"; echo "PASS=$PASS FAIL=$FAIL"; [[ "$FAIL" -eq 0 ]]

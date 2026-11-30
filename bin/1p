@@ -293,23 +293,33 @@ done
 
 # ---- opgate -----------------------------------------------------------------
 # When the opgate broker runs on this host it holds the service-account tokens,
-# and the agent verbs go to its client instead of a token in tmpfs. The checks
-# (gate_opgate_present / gate_opgate_warn in gate-lib) need a socket this
-# session can write to, so a stray file never diverts anything, and an opgate
-# this login cannot reach is reported before falling back. Without opgate,
-# everything below behaves as before.
+# and the agent verbs go to its installed client instead of a token in tmpfs.
+# gate-lib classifies opgate once for this process (see gate_opgate_classify):
+# present routes, unreachable warns once and falls back, absent is the old
+# behaviour unchanged. An RPC failure after routing (unavailable, locked, ...)
+# is reported by the client and never falls back.
 via_opgate() { # <verb> <args...> -> exec the opgate client; -p <profile> becomes --account
-    command -v opgate >/dev/null 2>&1 \
-        || die "1p: opgate is running, but the opgate client is not on PATH (it installs as /usr/local/bin/opgate)."
-    local verb="$1"; shift
-    # Flags go straight after the verb: the client stops parsing flags at the
-    # first positional argument (for item/document, the subcommand).
-    [[ -n "$FORCE" ]] && exec opgate "$verb" --account "$FORCE" "$@"
-    exec opgate "$verb" "$@"
+    [[ -x "$GATE_OPGATE_CLIENT" ]] \
+        || die "1p: opgate is running, but its client is not installed at $GATE_OPGATE_CLIENT."
+    local verb="$1" a; shift
+    if [[ -n "$FORCE" ]]; then
+        # Go's flag parser accepts -account and --account, with or without =,
+        # and the last one wins; refuse a second selector instead of guessing.
+        for a in "$@"; do
+            case "$a" in -account|--account|-account=*|--account=*)
+                die "1p: use either -p <profile> or --account <name>, not both.";;
+            esac
+        done
+        # Flags go straight after the verb: the client stops parsing flags at
+        # the first positional argument (for item/document, the subcommand).
+        OPGATE_SOCKET="$GATE_OPGATE_SOCK" exec "$GATE_OPGATE_CLIENT" "$verb" --account "$FORCE" "$@"
+    fi
+    OPGATE_SOCKET="$GATE_OPGATE_SOCK" exec "$GATE_OPGATE_CLIENT" "$verb" "$@"
 }
 
 cmd="${1:-help}"; [[ $# -gt 0 ]] && shift
-if gate_opgate_present; then
+gate_opgate_classify
+if [[ "$GATE_OPGATE" == present ]]; then
     # The top-level allowlist still decides what may route; opgate enforces the
     # rest (subcommands, vaults, approvals), so 1p does not second-guess it.
     case "$cmd" in

@@ -438,9 +438,9 @@ test_dispatcher_lock_all_and_enroll() {
     teardown
 }
 
-_with_opgate() { # a socket this session can use: the sa gate is now opgate's
-    export OPGATE_SOCKET="$TMP/opgate.sock"
-    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_SOCKET"
+_with_opgate() { # a usable broker socket at the (sandboxed) production path
+    mkdir -p "$OPGATE_TEST_DIR"
+    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_TEST_DIR/opgate.sock"
 }
 
 test_dispatcher_opgate_sa_gate() {
@@ -478,10 +478,10 @@ test_dispatcher_opgate_sa_gate() {
 test_dispatcher_opgate_unreachable_falls_back() {
     _disp_setup
     printf 'Agent-Test\nops_tok\n' | GATE_1P_PASSPHRASE=pw bash "$REPO/bin/1p" enroll acme >/dev/null 2>&1
-    mkdir -p "$TMP/opgate-run"; export OPGATE_SOCKET="$TMP/opgate-run/opgate.sock"
+    mkdir -p "$OPGATE_TEST_DIR"   # installed, but no usable socket
     out="$(GATE_1P_PASSPHRASE=pw unlock 1p 15m 2>&1)"; rc=$?
     assert_exit "unreachable opgate: unlock 1p rc" "$rc" "0"
-    assert_contains "unreachable opgate: warns" "$out" "this session cannot reach it"
+    assert_contains "unreachable opgate: warns" "$out" "no usable opgate socket"
     assert_eq "unreachable opgate: old gate unlocked" "$(cat "$XDG_RUNTIME_DIR/agent-gate/1p/acme/token")" "ops_tok"
     teardown
 }

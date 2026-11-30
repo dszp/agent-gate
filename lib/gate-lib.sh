@@ -72,20 +72,48 @@ gate_conf_load() {
 
 # ---- opgate -------------------------------------------------------------------
 # When the opgate broker runs on this host it holds the 1Password tokens, so the
-# sa gate (bin/1p) hands off to it. OPGATE_SOCKET is the override the opgate
-# client honours, so every tool looks at the same socket. "Present" means this
-# session can actually connect: a socket it may write to. systemd removes
-# /run/opgate when opgate stops, so a directory without a usable socket means
-# opgate runs but this login lacks the opgate-clients group.
-gate_opgate_sock()      { printf '%s' "${OPGATE_SOCKET:-/run/opgate/opgate.sock}"; }
-gate_opgate_present()   { local s; s="$(gate_opgate_sock)"; [[ -S "$s" && -w "$s" ]]; }
-gate_opgate_unreachable() { # installed here, but this session cannot use it
-    local s; s="$(gate_opgate_sock)"
-    ! gate_opgate_present && [[ -e "$s" || -d "$(dirname "$s")" ]]
+# sa gate (bin/1p) hands off to its client. This is a cheap mirror of the client's
+# own check: the Go client is authoritative and refuses any listener whose
+# SO_PEERCRED uid is not the opgate user's, whatever socket it is given.
+#
+# A socket counts only if it is a socket this user can write and the opgate user
+# owns it. The production locations are fixed here, not read from the
+# environment. OPGATE_SOCKET can only narrow the choice to another socket that
+# passes the same check; it cannot hide the production broker.
+#
+# gate_opgate_classify decides once per process and caches the answer:
+#   GATE_OPGATE        present | unreachable | absent
+#   GATE_OPGATE_SOCK   the socket to hand the client
+#   GATE_OPGATE_CLIENT the installed client to exec (never a PATH lookup)
+# "unreachable": opgate is installed (its runtime directory exists, which systemd
+# removes when opgate stops), but no usable socket was found.
+_GATE_OPGATE_DONE=""
+_gate_opgate_ok() { # <socket> <owner>
+    [[ -S "$1" && -w "$1" && "$(stat -c %U -- "$1" 2>/dev/null)" == "$2" ]]
 }
+gate_opgate_classify() {
+    [[ -n "$_GATE_OPGATE_DONE" ]] && return 0
+    local dir=/run/opgate owner=opgate client=/usr/local/bin/opgate # production; tests rewrite this line
+    local prod="$dir/opgate.sock" want="${OPGATE_SOCKET:-}"
+    # shellcheck disable=SC2034 # read by bin/1p
+    GATE_OPGATE_CLIENT="$client"
+    if [[ -n "$want" ]] && _gate_opgate_ok "$want" "$owner"; then
+        GATE_OPGATE=present; GATE_OPGATE_SOCK="$want"
+    elif _gate_opgate_ok "$prod" "$owner"; then
+        GATE_OPGATE=present; GATE_OPGATE_SOCK="$prod"
+    elif [[ -d "$dir" || -e "$prod" || ( -n "$want" && -e "$want" ) ]]; then
+        GATE_OPGATE=unreachable; GATE_OPGATE_SOCK="$prod"
+        [[ -n "$want" && -e "$want" ]] && GATE_OPGATE_SOCK="$want"
+    else
+        GATE_OPGATE=absent; GATE_OPGATE_SOCK="$prod"
+    fi
+    _GATE_OPGATE_DONE=1
+}
+gate_opgate_present() { gate_opgate_classify; [[ "$GATE_OPGATE" == present ]]; }
 gate_opgate_warn() { # one stderr line before falling back to the old gate
-    gate_opgate_unreachable || return 0
-    echo "1p: opgate is installed but this session cannot reach it — log out and back in after being added to opgate-clients; using the old gate" >&2
+    gate_opgate_classify
+    [[ "$GATE_OPGATE" == unreachable ]] || return 0
+    echo "1p: opgate is installed, but no usable opgate socket was found at $GATE_OPGATE_SOCK; using the old gate. If you were just added to the opgate-clients group, log out and back in." >&2
 }
 
 # ---- registry -----------------------------------------------------------------
