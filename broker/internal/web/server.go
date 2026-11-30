@@ -53,23 +53,28 @@ import (
 var staticFS embed.FS
 
 const (
-	maxBody      = 64 << 10
-	displayMax   = 300 // runes of agent text shown before truncating
-	projectMax   = 120
-	refMax       = 320
-	nameMax      = 120
-	denyMax      = 50
-	denyIDMax    = 64 // bytes per ID in a failed deny audit
-	labelMax     = 64
-	prfMax       = 64
-	rateN        = 10
-	rateWindow   = time.Minute
-	heldTTL      = 2 * time.Minute // registrations and unapproved new credentials live this long
-	heldMax      = 16
-	regMax       = 256
-	activityN    = 50
-	unresolved   = "name not resolved"
-	removePrefix = "remove-passkey "
+	maxBody    = 64 << 10
+	displayMax = 300 // runes of agent text shown before truncating
+	projectMax = 120
+	refMax     = 320
+	nameMax    = 120
+	denyMax    = 50
+	denyIDMax  = 64 // bytes per ID in a failed deny audit
+	labelMax   = 64
+	prfMax     = 64
+	rateN      = 10
+	rateWindow = time.Minute
+	heldTTL    = 2 * time.Minute // registrations and unapproved new credentials live this long
+	heldMax    = 16
+	regMax     = 256
+	beginN     = 60 // the page prefetches a challenge on every selection change
+	// Activity: the page lists the last activityWindow of decisions, at most
+	// activityMax; the history view pages back historyPage at a time.
+	activityWindow = 72 * time.Hour
+	activityMax    = 200
+	historyPage    = 100
+	unresolved     = "name not resolved"
+	removePrefix   = "remove-passkey "
 
 	credentialIDMax      = 255 // bytes in a registered credential ID
 	credentialDisplayMax = 344 // base64url characters in a confirmation
@@ -299,6 +304,7 @@ func New(d Deps) http.Handler {
 		d: d, allowed: map[string]bool{}, static: sub, mux: http.NewServeMux(),
 		regs: map[string]regEntry{}, held: map[string]heldCred{}, decisionMu: d.DecisionMu,
 	}
+	s.beginRate.n = beginN
 	if s.decisionMu == nil {
 		s.decisionMu = &DecisionLock{}
 	}
@@ -312,6 +318,8 @@ func New(d Deps) http.Handler {
 	}
 	s.mux.HandleFunc("GET /{$}", s.page)
 	s.mux.HandleFunc("GET /r/{id}", s.page)
+	s.mux.HandleFunc("GET /activity", s.page)
+	s.mux.HandleFunc("GET /api/activity", s.activity)
 	for _, f := range []string{"app.js", "app.css", "manifest.webmanifest", "icon-192.png", "icon-512.png"} {
 		s.mux.HandleFunc("GET /"+f, s.asset(f))
 	}
@@ -494,8 +502,9 @@ func foldRune(r rune) rune {
 	}
 }
 
-// limiter allows rateN events per rateWindow across all callers.
+// limiter allows n events (rateN when zero) per rateWindow across all callers.
 type limiter struct {
+	n  int
 	mu sync.Mutex
 	at []time.Time
 }
@@ -510,7 +519,11 @@ func (l *limiter) allow(now time.Time) bool {
 		}
 	}
 	l.at = keep
-	if len(l.at) >= rateN {
+	n := l.n
+	if n == 0 {
+		n = rateN
+	}
+	if len(l.at) >= n {
 		return false
 	}
 	l.at = append(l.at, now)
@@ -751,6 +764,10 @@ func stamp(t time.Time) string {
 
 type pendingView struct {
 	refFields
+	// Title names a request that has no project and ref to show: an admin
+	// request or an SSH signature. Admin marks an owner's admin request.
+	Title      string `json:"title,omitempty"`
+	Admin      bool   `json:"admin,omitempty"`
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
 	Action     string `json:"action,omitempty"`
@@ -850,7 +867,10 @@ type stateView struct {
 	Unlock     unlockView      `json:"unlock"`
 	Approved   []projectView   `json:"approved"`
 	Activity   []eventView     `json:"activity"`
-	Passkeys   []passkeyView   `json:"passkeys"`
+	// ActivityCount is the number of decisions in the activity window;
+	// Activity lists at most activityMax of them.
+	ActivityCount int           `json:"activityCount"`
+	Passkeys      []passkeyView `json:"passkeys"`
 }
 
 // sortedPending lists sensitive requests first, newest first within each.
@@ -897,10 +917,15 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	v.PRF = map[string]bool{"ios": ev.IOS, "macos": ev.MacOS}
 
 	for _, p := range sortedPending(s.d.Store.Pending()) {
-		fields, cut := refText(p.Project, p.Ref, accountDisplay(p.Account, displayName(p.Account, p.Ref, names)))
+		display := ""
+		if p.Ref != "" {
+			display = accountDisplay(p.Account, displayName(p.Account, p.Ref, names))
+		}
+		fields, cut := refText(p.Project, p.Ref, display)
+		title, admin := pendingTitle(p)
 		v.Pending = append(v.Pending, pendingView{
-			refFields: fields,
-			ID:        p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
+			refFields: fields, Title: title, Admin: admin,
+			ID: p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
@@ -939,18 +964,10 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	// Decisions only: refusals any local agent can cause would otherwise
 	// push them off the list.
-	if events, err := s.d.Audit.TailDecisions(activityN); err == nil {
-		for i := len(events) - 1; i >= 0; i-- {
-			e := events[i]
-			ew := eventView{
-				Time: stamp(e.Time), Type: visible(e.Type), Project: visible(e.Project), Ref: visible(e.Ref), Account: visible(e.Account),
-				Item: visible(e.Item), Tier: visible(e.Tier), Result: visible(e.Result), Word: visible(e.Word),
-				Reason: visible(e.Reason), Detail: visible(e.Detail),
-			}
-			if e.Duration != 0 {
-				ew.Duration = fmtDur(e.Duration)
-			}
-			v.Activity = append(v.Activity, ew)
+	if events, err := s.d.Audit.DecisionsSince(s.d.Clock.Now().Add(-activityWindow)); err == nil {
+		v.ActivityCount = len(events)
+		for i := len(events) - 1; i >= 0 && len(v.Activity) < activityMax; i-- {
+			v.Activity = append(v.Activity, eventViewOf(events[i]))
 		}
 	}
 
@@ -974,6 +991,92 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		v.Passkeys = append(v.Passkeys, passkeyView{p.ID, visible(p.Label), p.Authenticator, stamp(p.Created), stamp(p.LastUsed), prf, view.State})
 	}
 	writeJSON(w, http.StatusOK, v)
+}
+
+func eventViewOf(e audit.Event) eventView {
+	ev := eventView{
+		Time: stamp(e.Time), Type: visible(e.Type), Project: visible(e.Project), Ref: visible(e.Ref), Account: visible(e.Account),
+		Item: visible(e.Item), Tier: visible(e.Tier), Result: visible(e.Result), Word: visible(e.Word),
+		Reason: visible(e.Reason), Detail: visible(e.Detail),
+	}
+	if e.Duration != 0 {
+		ev.Duration = fmtDur(e.Duration)
+	}
+	return ev
+}
+
+// activity pages back through every decision (all rotated files), newest
+// first. before is the previous page's next cursor; empty starts at now.
+func (s *server) activity(w http.ResponseWriter, r *http.Request) {
+	before := s.d.Clock.Now().Add(time.Minute)
+	if c := r.URL.Query().Get("before"); c != "" {
+		t, err := time.Parse(time.RFC3339Nano, c)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, "bad cursor")
+			return
+		}
+		before = t
+	}
+	events, more, err := s.d.Audit.DecisionsBefore(before, historyPage)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "could not read the activity log")
+		return
+	}
+	out := struct {
+		Events []eventView `json:"events"`
+		Next   string      `json:"next"`
+	}{Events: []eventView{}}
+	for i := len(events) - 1; i >= 0; i-- {
+		out.Events = append(out.Events, eventViewOf(events[i]))
+	}
+	if more {
+		out.Next = events[0].Time.UTC().Format(time.RFC3339Nano)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// pendingTitle names rows that have no project and ref to show: admin
+// requests from their signed payload, SSH signatures from the group.
+func pendingTitle(p store.Pending) (string, bool) {
+	if p.Admin != nil {
+		var a approve.Payload
+		if err := json.Unmarshal(p.Admin.Payload, &a); err != nil {
+			return "Admin request", true
+		}
+		return visible(adminTitle(a)), true
+	}
+	if group, ok := strings.CutPrefix(p.Action, "ssh-sign "); ok && p.Project == "" && p.Ref == "" {
+		return visible("SSH sign · " + group), false
+	}
+	return "", false
+}
+
+func adminTitle(a approve.Payload) string {
+	switch {
+	case a.Install != nil:
+		return "Install · " + a.Install.Commit[:min(7, len(a.Install.Commit))]
+	case a.Config != nil:
+		return "Config change · " + a.Config.File + ".toml"
+	}
+	op, rest, _ := strings.Cut(a.Admin, " ")
+	args := strings.Fields(rest)
+	switch {
+	case op == "enroll-token" && len(args) == 2:
+		return "Enrol token · " + args[0] + " / " + args[1]
+	case op == "enroll-pushover":
+		return "Enrol Pushover token"
+	case op == "ssh-import" && len(args) == 1:
+		return "Import SSH key · " + args[0]
+	case op == "ssh-new" && len(args) == 1:
+		return "New SSH key · " + args[0]
+	case op == "enroll-code":
+		return "Enrolment code"
+	case op == "restart":
+		return "Restart opgate"
+	case op == "reload":
+		return "Reload configuration"
+	}
+	return "Admin request · " + a.Action + " " + a.Admin
 }
 
 // presetView offers a preset only if every item in it can be window-unlocked.

@@ -1168,11 +1168,11 @@ func TestReasonTruncated(t *testing.T) {
 func TestRateLimit(t *testing.T) {
 	e := newEnv(t)
 	e.withPasskey()
-	for i := 0; i < 10; i++ {
+	for i := 0; i < beginN; i++ {
 		e.begin(map[string]any{"arm": "1h"})
 	}
 	if w := e.do(http.MethodPost, "/api/begin", map[string]any{"arm": "1h"}); w.Code != http.StatusTooManyRequests {
-		t.Fatalf("11th begin: %d", w.Code)
+		t.Fatalf("begin past the limit: %d", w.Code)
 	}
 	e.clk.Advance(61 * time.Second)
 	e.begin(map[string]any{"arm": "1h"})

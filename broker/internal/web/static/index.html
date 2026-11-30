@@ -39,18 +39,32 @@
   <section id="pending"><h2>Pending</h2><div class="body"></div></section>
   <section id="unlock"><h2>Unlock</h2><div class="body"></div></section>
   <section id="approved"><h2>Approved refs</h2><div class="body"></div></section>
-  <section id="activity"><h2>Activity</h2><div class="body"></div></section>
+  <section id="activity">
+    <details id="activity-details">
+      <summary id="activity-summary">Activity</summary>
+      <div class="body"></div>
+      <p><a href="/activity">Older activity</a></p>
+    </details>
+  </section>
   <section id="passkeys"><h2>Passkeys</h2><div class="body"></div></section>
+  <section id="history" hidden>
+    <h2>Activity history</h2>
+    <p><a href="/">Back to approvals</a></p>
+    <div class="body"></div>
+    <button type="button" id="older" hidden>Older</button>
+  </section>
 </main>
-<div class="bar"><button type="button" id="review" class="primary" disabled>Review and approve</button></div>
-<div id="confirm" class="overlay" hidden>
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-    <h2 id="confirm-title">Approve with your passkey</h2>
-    <p class="hint" id="confirm-exp"></p>
-    <div id="confirm-list"></div>
+<div id="bar" class="bar" hidden>
+  <div class="bar-inner">
+    <details id="bar-details">
+      <summary id="bar-count"></summary>
+      <div id="bar-list"></div>
+    </details>
+    <p id="bar-msg" class="hint" role="status" hidden></p>
     <div class="row">
-      <button type="button" id="confirm-cancel" class="ghost">Cancel</button>
-      <button type="button" id="confirm-go" class="primary">Approve</button>
+      <button type="button" id="bar-deny" class="danger">Deny selected</button>
+      <button type="button" id="bar-cancel" class="ghost" hidden>Cancel</button>
+      <button type="button" id="approve" class="primary" disabled>Approve</button>
     </div>
   </div>
 </div>
