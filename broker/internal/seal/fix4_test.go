@@ -15,7 +15,7 @@ func TestCompleteRequirePRFResumesAPartialTransition(t *testing.T) {
 	}
 	injected := errors.New("injected directory sync failure")
 	s.syncStoreDir = func(string) error { return injected }
-	if err := s.CompleteRequirePRF(); !errors.Is(err, injected) {
+	if _, err := s.CompleteRequirePRF(); !errors.Is(err, injected) {
 		t.Fatalf("unsynced marker reported complete: %v", err)
 	}
 	s.syncStoreDir = syncDir
@@ -26,14 +26,17 @@ func TestCompleteRequirePRFResumesAPartialTransition(t *testing.T) {
 	if err := os.Mkdir(s.path(machineKeyFile), dirMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CompleteRequirePRF(); err == nil {
+	if _, err := s.CompleteRequirePRF(); err == nil {
 		t.Fatal("transition with a surviving machine key reported complete")
 	}
 	if err := os.Remove(s.path(machineKeyFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CompleteRequirePRF(); err != nil {
-		t.Fatal(err)
+	if done, err := s.CompleteRequirePRF(); err != nil || !done {
+		t.Fatalf("first verified completion: done=%v err=%v", done, err)
+	}
+	if done, err := s.CompleteRequirePRF(); err != nil || done {
+		t.Fatalf("repeat completion: done=%v err=%v", done, err)
 	}
 	for _, p := range []string{s.path(machineKeyFile), s.wrapPath(machineWrapName)} {
 		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
@@ -109,5 +112,23 @@ func TestHasReportsAnEnrolledValueWhileLocked(t *testing.T) {
 	s.Lock()
 	if !s.Has("project") || s.Has("sensitive") || s.Has("../x") {
 		t.Fatal("Has misreports enrolled values")
+	}
+}
+
+func TestOpenReportsResumedRequirePRF(t *testing.T) {
+	s, dir := openStore(t)
+	if err := os.WriteFile(s.path(requirePRFFile), nil, fileMode); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := Open(dir)
+	if err != nil || !resumed.ResumedRequirePRF() {
+		t.Fatalf("interrupted transition not reported: %v", err)
+	}
+	if done, err := resumed.CompleteRequirePRF(); err != nil || done {
+		t.Fatalf("completion reported twice: done=%v err=%v", done, err)
+	}
+	again, err := Open(dir)
+	if err != nil || again.ResumedRequirePRF() {
+		t.Fatalf("finished transition reported as resumed: %v", err)
 	}
 }

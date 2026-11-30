@@ -370,6 +370,9 @@ func TestConfiguredRequirePRFWaitsForEveryPasskey(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("switch did not run once every passkey was proven: %v", err)
 	}
+	assertAudit(t, f, func(e audit.Event) bool {
+		return e.Type == "require-prf" && e.Result == "ok" && e.Detail == "switched to PRF-only on approval"
+	})
 }
 
 // Codex Minor 2: status reports a missing enrolled token even when the

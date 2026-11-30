@@ -84,6 +84,9 @@ type Store struct {
 	alwaysKey    []byte
 	syncWrapDir  func(string) error
 	syncStoreDir func(string) error
+	// prfComplete: a PRF-only transition was verified complete in this
+	// process. resumedAtOpen: Open found an interrupted one and finished it.
+	prfComplete, resumedAtOpen bool
 }
 
 // Open prepares dir, creating it on first use. A fresh store gets a data key
@@ -112,9 +115,16 @@ func Open(dir string) (*Store, error) {
 	}
 	if required {
 		// Finish a RequirePRF that crashed part-way.
+		interrupted := false
+		for _, p := range []string{s.wrapPath(machineWrapName), s.path(machineKeyFile)} {
+			if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+				interrupted = true
+			}
+		}
 		if err := s.completeRequirePRF(); err != nil {
 			return nil, err
 		}
+		s.resumedAtOpen = interrupted
 		return s, nil
 	}
 
@@ -329,15 +339,24 @@ func (s *Store) RequirePRF(ev PRFEvidence) error {
 // CompleteRequirePRF finishes a transition whose marker exists: it makes the
 // marker durable, shreds machine.key and the machine wrap, and returns nil
 // only after both are verified absent and the removal is synced. It is
-// idempotent and a no-op without the marker.
-func (s *Store) CompleteRequirePRF() error {
+// idempotent and a no-op without the marker. done reports that this call
+// is the first in this process to verify the transition complete.
+func (s *Store) CompleteRequirePRF() (done bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.RequirePRFEnabled() {
-		return nil
+		return false, nil
 	}
-	return s.completeRequirePRF()
+	was := s.prfComplete
+	if err := s.completeRequirePRF(); err != nil {
+		return false, err
+	}
+	return !was, nil
 }
+
+// ResumedRequirePRF reports that Open found an interrupted PRF-only
+// transition (machine files still present) and completed it.
+func (s *Store) ResumedRequirePRF() bool { return s.resumedAtOpen }
 
 func (s *Store) completeRequirePRF() error {
 	if err := s.syncStoreDir(s.dir); err != nil {
@@ -359,6 +378,7 @@ func (s *Store) completeRequirePRF() error {
 			return fmt.Errorf("%w: %s still present", ErrRequirePRF, filepath.Base(p))
 		}
 	}
+	s.prfComplete = true
 	return nil
 }
 

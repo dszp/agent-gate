@@ -163,6 +163,9 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if sweepDeferred {
 		b.log(audit.Event{Type: "wrap-sweep-deferred", Result: "deferred", Detail: "a registered PRF wrap is unproven; orphaned wraps kept"})
 	}
+	if ss.ResumedRequirePRF() {
+		b.log(audit.Event{Type: "require-prf", Result: "ok", Detail: "completed an interrupted switch to PRF-only at startup"})
+	}
 	if cfg.RequirePRF && !ss.RequirePRFEnabled() {
 		// Not refused: the machine wrap stays until a PRF unlock finds every
 		// passkey ready, so a passkey enrolled meanwhile can still prove one.
@@ -573,11 +576,19 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 			if err := b.prfTransitionReady(); err != nil {
 				return err
 			}
-			return b.seal.RequirePRF(b.prfEvidence())
+			if err := b.seal.RequirePRF(b.prfEvidence()); err != nil {
+				return err
+			}
+			b.log(audit.Event{Type: "require-prf", Result: "ok", Detail: "switched to PRF-only on reload"})
+			return nil
 		}
 		// A marker from an interrupted transition is completed and verified
 		// before this reload can report success.
-		return b.seal.CompleteRequirePRF()
+		done, err := b.seal.CompleteRequirePRF()
+		if done {
+			b.log(audit.Event{Type: "require-prf", Result: "ok", Detail: "completed an interrupted switch to PRF-only on reload"})
+		}
+		return err
 	}); err != nil {
 		return err
 	}

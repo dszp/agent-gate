@@ -476,6 +476,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		if err := b.seal.RequirePRF(b.prfEvidence()); err != nil {
 			return err
 		}
+		b.log(audit.Event{Type: "require-prf", Passkey: pk.ID, Result: "ok", Detail: "switched to PRF-only on approval"})
 	}
 	plan.committed = true
 	var verified, absent, unchecked, noncanonical []string

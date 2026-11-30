@@ -408,4 +408,10 @@ func TestLiveValidationFlagsIrreversiblePRFTransition(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.dir, "state", "sealed", "machine.key")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("machine key survived PRF transition: %v", err)
 	}
+	if n := countResult(t, f, "require-prf", "ok"); n != 1 {
+		t.Fatalf("%d require-prf ok events for one switch and a retry", n)
+	}
+	assertAudit(t, f, func(e audit.Event) bool {
+		return e.Type == "require-prf" && e.Result == "ok" && e.Detail == "switched to PRF-only on reload"
+	})
 }

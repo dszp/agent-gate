@@ -292,6 +292,42 @@ func TestReloadCompletesMarkedPRFTransitionBeforeSuccess(t *testing.T) {
 			t.Fatalf("%s survived a confirmed transition: %v", p, err)
 		}
 	}
+	assertAudit(t, f, func(e audit.Event) bool {
+		return e.Type == "require-prf" && e.Result == "ok" && e.Detail == "completed an interrupted switch to PRF-only on reload"
+	})
+}
+
+// A switch interrupted before the machine files were removed is finished
+// at startup and recorded.
+func TestStartupRecordsCompletedPRFSwitch(t *testing.T) {
+	f := newFixture(t)
+	f.approve(f.key(), map[string]any{"arm": "1h"}, bytes.Repeat([]byte{0x21}, 32))
+	putFile(t, filepath.Join(f.dir, "state", "sealed", "require-prf"), "", 0600)
+	f.stop()
+	f.start()
+	assertAudit(t, f, func(e audit.Event) bool {
+		return e.Type == "require-prf" && e.Result == "ok" && e.Detail == "completed an interrupted switch to PRF-only at startup"
+	})
+	f.stop()
+	f.start()
+	if n := countResult(t, f, "require-prf", "ok"); n != 1 {
+		t.Fatalf("%d require-prf ok events after a clean restart", n)
+	}
+}
+
+func countResult(t *testing.T, f *fixture, typ, result string) int {
+	t.Helper()
+	events, err := f.b.audit.Tail(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range events {
+		if e.Type == typ && e.Result == result {
+			n++
+		}
+	}
+	return n
 }
 
 // T17 review Important 2 (AQ): enrolment never fails after the token is
