@@ -194,7 +194,7 @@ func newEnv(t *testing.T, extraNodes ...string) *env {
 		Config: cfg, Items: testItems(), Store: st, Grants: e.gr, Audit: au,
 		Challenges: approve.NewChallenges(clk), Verifier: v, PRFSalt: e.salt, Clock: clk,
 		WhoIs: func(string) (string, error) { return e.node, e.whoErr },
-		Apply: func(p approve.Payload, pk store.Passkey, prf []byte, platform string) error {
+		Apply: func(_ time.Time, p approve.Payload, pk store.Passkey, prf []byte, platform string) error {
 			e.applied = append(e.applied, applied{p, pk, prf, platform})
 			if e.applyFn != nil {
 				return e.applyFn(p)
@@ -801,7 +801,7 @@ func TestPendingDecisionsAreSerialized(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			var calls, decisions atomic.Int32
 			resolve := func(ids []string) error {
-				mu := &e.h.(*server).decisionMu
+				mu := e.h.(*server).decisionMu
 				if mu.TryLock() {
 					mu.Unlock()
 					t.Error("decision hook ran without the decision mutex")

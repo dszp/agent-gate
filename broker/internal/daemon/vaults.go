@@ -216,8 +216,17 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 // pendingSetup lists what a status reader must still do before every
 // configured item can be served.
 func (b *broker) pendingSetup() []string {
-	pending, err := validateSensitive(b.cfg, b.items, b.names, b.seal.Has)
-	if err != nil {
+	// Every configured token that is not enrolled is listed, whatever the
+	// persisted inventory still routes: a sealed/ reset keeps the routes.
+	var pending []string
+	for _, a := range b.cfg.Accounts {
+		for _, set := range slices.Sorted(maps.Keys(a.Sets)) {
+			if name := a.Sets[set]; name != "" && !b.seal.Has(name) {
+				pending = append(pending, "pending: token for set "+a.Name+"/"+set+" not enrolled")
+			}
+		}
+	}
+	if _, err := validateSensitive(b.cfg, b.items, b.names, b.seal.Has); err != nil {
 		pending = append(pending, "pending: "+err.Error())
 	}
 	if b.discoveryPending != "" {

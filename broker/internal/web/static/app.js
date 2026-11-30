@@ -54,6 +54,7 @@ async function api(path, body, signal) {
     const error = new Error(j.error || `HTTP ${r.status}`);
     error.failedRequestIds = j.failedRequestIds;
     error.uncheckedRequestIds = j.uncheckedRequestIds;
+    error.noncanonicalRequestIds = j.noncanonicalRequestIds;
     throw error;
   }
   return j;
@@ -392,7 +393,7 @@ async function run(s, okText) {
     return true;
   } catch (e) {
     notice('bad', e.message || String(e));
-    for (const [label, list] of [['Not found', e.failedRequestIds], ['Not checked', e.uncheckedRequestIds]]) {
+    for (const [label, list] of [['Not found', e.failedRequestIds], ['Not checked', e.uncheckedRequestIds], ['Request again', e.noncanonicalRequestIds]]) {
       if (!list?.length) continue;
       $('notice').append(el('div', {}, label + ':'), el('ul', {}, list.map((id) =>
         el('li', {}, el('a', { href: '#p-' + id }, id)))));

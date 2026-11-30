@@ -763,6 +763,12 @@ func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 		if err := r.ParseForm(); err != nil {
 			t.Error(err)
 		}
+		// Other local clients probe new loopback listeners; only the
+		// notifier's POST carries the token.
+		if r.Method != http.MethodPost || r.Form.Get("token") == "" {
+			http.NotFound(w, r)
+			return
+		}
 		messages <- [2]string{r.Form.Get("url"), r.Form.Get("message")}
 		_, _ = w.Write([]byte(`{"status":1}`))
 	}))

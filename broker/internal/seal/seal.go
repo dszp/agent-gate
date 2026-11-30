@@ -689,25 +689,24 @@ func (s *Store) SyncPRFWrap(id string) (string, error) {
 
 // SweepPRFWraps removes wraps left after a persisted credential revocation.
 // proofs maps every registered credential to its durable wrap fingerprint
-// ("" when none is recorded). A registered wrap survives only when its
-// current fingerprint matches that proof. Cleanup is deferred, and deferred
-// is true, when an orphan exists but no registered wrap is proven or a
-// registered wrap differs from its proof: the orphan may be the last key.
+// ("" when none is recorded). Cleanup is deferred, and deferred is true,
+// when an orphan exists and the state is inconsistent: no credential is
+// registered, a registered wrap differs from its proof, a proven wrap is
+// missing, or, while only PRF wraps can open the store, no registered wrap
+// matches its proof. In machine mode the machine wrap still opens the store,
+// so an orphan is never the last key and no proven survivor is needed.
 func (s *Store) SweepPRFWraps(proofs map[string]string) (deferred bool, err error) {
-	if len(proofs) == 0 {
-		return false, nil
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	keep := make(map[string]bool, len(proofs))
-	survivors, inconsistent := 0, false
+	survivors, inconsistent := 0, len(proofs) == 0
 	for id, proof := range proofs {
 		keep[prfWrapName(id)+".bin"] = true
 		current := s.PRFWrapFingerprint(id)
 		switch {
 		case current != "" && current == proof:
 			survivors++
-		case current != "" || present(s.wrapPath(prfWrapName(id))):
+		case current != "" || present(s.wrapPath(prfWrapName(id))) || proof != "":
 			inconsistent = true
 		}
 	}
@@ -726,7 +725,8 @@ func (s *Store) SweepPRFWraps(proofs map[string]string) (deferred bool, err erro
 	if len(orphans) == 0 {
 		return false, nil
 	}
-	if survivors == 0 || inconsistent {
+	prfOnly := s.RequirePRFEnabled() || !present(s.wrapPath(machineWrapName))
+	if inconsistent || (prfOnly && survivors == 0) {
 		return true, nil
 	}
 	for _, name := range orphans {

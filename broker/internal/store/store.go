@@ -64,9 +64,13 @@ type Passkey struct {
 	PRF map[string]bool
 	// PRFOutput records, per platform, whether the latest assertion carried
 	// PRF output at all. It is informational and never gates anything.
-	PRFOutput    map[string]bool `json:",omitempty"`
-	VerifiedWrap string          `json:",omitempty"`
-	WrapDurable  bool            `json:",omitempty"`
+	PRFOutput map[string]bool `json:",omitempty"`
+	// PRFWrap is the durable wrap fingerprint the PRF flags were proven
+	// against. Flags for any other fingerprint, or from before it was
+	// recorded, are cleared on load and never count (Ruling AT).
+	PRFWrap      string `json:",omitempty"`
+	VerifiedWrap string `json:",omitempty"`
+	WrapDurable  bool   `json:",omitempty"`
 }
 
 // Pending is a request waiting for a human decision. Kind is "ref" (Project and
@@ -182,6 +186,11 @@ func Open(dir string) (*Store, error) {
 	for file, into := range files {
 		if err := s.load(file, into); err != nil {
 			return nil, err
+		}
+	}
+	for i := range s.passkeys {
+		if p := &s.passkeys[i]; !p.WrapDurable || p.PRFWrap == "" || p.PRFWrap != p.VerifiedWrap {
+			p.PRF, p.PRFWrap = nil, ""
 		}
 	}
 	// Older snapshots stored routing and labels together in names.json.
@@ -460,14 +469,18 @@ func (s *Store) RecordPRFWrap(id, platform string, ok bool, fingerprint string) 
 			continue
 		}
 		found = true
+		if ok && fingerprint != "" {
+			if next[i].PRFWrap != fingerprint {
+				// Evidence belongs to one ciphertext; a new wrap starts over.
+				next[i].PRF = nil
+			}
+			next[i].VerifiedWrap, next[i].PRFWrap = fingerprint, fingerprint
+			next[i].WrapDurable = true
+		}
 		if next[i].PRF == nil {
 			next[i].PRF = map[string]bool{}
 		}
 		next[i].PRF[platform] = ok
-		if ok && fingerprint != "" {
-			next[i].VerifiedWrap = fingerprint
-			next[i].WrapDurable = true
-		}
 	}
 	if !found {
 		return fmt.Errorf("store: passkey %q not found", id)
@@ -479,12 +492,17 @@ func (s *Store) RecordPRFWrap(id, platform string, ok bool, fingerprint string) 
 	return nil
 }
 
-// PRFEvidence reports, per platform, whether any passkey has a working PRF.
+// PRFEvidence reports, per platform, whether any passkey has a working PRF
+// for its recorded durable wrap. The daemon further requires that wrap to
+// be the current file.
 func (s *Store) PRFEvidence() seal.PRFEvidence {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ev seal.PRFEvidence
 	for _, p := range s.passkeys {
+		if !p.WrapDurable || p.PRFWrap == "" || p.PRFWrap != p.VerifiedWrap {
+			continue
+		}
 		ev.IOS = ev.IOS || p.PRF[platformIOS]
 		ev.MacOS = ev.MacOS || p.PRF[platformMacOS]
 	}
@@ -626,7 +644,6 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 	return p, nil
 }
 
-// RemovePending deletes a pending request. A missing ID is not an error.
 // MarkRefsVerified records that the listed rows' refs were verified against
 // 1Password. It records no approval. Rows no longer pending are skipped.
 func (s *Store) MarkRefsVerified(ids []string) error {
@@ -650,6 +667,7 @@ func (s *Store) MarkRefsVerified(ids []string) error {
 	return nil
 }
 
+// RemovePending deletes a pending request. A missing ID is not an error.
 func (s *Store) RemovePending(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

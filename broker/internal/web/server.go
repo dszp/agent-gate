@@ -111,7 +111,9 @@ type Deps struct {
 	// add-passkey payloads are not passed to Apply: only this package holds
 	// the new credential, and it stores it after checking it against the
 	// signed NewPasskey.
-	Apply func(p approve.Payload, pk store.Passkey, prf []byte, platform string) error
+	// start is when the finish request arrived; the daemon's budget for the
+	// decision runs from there so the response fits the write deadline.
+	Apply func(start time.Time, p approve.Payload, pk store.Passkey, prf []byte, platform string) error
 	// Deny answers waiters with denied, starts the cooldown and removes the
 	// pending rows. It runs without a passkey assertion. Deny is all-or-nothing
 	// and must error if any ID is no longer pending.
@@ -123,10 +125,13 @@ type Deps struct {
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
-	// WrapState reports a passkey's PRF wrap: "proven" (an unwrap proved a
-	// durable wrap, the state require_prf checks), "not yet" (a wrap exists
-	// but no unwrap has proved it) or "none". Nil reports "none".
-	WrapState func(id string) string
+	// WrapState reports a passkey's PRF wrap and the platform flags that
+	// count, from the state require_prf checks. Nil reports "none" and the
+	// stored flags.
+	WrapState func(id string) WrapView
+	// DecisionMu serializes decisions across every origin's page (Ruling S).
+	// Nil gives this page its own.
+	DecisionMu *sync.Mutex
 }
 
 // RefVerificationError reports deferred references that kept an approval
@@ -136,7 +141,10 @@ type Deps struct {
 type RefVerificationError struct {
 	IDs       []string
 	Unchecked []string
-	Unlocked  bool
+	// NonCanonical exist in 1Password but the signed ref is not the
+	// canonical identity (a sectioned field named without its section).
+	NonCanonical []string
+	Unlocked     bool
 }
 
 func (e *RefVerificationError) Error() string {
@@ -147,7 +155,18 @@ func (e *RefVerificationError) Error() string {
 	if len(e.Unchecked) > 0 {
 		parts = append(parts, "could not reach 1Password for requests "+strings.Join(e.Unchecked, ", "))
 	}
+	if len(e.NonCanonical) > 0 {
+		parts = append(parts, "references not in canonical form for requests "+strings.Join(e.NonCanonical, ", "))
+	}
 	return strings.Join(parts, "; ")
+}
+
+// WrapView is one passkey's PRF state: State is "proven" (an unwrap proved
+// the current durable wrap), "not yet" (a wrap exists, unproven) or "none";
+// PRF holds the per-platform unwrap results proven against that wrap.
+type WrapView struct {
+	State string
+	PRF   map[string]bool
 }
 
 type regEntry struct {
@@ -167,7 +186,7 @@ type server struct {
 	mux     *http.ServeMux
 
 	beginRate, regRate, refusedRate limiter
-	decisionMu                      sync.Mutex
+	decisionMu                      *sync.Mutex
 
 	mu   sync.Mutex
 	regs map[string]regEntry // registration challenge -> how it was authorized
@@ -187,7 +206,10 @@ func New(d Deps) http.Handler {
 	}
 	s := &server{
 		d: d, allowed: map[string]bool{}, static: sub, mux: http.NewServeMux(),
-		regs: map[string]regEntry{}, held: map[string]heldCred{},
+		regs: map[string]regEntry{}, held: map[string]heldCred{}, decisionMu: d.DecisionMu,
+	}
+	if s.decisionMu == nil {
+		s.decisionMu = &sync.Mutex{}
 	}
 	for _, n := range d.Config.AllowedNodes {
 		if n != "" {
@@ -802,16 +824,22 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	pks := s.d.Store.Passkeys()
 	v.Enroll = len(pks) == 0
+	if s.d.WrapState != nil {
+		// The page and the require_prf gate read the same state.
+		v.PRF = map[string]bool{"ios": false, "macos": false}
+	}
 	for _, p := range pks {
+		view := WrapView{State: "none", PRF: p.PRF}
+		if s.d.WrapState != nil {
+			view = s.d.WrapState(p.ID)
+			v.PRF["ios"] = v.PRF["ios"] || view.PRF["ios"]
+			v.PRF["macos"] = v.PRF["macos"] || view.PRF["macos"]
+		}
 		prf := map[string]bool{}
-		for k, ok := range p.PRF {
+		for k, ok := range view.PRF {
 			prf[k] = ok
 		}
-		wrap := "none"
-		if s.d.WrapState != nil {
-			wrap = s.d.WrapState(p.ID)
-		}
-		v.Passkeys = append(v.Passkeys, passkeyView{p.ID, visible(p.Label), p.Authenticator, stamp(p.Created), stamp(p.LastUsed), prf, wrap})
+		v.Passkeys = append(v.Passkeys, passkeyView{p.ID, visible(p.Label), p.Authenticator, stamp(p.Created), stamp(p.LastUsed), prf, view.State})
 	}
 	writeJSON(w, http.StatusOK, v)
 }
@@ -1297,6 +1325,7 @@ func unb64(s string) ([]byte, error) {
 
 func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 	var req finishReq
+	start := time.Now()
 	// Not strict: other fields are ignored, never read. What runs comes
 	// from the challenge table alone.
 	if !decode(w, r, &req, false) {
@@ -1352,7 +1381,7 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail := describe(p)
-	if err := s.d.Apply(p, pk, prf, approve.Platform(r.UserAgent())); err != nil {
+	if err := s.d.Apply(start, p, pk, prf, approve.Platform(r.UserAgent())); err != nil {
 		s.audit(audit.Event{Type: "web-approve", Result: "failed", Passkey: pk.ID, Detail: visible(detail + ": " + err.Error())})
 		var verification *RefVerificationError
 		if errors.As(err, &verification) {
@@ -1363,11 +1392,15 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 			if len(verification.Unchecked) > 0 {
 				msg += " Could not reach 1Password; nothing was changed for the other listed requests."
 			}
+			if len(verification.NonCanonical) > 0 {
+				msg += " Some references are not in canonical form; request them again."
+			}
 			if verification.Unlocked {
 				msg += " The selected unlock was applied."
 			}
 			writeJSON(w, http.StatusConflict, map[string]any{"error": msg,
-				"failedRequestIds": nonNil(verification.IDs), "uncheckedRequestIds": nonNil(verification.Unchecked)})
+				"failedRequestIds": nonNil(verification.IDs), "uncheckedRequestIds": nonNil(verification.Unchecked),
+				"noncanonicalRequestIds": nonNil(verification.NonCanonical)})
 			return
 		}
 		apiError(w, http.StatusInternalServerError, "approved, but applying it failed: "+visible(err.Error()))

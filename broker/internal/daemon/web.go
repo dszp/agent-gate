@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -18,6 +19,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
+	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
 	"github.com/dszp/agent-gate/broker/internal/web"
 )
@@ -35,7 +37,7 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 		pages[o.RPID] = web.New(web.Deps{
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
-			Apply: b.apply, Deny: b.deny, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState,
+			Apply: b.apply, Deny: b.deny, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
 			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what) },
 		})
 	}
@@ -100,6 +102,7 @@ const (
 	refUnchecked refOutcome = iota
 	refVerified
 	refAbsent
+	refNonCanonical
 )
 
 // refLookup is one op item get covering every selected unverified row that
@@ -120,7 +123,6 @@ type applyPlan struct {
 	rows     map[string]store.Pending
 	ids      []string
 	needKey  bool
-	lockGen  uint64
 	lookups  []*refLookup
 	outcomes map[string]refOutcome
 }
@@ -129,30 +131,32 @@ func pendingIdentity(p store.Pending) store.Pending {
 	return store.Pending{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Sensitive: p.Sensitive}
 }
 
-func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform string) error {
-	ctx, cancel := context.WithTimeout(b.ctx, applyBudget)
+// apply holds b.mu for the whole decision (Ruling AS): lookups, routing,
+// config, credentials and locks cannot change between check and commit.
+// Clients wait behind it; owner-scale traffic makes that acceptable. start
+// is when the HTTP request arrived; the budget runs from there so the
+// response still fits the page's write deadline.
+func (b *broker) apply(start time.Time, p approve.Payload, pk store.Passkey, prf []byte, platform string) error {
+	ctx, cancel := context.WithDeadline(b.ctx, start.Add(applyBudget))
 	defer cancel()
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	defer b.lockIdle()
+	if ctx.Err() != nil {
+		return errBudget
+	}
 	plan, err := b.prepareApply(ctx, p, pk, prf, platform)
 	if err != nil || plan == nil {
-		b.lockIdle()
-		b.mu.Unlock()
 		return err
 	}
-	if len(plan.lookups) > 0 {
-		// Backend lookups run without the broker mutex against the snapshot.
-		// The seal stays as it is until the commit decides.
-		b.applying++
-		b.mu.Unlock()
-		b.runLookups(ctx, plan)
-		b.mu.Lock()
-		b.applying--
+	b.runLookups(ctx, plan)
+	if ctx.Err() != nil {
+		return errBudget
 	}
-	err = b.commitApply(plan)
-	b.lockIdle()
-	b.mu.Unlock()
-	return err
+	return b.commitApply(plan)
 }
+
+var errBudget = errors.New("the approval took too long; nothing was changed")
 
 // prepareApply runs with b.mu held. A nil plan with a nil error means the
 // payload was fully handled.
@@ -185,7 +189,7 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	if err := b.store.RecordPRFOutput(pk.ID, platform, len(prf) > 0); err != nil {
 		return nil, err
 	}
-	plan := &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, ids: slices.Concat(p.Pending, p.Once), lockGen: b.lockGen, outcomes: map[string]refOutcome{}}
+	plan := &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, ids: slices.Concat(p.Pending, p.Once), outcomes: map[string]refOutcome{}}
 	for _, row := range b.store.Pending() {
 		plan.rows[row.ID] = row
 	}
@@ -224,8 +228,8 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	}
 	plan.needKey = needKey
 	if p.Unlock != nil {
-		// Check the complete unlock before committing any pending rows. The
-		// same immutable config is still held when we publish the grants.
+		// Check the complete unlock before committing any pending rows. b.mu
+		// is held to the commit, so the same config publishes the grants.
 		if err := grants.New(clock{}, nil).Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
 			return nil, err
 		}
@@ -239,6 +243,11 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if err := b.unlockVerified(pk, prf, platform); err != nil {
 			return nil, err
 		}
+	}
+	if p.Unlock != nil {
+		// An unlock refreshes the inventory before activating grants.
+		// Verifying selected rows uses the persisted routes, so an
+		// approve-only selection never depends on every vault listing.
 		dctx, cancel := context.WithTimeout(ctx, discoverBudget)
 		defer cancel()
 		if err := b.discover(dctx, b.cfg, b.items); err != nil {
@@ -306,8 +315,8 @@ func (b *broker) planLookups(plan *applyPlan) {
 	}
 }
 
-// runLookups runs without b.mu and touches only the plan, which belongs to
-// this approval. Each item gets its own timeout inside the request budget.
+// runLookups runs with b.mu held. Each item gets its own timeout inside the
+// request budget.
 func (b *broker) runLookups(ctx context.Context, plan *applyPlan) {
 	outcomes := make([][]refOutcome, len(plan.lookups))
 	for i, l := range plan.lookups {
@@ -327,7 +336,12 @@ func (b *broker) runLookups(ctx context.Context, plan *applyPlan) {
 				outcomes[i][j] = refVerified
 			case expired:
 				outcomes[i][j] = refUnchecked
-			case err == nil, errors.Is(err, opcli.ErrNotFound), errors.Is(err, opcli.ErrAmbiguous):
+			case err == nil:
+				// The item and field exist, but the signed ref is not the
+				// canonical identity (a sectioned field named without its
+				// section). Not a miss: never cached.
+				outcomes[i][j] = refNonCanonical
+			case errors.Is(err, opcli.ErrNotFound), errors.Is(err, opcli.ErrAmbiguous):
 				outcomes[i][j] = refAbsent
 			}
 		}
@@ -351,22 +365,15 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			return errors.New("a request changed while it was being verified; start again")
 		}
 	}
+	if !slices.ContainsFunc(b.store.Passkeys(), func(x store.Passkey) bool {
+		return x.ID == pk.ID && bytes.Equal(x.PublicKeySPKI, pk.PublicKeySPKI)
+	}) {
+		return errors.New("passkey was removed")
+	}
 	if b.ctx.Err() != nil {
 		return errors.New("broker shutting down")
 	}
-	if plan.needKey && (b.lockGen != plan.lockGen || !b.seal.Unlocked()) {
-		return errors.New("the broker was locked during the approval; nothing was changed")
-	}
-	var verified, absent, unchecked []string
-	for _, l := range plan.lookups {
-		// Routing can change while the mutex is released (token enrolment).
-		key, ok := (accountVaults{vaults{b.names}, l.account, b.writeRoutes}).ByID(l.refs[0].Vault)
-		if !ok || tokenName(b.cfg, key) != l.tokenName || b.cfg != l.cfg {
-			for _, id := range l.ids {
-				plan.outcomes[id] = refUnchecked
-			}
-		}
-	}
+	var verified, absent, unchecked, noncanonical []string
 	for _, id := range plan.ids {
 		row := plan.rows[id]
 		if row.Ref == "" || row.VerifiedRef {
@@ -379,6 +386,8 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		case refAbsent:
 			absent = append(absent, id)
 			b.rememberMissing(row.Account, row.Ref)
+		case refNonCanonical:
+			noncanonical = append(noncanonical, id)
 		default:
 			unchecked = append(unchecked, id)
 		}
@@ -387,7 +396,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	if err := b.store.MarkRefsVerified(verified); err != nil {
 		return err
 	}
-	failed := len(absent)+len(unchecked) > 0
+	failed := len(absent)+len(unchecked)+len(noncanonical) > 0
 	if !failed {
 		if err := b.store.ResolvePending(plan.ids, p.Approvals, 0); err != nil {
 			return err
@@ -405,7 +414,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			b.scheduleDisplay(true)
 			b.wake()
 		}
-		return &web.RefVerificationError{IDs: absent, Unchecked: unchecked, Unlocked: p.Unlock != nil}
+		return &web.RefVerificationError{IDs: absent, Unchecked: unchecked, NonCanonical: noncanonical, Unlocked: p.Unlock != nil}
 	}
 	for _, id := range p.Pending {
 		b.answer(id, "", false)
@@ -452,20 +461,38 @@ func (b *broker) wrapProven(pk store.Passkey) bool {
 	return pk.WrapDurable && pk.VerifiedWrap != "" && pk.VerifiedWrap == b.seal.PRFWrapFingerprint(pk.ID)
 }
 
-// wrapState is the page's per-passkey view of the same state.
-func (b *broker) wrapState(id string) string {
+// wrapState is the page's per-passkey view of the same state the gate
+// reads: the wrap ("proven", "not yet", "none") and the platform flags that
+// count, which are only those proven against the current durable wrap.
+func (b *broker) wrapState(id string) web.WrapView {
 	for _, pk := range b.store.Passkeys() {
 		if pk.ID != id {
 			continue
 		}
 		switch {
 		case b.wrapProven(pk):
-			return "proven"
+			v := web.WrapView{State: "proven", PRF: map[string]bool{}}
+			if pk.PRFWrap == pk.VerifiedWrap {
+				v.PRF = pk.PRF
+			}
+			return v
 		case b.seal.PRFWrapFingerprint(pk.ID) != "":
-			return "not yet"
+			return web.WrapView{State: "not yet"}
 		}
 	}
-	return "none"
+	return web.WrapView{State: "none"}
+}
+
+// prfEvidence counts a platform only for a passkey whose current wrap file
+// is the durable wrap its flags were proven against.
+func (b *broker) prfEvidence() seal.PRFEvidence {
+	var ev seal.PRFEvidence
+	for _, pk := range b.store.Passkeys() {
+		v := b.wrapState(pk.ID)
+		ev.IOS = ev.IOS || v.PRF["ios"]
+		ev.MacOS = ev.MacOS || v.PRF["macos"]
+	}
+	return ev
 }
 
 // prfTransitionReady is the single gate for switching to PRF-only: an
@@ -478,10 +505,14 @@ func (b *broker) prfTransitionReady() error {
 	}
 	for _, pk := range pks {
 		if !b.wrapProven(pk) {
-			return fmt.Errorf("require_prf needs a proven PRF wrap for passkey %q; unlock once with it", pk.Label)
+			name := pk.Label
+			if name == "" {
+				name = pk.ID
+			}
+			return fmt.Errorf("require_prf needs a proven PRF wrap for passkey %q; unlock once with it", name)
 		}
 	}
-	if ev := b.store.PRFEvidence(); !ev.IOS || !ev.MacOS {
+	if ev := b.prfEvidence(); !ev.IOS || !ev.MacOS {
 		return errors.New("require_prf needs successful PRF unlocks on iOS and macOS")
 	}
 	return nil
@@ -502,10 +533,14 @@ func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) e
 		return err
 	}
 	if b.cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
+		// The configured switch waits until every passkey is ready. The
+		// successful PRF unlock stands, so a wrapless passkey can gain and
+		// prove its wrap on a later approval.
 		if err := b.prfTransitionReady(); err != nil {
-			return err
+			b.log(audit.Event{Type: "require-prf", Result: "deferred", Detail: err.Error()})
+			return nil
 		}
-		return b.seal.RequirePRF(b.store.PRFEvidence())
+		return b.seal.RequirePRF(b.prfEvidence())
 	}
 	return nil
 }
@@ -528,20 +563,20 @@ func (b *broker) verifyPRFWrap(pk store.Passkey, prf []byte, platform string, pr
 	return b.recordWrapProof(pk.ID, platform, fingerprint)
 }
 
-// recordWrapProof stores a successful unwrap. The first time a credential's
-// fingerprint becomes durable it gains a wrap in the audit log, whichever
-// attempt published the file.
+// recordWrapProof stores a successful unwrap. Whenever the credential's
+// recorded durable fingerprint changes (first proof, a retry that published
+// the file, a new wrap after a sealed/ reset) it is audited as prf-wrap-add.
 func (b *broker) recordWrapProof(id, platform, fingerprint string) error {
-	first := true
+	changed := true
 	for _, pk := range b.store.Passkeys() {
 		if pk.ID == id {
-			first = !pk.WrapDurable
+			changed = !pk.WrapDurable || pk.VerifiedWrap != fingerprint
 		}
 	}
 	if err := b.store.RecordPRFWrap(id, platform, true, fingerprint); err != nil {
 		return err
 	}
-	if first {
+	if changed {
 		b.log(audit.Event{Type: "prf-wrap-add", Passkey: id, Result: "ok"})
 	}
 	return nil

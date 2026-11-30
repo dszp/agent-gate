@@ -134,50 +134,6 @@ func TestVerificationSeparatesAbsentFromUncheckedAndSharesLookups(t *testing.T) 
 	}
 }
 
-// Codex Important 2 (AP): lookups run without the broker mutex, each with its
-// own timeout inside one request budget; a lock in the meantime refuses the
-// commit.
-func TestVerificationRunsOutsideMutexWithinOneBudget(t *testing.T) {
-	budget, lookup := applyBudget, refLookupTimeout
-	applyBudget, refLookupTimeout = 1500*time.Millisecond, 400*time.Millisecond
-	t.Cleanup(func() { applyBudget, refLookupTimeout = budget, lookup })
-	for _, lockMidway := range []bool{false, true} {
-		f := newFixture(t)
-		key := f.key()
-		putFile(t, f.manifest, fmt.Sprintf(`{"secrets":[%q,%q]}`, testRef, slowRef), 0600)
-		f.scriptOp()
-		ids := f.pendingIDs(testRef, slowRef)
-		begin := f.page("/api/begin", map[string]any{"approve": ids, "arm": "1h"})
-		done := make(chan *httptest.ResponseRecorder, 1)
-		start := time.Now()
-		go func() { done <- f.finish(key, begin, nil) }()
-		waitForFile(t, filepath.Join(f.dir, "slow"))
-		if !f.b.mu.TryLock() {
-			t.Fatal("broker mutex held during a 1Password lookup")
-		}
-		if lockMidway {
-			if err := f.b.lock(grants.All()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		f.b.mu.Unlock()
-		w := <-done
-		if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
-			t.Fatalf("approval took %v; per-lookup timeout not applied", elapsed)
-		}
-		if lockMidway {
-			if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "locked during the approval") || f.b.grants.Armed() {
-				t.Fatalf("lock during verification: %d %s armed=%v", w.Code, w.Body.String(), f.b.grants.Armed())
-			}
-			continue
-		}
-		var r verificationResponse
-		if w.Code != http.StatusConflict || json.Unmarshal(w.Body.Bytes(), &r) != nil || !slices.Equal(r.Unchecked, ids[1:]) || len(r.Failed) != 0 {
-			t.Fatalf("slow lookup: %d %s", w.Code, w.Body.String())
-		}
-	}
-}
-
 func sensitiveRow(t *testing.T, f *fixture, reason string) store.Pending {
 	t.Helper()
 	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "example", Account: "example", Ref: onceRef, Reason: reason, Sensitive: true, VerifiedRef: true})
@@ -214,19 +170,19 @@ func TestStandingApprovalEvidenceNeedsOwnWrapUnwrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.b.mu.Unlock()
-	if err := f.b.apply(standing(sensitiveRow(t, f, "b")), b.pk, prfB, "macos"); err != nil {
+	if err := f.b.apply(time.Now(), standing(sensitiveRow(t, f, "b")), b.pk, prfB, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if f.b.store.PRFEvidence().MacOS || !passkey(f, b.pk.ID).PRFOutput["macos"] || f.b.seal.Unlocked() {
 		t.Fatal("wrapless PRF output counted as macOS evidence")
 	}
-	if err := f.b.apply(standing(sensitiveRow(t, f, "wrong")), a.pk, prfB, "macos"); err != nil {
+	if err := f.b.apply(time.Now(), standing(sensitiveRow(t, f, "wrong")), a.pk, prfB, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if f.b.store.PRFEvidence().MacOS {
 		t.Fatal("PRF output that does not open the wrap counted as evidence")
 	}
-	if err := f.b.apply(standing(sensitiveRow(t, f, "right")), a.pk, prfA, "macos"); err != nil {
+	if err := f.b.apply(time.Now(), standing(sensitiveRow(t, f, "right")), a.pk, prfA, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if !f.b.store.PRFEvidence().MacOS || f.b.seal.Unlocked() {

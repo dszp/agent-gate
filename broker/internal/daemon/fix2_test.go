@@ -143,11 +143,11 @@ func TestUnverifiedLegacyPendingCannotBecomeApproval(t *testing.T) {
 	// Approval verifies the row itself; while 1Password cannot answer, the
 	// legacy row cannot become an approval.
 	putFile(t, f.b.cfg.OpBin, strings.Replace(string(script), "item:*) if", "item:*) exit 1; if", 1), 0700)
-	if err := f.b.apply(p, key.pk, nil, "ios"); err == nil || f.b.store.IsApprovedAccount(row.Project, row.Ref, row.Account) {
+	if err := f.b.apply(time.Now(), p, key.pk, nil, "ios"); err == nil || f.b.store.IsApprovedAccount(row.Project, row.Ref, row.Account) {
 		t.Fatalf("legacy row authorized without being verified: %v", err)
 	}
 	putFile(t, f.b.cfg.OpBin, string(script), 0700)
-	if err := f.b.apply(p, key.pk, nil, "ios"); err != nil || !f.b.store.IsApprovedAccount(row.Project, row.Ref, row.Account) {
+	if err := f.b.apply(time.Now(), p, key.pk, nil, "ios"); err != nil || !f.b.store.IsApprovedAccount(row.Project, row.Ref, row.Account) {
 		t.Fatalf("verified legacy row was not approved: %v", err)
 	}
 	f.arm()
@@ -338,11 +338,11 @@ func TestLegacyWrapFingerprintCannotAuthorizeRemovalUntilDurableRetry(t *testing
 	putFile(t, path, prior, 0600)
 	f.start()
 	remove := approve.Payload{Action: "admin", Admin: "remove-passkey " + a.pk.ID}
-	if err := f.b.apply(remove, b.pk, nil, "ios"); err == nil {
+	if err := f.b.apply(time.Now(), remove, b.pk, nil, "ios"); err == nil {
 		t.Fatal("unproven replacement permitted revocation")
 	}
 	f.approve(b, map[string]any{"arm": "1h"}, second)
-	if err := f.b.apply(remove, b.pk, nil, "ios"); err != nil {
+	if err := f.b.apply(time.Now(), remove, b.pk, nil, "ios"); err != nil {
 		t.Fatalf("durable retry did not permit revocation: %v", err)
 	}
 }

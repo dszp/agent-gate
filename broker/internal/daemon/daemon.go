@@ -61,6 +61,7 @@ type broker struct {
 	openWork           map[*openInvocation]struct{}
 	budgetReservations map[budgetReservation]int
 	webMu              sync.RWMutex
+	decisionMu         sync.Mutex // shared by every origin's page
 	ctx                context.Context
 	mu                 sync.Mutex
 	cfg                *config.Config
@@ -96,10 +97,6 @@ type broker struct {
 	logLimit           rateLimit
 	manifestSlots      chan struct{}
 	notifySlots        chan struct{}
-	// applying counts approvals verifying refs outside b.mu; the seal stays
-	// open for them. lockGen changes on every owner lock.
-	applying int
-	lockGen  uint64
 	// missing caches refs 1Password reported absent, by account and ref.
 	missing map[string]time.Time
 	// discoveryPending explains routing a token enrolment could not finish.
@@ -154,9 +151,10 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		b.log(audit.Event{Type: "wrap-sweep-deferred", Result: "deferred", Detail: "a registered PRF wrap is unproven; orphaned wraps kept"})
 	}
 	if cfg.RequirePRF && !ss.RequirePRFEnabled() {
+		// Not refused: the machine wrap stays until a PRF unlock finds every
+		// passkey ready, so a passkey enrolled meanwhile can still prove one.
 		if err := b.prfTransitionReady(); err != nil {
-			al.Close()
-			return nil, err
+			b.log(audit.Event{Type: "require-prf", Result: "deferred", Detail: err.Error()})
 		}
 	}
 	b.grants = grants.New(clock{}, b.wake)
@@ -266,9 +264,6 @@ func maxTime(a, b time.Time) time.Time {
 }
 
 func (b *broker) lockIdle() {
-	if b.applying > 0 {
-		return
-	}
 	st := b.grants.Snapshot()
 	if st.Arm.IsZero() && st.Open.IsZero() && len(st.Items) == 0 && len(b.onceKeys) == 0 {
 		b.seal.Lock()
@@ -502,7 +497,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 			if err := b.prfTransitionReady(); err != nil {
 				return err
 			}
-			return b.seal.RequirePRF(b.store.PRFEvidence())
+			return b.seal.RequirePRF(b.prfEvidence())
 		}
 		// A marker from an interrupted transition is completed and verified
 		// before this reload can report success.
@@ -515,7 +510,6 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		b.cancelOpenIfChanged()
 		b.clearOnce()
 		b.seal.Lock()
-		b.lockGen++
 		b.writeRoutes = nil
 	}
 	for name, item := range b.items.Items {

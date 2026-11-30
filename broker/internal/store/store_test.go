@@ -185,16 +185,23 @@ func TestRecordPRFEvidence(t *testing.T) {
 	if got := s.PRFEvidence(); got != (seal.PRFEvidence{}) {
 		t.Fatalf("empty evidence = %+v", got)
 	}
+	// A flag without a proven wrap fingerprint never counts (Ruling AT).
 	if err := s.RecordPRF("a", "ios", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.PRFEvidence(); got != (seal.PRFEvidence{}) {
+		t.Fatalf("unbound flag counted: %+v", got)
+	}
+	if err := s.RecordPRFWrap("a", "ios", true, "fp-a"); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.PRFEvidence(); got != (seal.PRFEvidence{IOS: true}) {
 		t.Fatalf("evidence = %+v", got)
 	}
-	if err := s.RecordPRF("b", "macos", true); err != nil {
+	if err := s.RecordPRFWrap("b", "macos", true, "fp-b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordPRF("b", "linux", true); err != nil { // ignored for evidence
+	if err := s.RecordPRFWrap("b", "linux", true, "fp-b"); err != nil { // ignored for evidence
 		t.Fatal(err)
 	}
 	want := seal.PRFEvidence{IOS: true, MacOS: true}

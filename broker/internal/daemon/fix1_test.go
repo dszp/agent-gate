@@ -314,11 +314,11 @@ func TestPRFOnlyRotationAndLatestEvidence(t *testing.T) {
 	}
 	remove := approve.Payload{Action: "admin", Admin: "remove-passkey " + a.pk.ID}
 	f.b.mu.Unlock()
-	if err := f.b.apply(remove, b.pk, nil, "ios"); err == nil {
+	if err := f.b.apply(time.Now(), remove, b.pk, nil, "ios"); err == nil {
 		t.Fatal("removed the only wrapped passkey")
 	}
 	f.approve(b, selection, second)
-	if err := f.b.apply(approve.Payload{Action: "unlock", Unlock: &grants.Unlock{Arm: time.Hour}}, b.pk, nil, "ios"); err == nil {
+	if err := f.b.apply(time.Now(), approve.Payload{Action: "unlock", Unlock: &grants.Unlock{Arm: time.Hour}}, b.pk, nil, "ios"); err == nil {
 		t.Fatal("PRF-only unlock accepted missing PRF")
 	}
 	for _, pk := range f.b.store.Passkeys() {
@@ -348,7 +348,7 @@ func TestPasskeyRemovalWriteFailurePreservesWrap(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	err := f.b.apply(approve.Payload{Action: "admin", Admin: "remove-passkey " + b.pk.ID}, a.pk, nil, "ios")
+	err := f.b.apply(time.Now(), approve.Payload{Action: "admin", Admin: "remove-passkey " + b.pk.ID}, a.pk, nil, "ios")
 	if err == nil || !f.b.hasPasskey(b.pk.ID) || f.b.seal.PRFWrapFingerprint(b.pk.ID) == "" {
 		t.Fatalf("revocation failure lost the credential or wrap: %v", err)
 	}

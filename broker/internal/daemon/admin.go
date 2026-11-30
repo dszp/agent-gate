@@ -466,7 +466,6 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 				if derr := b.discover(ctx, b.cfg, b.items); derr != nil {
 					b.discoveryPending = "pending: vault discovery after enrolling " + req.Args[0] + "/" + req.Args[1] + " failed (" + derr.Error() + "); it runs again at the next unlock"
 					b.grants.Lock(grants.All())
-					b.lockGen++
 					b.cancelOpenIfChanged()
 					b.clearOnce()
 				}
