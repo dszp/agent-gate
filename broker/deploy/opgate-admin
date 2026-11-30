@@ -3,7 +3,7 @@
 # /usr/local/sbin/opgate-admin by install.sh.
 #
 #   opgate-admin --ssh                    forced command for the deploy user (reads $SSH_ORIGINAL_COMMAND)
-#   opgate-admin status
+#   opgate-admin status [--json]          plain lines; --json prints the daemon's raw answer
 #   opgate-admin install <commit>         fetch, build in isolation, approve, install, restart
 #   opgate-admin config opgate|items      new file on stdin; approve the diff, install, reload
 #   opgate-admin restart | reload
@@ -441,14 +441,14 @@ promote() { # source target mode [approved SHA-256]
 
 # ---- verbs ------------------------------------------------------------------
 cmd_status() {
-    [[ $# -eq 0 ]] || deny "status takes no arguments"
+    [[ $# -eq 0 || ( $# -eq 1 && "$1" == --json ) ]] || deny "usage: status [--json]"
     local state installed="none"
     state="$(helper /usr/bin/systemctl is-active opgate || true)"
     trusted_path "$B/installed-commit" file optional
     if [[ -f "$B/installed-commit" ]]; then installed="$(clean <"$B/installed-commit")"; fi
     say "opgate.service: ${state:-unknown}"
     say "installed commit: $installed"
-    if daemon_active; then admin status; fi
+    if daemon_active; then admin status "$@"; fi
 }
 
 cmd_install() {

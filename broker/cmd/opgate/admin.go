@@ -27,6 +27,12 @@ func admin(args []string, stdin io.Reader, stdout, stderr io.Writer, call func(d
 		}
 		return 0
 	}
+	// status prints plain lines; --json keeps the daemon's raw answer.
+	rawStatus := false
+	if args[0] == "status" && slices.Contains(args[1:], "--json") {
+		rawStatus = true
+		args = slices.DeleteFunc(slices.Clone(args), func(s string) bool { return s == "--json" })
+	}
 	req, err := adminRequest(args, stdin)
 	if err != nil {
 		return usageError(stderr, err)
@@ -39,7 +45,14 @@ func admin(args []string, stdin io.Reader, stdout, stderr io.Writer, call func(d
 		}
 		return resp.Code
 	}
-	if _, err = io.WriteString(stdout, resp.Out); err != nil {
+	out := resp.Out
+	if req.Op == "status" && !rawStatus {
+		if out, err = formatStatus(resp.Out); err != nil {
+			fmt.Fprintln(stderr, "opgate:", err)
+			return 70
+		}
+	}
+	if _, err = io.WriteString(stdout, out); err != nil {
 		return 70
 	}
 	return 0

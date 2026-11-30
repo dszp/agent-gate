@@ -696,6 +696,11 @@ test_status() {
     assert_exit "status" "$rc" "0"
     assert_contains "status asks daemon" "$out" "daemon ok"
     assert_not_contains "status needs no grant" "$(stub_log)" "admin request"
+    rc=0; out="$(bash "$ADMIN" status --json </dev/null 2>&1)" || rc=$?
+    assert_exit "status --json" "$rc" "0"
+    assert_contains "status --json reaches the CLI" "$(stub_log)" "opgate admin status --json"
+    rc=0; out="$(bash "$ADMIN" status --bogus </dev/null 2>&1)" || rc=$?
+    assert_exit "status refuses other options" "$rc" "2"
     teardown
 }
 
