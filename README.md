@@ -8,6 +8,21 @@ agent-gate is a set of shell commands that let an AI agent use SSH keys, 1Passwo
 
 ## Requirements
 
+### opgate
+
+opgate has been tested only on AlmaLinux 10.3 (x86_64, systemd, SELinux enforcing). It needs:
+
+- a Linux host with systemd, and a root login that does not come from the account your agents run as;
+- a 1Password account whose plan includes service accounts, and the 1Password CLI on the host;
+- a Tailscale tailnet where you can tag devices and edit the access policy, with MagicDNS and HTTPS certificates turned on;
+- a browser with passkeys on each device you approve from. `require_prf`, which keeps the sealed tokens closed without your passkey, needs a successful PRF unlock from both an iPhone or iPad and a Mac;
+- Bubblewrap, util-linux, the Go toolchain, and unprivileged user namespaces, so opgate can build itself in a sandbox;
+- agents that load the opgate skill, [`broker/skill/opgate.md`](broker/skill/opgate.md) (see [For the agent](#for-the-agent)).
+
+On other distributions, expect trouble with user namespaces (Ubuntu 23.10 and later restrict them through AppArmor), with kernels before 6.2 (no `dev.tty.legacy_tiocsti` setting), and with non-GNU or non-systemd systems. [Requirements in how-it-works.md](docs/how-it-works.md#requirements) has the details.
+
+### Passphrase gates
+
 Bash ≥ 4.4, GNU coreutils (`readlink -f`, `stat`, `shred`, `timeout`), `openssl`, and `ssh`. A systemd user session is optional but recommended — without it, autolock timers can't be scheduled and you should run `lock` by hand (see [`docs/security-model.md`](docs/security-model.md)). Running the tests additionally needs `python3`.
 
 ## Install
@@ -47,6 +62,8 @@ The agent never runs `unlock`. It calls the gated wrappers, which work only whil
 
 If opgate runs on the host, `1p` passes these verbs to it instead, unless the owner set `GATE_1P_OPGATE=off` (see [opgate](#opgate)).
 
+With opgate, give every agent the opgate skill, [`broker/skill/opgate.md`](broker/skill/opgate.md). It lists the commands, tells the agent to give a reason with each request and to use ID-only refs and project manifests, and says what each refusal (`not_approved`, `locked`, `no_reason` and the rest) means and whether to wait, retry or ask you. Without it, an agent has no way to act on those refusals. For Claude Code, link it as `~/.claude/skills/opgate/SKILL.md`; for other agents, add its contents to their instructions.
+
 If a gate isn't unlocked, the wrapper refuses and names who to ask:
 
 ```
@@ -56,6 +73,8 @@ LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
 ## opgate
 
 opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user, `opgate`. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains the ones it manages. Agents ask it over a Unix socket for one secret value, one SSH signature or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet name, and opgate logs every decision. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
+
+opgate was inspired by [sesam](https://github.com/inlet/sesam), which gives coding agents only the 1Password entries approved for their project, asks for a reason with every request and logs each one. opgate uses none of sesam's code.
 
 ### Which path applies
 

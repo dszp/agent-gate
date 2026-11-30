@@ -4,6 +4,36 @@ opgate lets an AI coding agent use 1Password secrets and SSH keys without ever h
 
 The screenshots on this page come from the real approval page running against made-up data. Every account, vault, item, project and ID in them is fictional.
 
+## Requirements
+
+Check these before you set opgate up. opgate has been tested on one host only: AlmaLinux 10.3 on x86_64, with kernel 6.12, systemd 257, Bubblewrap 0.10, SELinux enforcing, and 1Password CLI 2.42.0.
+
+You need all of the following:
+
+- **A Linux host with systemd**, where your agents run under your own Unix user. You need root on it, and a root login that does not come from your account: the VM console, or SSH as root from another machine.
+- **A 1Password account** where you can create vaults and service accounts. Your 1Password plan must include service accounts. Each account opgate serves needs up to three service accounts, one per vault set. The host needs the 1Password CLI, `op`, at `/usr/bin/op`, or at the path you set with `op_bin`.
+- **A Tailscale tailnet** where you can tag devices and edit the access policy, with MagicDNS and HTTPS certificates turned on. opgate joins the tailnet as its own device, with Tailscale built in, so the host doesn't need `tailscaled` for the page. Every device you approve from must be on the tailnet.
+- **A browser with passkeys** on each device you approve from.
+- **Build tools for the installer:** Bubblewrap and util-linux (`bwrap`, `setpriv`, `unshare` and `findmnt` in `/usr/bin`), the Go toolchain version named in `broker/go.mod` at `/usr/local/go`, and unprivileged user namespaces turned on. opgate builds itself from source in a Bubblewrap sandbox.
+- **An agent that can load the opgate skill**, or take its contents as instructions. See [The agent skill](#the-agent-skill).
+- **Optionally, a Pushover account** for notifications when the page is closed.
+
+### Passkey PRF needs an iPhone or iPad and a Mac
+
+`require_prf` makes the sealed store open only with your passkey, so root or a copy of the VM can't decrypt the tokens. opgate accepts `require_prf = true` only after a passkey has unlocked with PRF from both iOS and macOS. Approvals have been tested with 1Password passkeys in Safari on iOS (in a tab and as a Home Screen app) and on macOS, and in a Chromium browser on macOS.
+
+If you approve only from Windows, Android or Linux, opgate runs, but you can't turn on `require_prf`. A machine key on the host then stays able to open the sealed store.
+
+### Other distributions
+
+opgate hasn't been tested on any other distribution. Expect these differences:
+
+- **Ubuntu 23.10 and later** block unprivileged user namespaces through AppArmor by default. The installer's Bubblewrap check then fails. Allow Bubblewrap with an AppArmor profile, or change `kernel.apparmor_restrict_unprivileged_userns`.
+- **Kernels before 6.2** have no `dev.tty.legacy_tiocsti` setting. This includes Debian 12 and the Ubuntu 22.04 release kernel. Without it, a process running as your user can type into your terminal, and the [root prerequisite](security-model.md#the-root-prerequisite) can't be met that way.
+- **Other paths and tools:** the installer calls fixed paths such as `/usr/bin/bwrap`, `/usr/sbin/useradd` and `/usr/bin/getent`, and needs GNU coreutils. Distributions that place these elsewhere, or use BusyBox or a non-systemd init (Alpine, for example), need changes to the scripts.
+- **Sandbox settings:** `opgate.service` sets strict systemd sandbox options, including `MemoryDenyWriteExecute`. If `op` fails under them, [the deploy guide](../broker/deploy/README.md) says which line to remove.
+- **SELinux and AppArmor** policies other than AlmaLinux's default targeted policy are untested, as are ARM64 hosts and WSL.
+
 ## What opgate does
 
 opgate is a small daemon that runs on the same host as your agents, under its own Unix user, `opgate`. It holds the 1Password service-account tokens and the SSH private keys. No file that your agents' Unix user can read contains them.
@@ -48,6 +78,19 @@ A project is a directory with a manifest, `.agents/vault.json`, that lists the r
 Refs in a manifest use 1Password IDs, so a committed manifest names no account, vault or item. The first time a project asks for a ref, opgate refuses and queues a request for you. You approve each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, without asking again.
 
 Every agent on the host runs as the same Unix user, so any agent can claim to be any project. Approve a ref for a project only if you would let every agent on the host read it while the daily arm is on.
+
+### The agent skill
+
+Your agents need to know how to work with opgate, and they learn it from [`broker/skill/opgate.md`](../broker/skill/opgate.md). Without it, an agent sees a refusal such as `not_approved` or `locked` and has no way to tell whether to wait, retry or ask you. The skill tells the agent:
+
+- which `opgate` and `1p` commands exist, and which work only under open access
+- to pass a reason with each request, so the page shows you why it asked
+- how to write ID-only refs and a project's `.agents/vault.json` manifest
+- when to wait for your approval, and what to tell you while it waits
+- what each failure word means and what to do about it
+- when to suggest moving a settled project's secrets into the `project` vault
+
+The file is a Claude Code skill. For Claude Code, link it as `~/.claude/skills/opgate/SKILL.md`, so it stays current when you update the checkout. For another agent, add its contents to that agent's instructions.
 
 ## The pieces
 
@@ -210,7 +253,6 @@ You set opgate up once per host, as root, from a login that does not come from y
 7. Turn on `require_prf`, so the sealed store opens only with a passkey.
 8. Connect your own account: log in again so you're in the `opgate-clients` group, and point SSH at any SSH groups you use.
 9. Set up projects: the agent writes each project's `.agents/vault.json` manifest, and you approve its refs once.
-
-After that, give your agents [`broker/skill/opgate.md`](../broker/skill/opgate.md). It tells them how to write ID-only refs, when to give a reason, when to wait for an approval and what each failure word means.
+10. Give your agents the opgate skill, [`broker/skill/opgate.md`](../broker/skill/opgate.md), as described in [The agent skill](#the-agent-skill).
 
 Before you point opgate at an agent you don't fully trust, read [`docs/security-model.md`](security-model.md). It covers what opgate protects, what it needs from the host, and what it can't stop.
