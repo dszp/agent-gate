@@ -51,6 +51,7 @@ gate_conf_load() {
     GATE_PASSPHRASE="$(gate_legacy_env GATE_PASSPHRASE CLAUDE_1P_PASSPHRASE)" || true
     : "${GATE_SSH_KEY:=$HOME/.ssh/agent-gate}"
     : "${GATE_SSH_SOCK:=$HOME/.ssh/agent-gate.sock}"
+    : "${GATE_SSH_OPGATE_GROUP:=}"
     : "${GATE_OP_BIN:=op}"
     : "${GATE_DEFAULT_TIMEOUT:=30m}"
     : "${GATE_OP_READ_TIMEOUT:=45s}"
@@ -86,6 +87,7 @@ gate_conf_load() {
 #   GATE_OPGATE        present | unreachable | absent
 #   GATE_OPGATE_SOCK   the socket to hand the client
 #   GATE_OPGATE_CLIENT the installed client to exec (never a PATH lookup)
+#   GATE_OPGATE_CONF   opgate's config file, read only for the page URL
 # "unreachable": opgate is installed (its runtime directory exists, which systemd
 # removes when opgate stops), but no usable socket was found.
 _GATE_OPGATE_DONE=""
@@ -96,8 +98,9 @@ _gate_opgate_ok() { # <socket> <owner>
 }
 gate_opgate_classify() {
     [[ -n "$_GATE_OPGATE_DONE" ]] && return 0
-    local dir=/run/opgate owner=opgate client=/usr/local/bin/opgate # production; tests rewrite this line
+    local dir=/run/opgate owner=opgate client=/usr/local/bin/opgate conf=/etc/opgate/opgate.toml # production; tests rewrite this line
     local prod="$dir/opgate.sock" want="${OPGATE_SOCKET:-}"
+    _GATE_OPGATE_DIR="$dir"; _GATE_OPGATE_OWNER="$owner"; GATE_OPGATE_CONF="$conf"
     # Only an absolute filesystem path: the Go client reads "@name" as an
     # abstract socket, and a relative path depends on the working directory.
     [[ "$want" == /* ]] || want=""
@@ -116,6 +119,35 @@ gate_opgate_classify() {
     _GATE_OPGATE_DONE=1
 }
 gate_opgate_present() { gate_opgate_classify; [[ "$GATE_OPGATE" == present ]]; }
+
+# The opgate page origin, from the first `origin = "https://..."` line of opgate's
+# config (world-readable). It ends up in messages the owner may click, so anything
+# beyond scheme, host and optional port is refused: print nothing rather than a
+# URL with a path, credentials or quotes in it. Bash builtins only.
+gate_opgate_page_url() {
+    gate_opgate_classify
+    local line url="" re='^[[:space:]]*origin[[:space:]]*=[[:space:]]*"(https://[^"]*)"[[:space:]]*(#.*)?$'
+    [[ -r "$GATE_OPGATE_CONF" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ $re ]] && { url="${BASH_REMATCH[1]}"; break; }
+    done < "$GATE_OPGATE_CONF"
+    [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && printf '%s' "$url"
+    return 0
+}
+gate_opgate_page_suffix() { # -> " Page: <url>", or nothing when the URL is unknown
+    local url; url="$(gate_opgate_page_url)"
+    [[ -n "$url" ]] && printf ' Page: %s' "$url"
+    return 0
+}
+
+# An opgate SSH group's agent socket. It must pass the same owner check as the
+# broker socket, and the broker itself must be present. Prints the path either way.
+gate_opgate_ssh_sock() { # <group> -> socket path; rc 0 usable | 1 not
+    gate_opgate_classify
+    local sock="$_GATE_OPGATE_DIR/ssh-$1.sock"
+    printf '%s' "$sock"
+    [[ "$GATE_OPGATE" == present ]] && _gate_opgate_ok "$sock" "$_GATE_OPGATE_OWNER"
+}
 gate_opgate_warn() { # one stderr line before falling back to the old gate
     gate_opgate_classify
     [[ "$GATE_OPGATE" == unreachable ]] || return 0
@@ -353,7 +385,7 @@ sa_status() { "$(sa_bin)" status 2>/dev/null; }
 # Under opgate, unlocking happens on its page; this is not a failure of the gate.
 sa_unlock() { # <name> [profile] [timeout]
     if gate_opgate_present; then
-        echo "$1: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token."
+        echo "$1: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token.$(gate_opgate_page_suffix)"
         return 0
     fi
     shift; "$(sa_bin)" unlock "$@"
@@ -361,6 +393,8 @@ sa_unlock() { # <name> [profile] [timeout]
 # Still scrub any old-gate token left in tmpfs, then point to where opgate locks.
 sa_lock() { # <name>
     "$(sa_bin)" lock
-    gate_opgate_present && echo "$1: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock"
+    # The command ends the sentence, so a page URL needs its own full stop first.
+    local sfx; gate_opgate_present && sfx="$(gate_opgate_page_suffix)" \
+        && echo "$1: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock${sfx:+.$sfx}"
     return 0
 }

@@ -318,7 +318,7 @@ if [[ "$GATE_OPGATE" == present ]]; then
     # rest (subcommands, vaults, approvals), so 1p does not second-guess it.
     case "$cmd" in
         read|inject|whoami|item|document|environment) via_opgate "$cmd" "$@";;
-        unlock)         die "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page.";;
+        unlock)         die "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page.$(gate_opgate_page_suffix)";;
         enroll)         die "1p: opgate holds the service-account tokens. Enrol a token as root: opgate-admin enroll-token <account> <set>";;
         internal-token) die "1p: opgate never hands out the service-account token. Read the secret you need instead: opgate read op://<vault>/<item>/<field>";;
     esac

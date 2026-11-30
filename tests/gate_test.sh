@@ -486,6 +486,135 @@ test_dispatcher_opgate_unreachable_falls_back() {
     teardown
 }
 
+# ---- opgate page URL and SSH groups -------------------------------------------
+_bind_sock() { python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
+_page_conf() { printf '[server]\nlisten = "127.0.0.1:8443"\n\n[[origin]]\n  origin = "https://opgate.example.test"\n' > "$OPGATE_TEST_CONF"; }
+
+test_opgate_page_url() {
+    setup
+    out="$(run_lib 'gate_opgate_page_url')"
+    assert_eq "page url: no config" "$out" ""
+    _page_conf
+    out="$(run_lib 'gate_opgate_page_url')"
+    assert_eq "page url: from [[origin]]" "$out" "https://opgate.example.test"
+    printf 'origin = "https://a.example.test:8443/"\norigin = "https://b.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: first line, port and slash" "$(run_lib 'gate_opgate_page_url')" "https://a.example.test:8443/"
+    local bad
+    for bad in 'http://a.example.test' 'https://a.example.test/path' 'https://a.example.test/\"; rm -rf ~; \"' \
+               'https://user@a.example.test' 'https://a.example.test:port' 'https://' 'https://a b.test'; do
+        printf 'origin = "%s"\n' "$bad" > "$OPGATE_TEST_CONF"
+        assert_eq "page url: rejects $bad" "$(run_lib 'gate_opgate_page_url')" ""
+    done
+    printf 'origin = https://a.example.test\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: unquoted ignored" "$(run_lib 'gate_opgate_page_url')" ""
+    printf '# origin = "https://c.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: comment ignored" "$(run_lib 'gate_opgate_page_url')" ""
+    teardown
+}
+
+test_opgate_messages_carry_page_url() {
+    _disp_setup
+    _with_opgate; _page_conf
+    out="$(unlock 1p 2>&1 </dev/null)"
+    assert_eq "page url: unlock 1p" "$out" "1p: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token. Page: https://opgate.example.test"
+    out="$(lock 1p 2>&1)"
+    assert_contains "page url: lock 1p" "$out" "1p: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock. Page: https://opgate.example.test"
+    out="$(bash "$REPO/bin/1p" unlock 2>&1 </dev/null)"
+    assert_eq "page url: 1p unlock" "$out" "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page. Page: https://opgate.example.test"
+    printf 'origin = "http://opgate.example.test"\n' > "$OPGATE_TEST_CONF"
+    out="$(unlock 1p 2>&1 </dev/null)"
+    assert_eq "page url: invalid origin leaves text" "$out" "1p: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token."
+    out="$(lock 1p 2>&1)"
+    assert_not_contains "page url: invalid origin lock" "$out" "Page:"
+    teardown
+}
+
+_opgate_ssh_setup() { # <group> — old agent empty, key + .pub on disk, group configured
+    _agent_setup
+    stub ssh-add 'exit 1'
+    stub ssh 'echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$XDG_RUNTIME_DIR/ssh.env"; exit 0'
+    mkdir -p "$HOME/.ssh"; : > "$HOME/.ssh/agent-gate"; : > "$HOME/.ssh/agent-gate.pub"
+    printf 'GATE_OWNER=Alice\nGATE_SSH_OPGATE_GROUP=%s\n' "$1" > "$XDG_CONFIG_HOME/agent-gate/config"
+}
+
+test_gate_ssh_opgate_group() {
+    _opgate_ssh_setup grp.1
+    _with_opgate; _bind_sock "$OPGATE_TEST_DIR/ssh-grp.1.sock"
+    local gs="$OPGATE_TEST_DIR/ssh-grp.1.sock"
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh: rc" "$rc" "0"
+    assert_eq "opgate ssh: no output" "$out" ""
+    assert_contains "opgate ssh: argv" "$(stub_log)" "ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -i $HOME/.ssh/agent-gate.pub -o IdentityAgent=$gs -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 root@host uptime"
+    assert_eq "opgate ssh: SSH_AUTH_SOCK" "$(cat "$XDG_RUNTIME_DIR/ssh.env")" "SSH_AUTH_SOCK=$gs"
+    assert_not_contains "opgate ssh: old agent not consulted" "$(stub_log)" "ssh-add"
+    rm -f "$HOME/.ssh/agent-gate.pub"
+    bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1
+    assert_contains "opgate ssh: no .pub -> private key path" "$(grep '^ssh ' "$XDG_RUNTIME_DIR/stub.log" | tail -1)" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$gs"
+    # ssh's own exit code passes through; 255 adds the unlock hint
+    stub ssh 'exit 3'
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh: rc passes through" "$rc" "3"
+    assert_eq "opgate ssh: no hint on other rc" "$out" ""
+    stub ssh 'echo "Permission denied (publickey)." >&2; exit 255'
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh: 255 rc" "$rc" "255"
+    assert_eq "opgate ssh: 255 hint" "$out" $'Permission denied (publickey).\ngate-ssh: if the key was refused, unlock grp.1 on the opgate page'
+    _page_conf
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh: 255 rc with page" "$rc" "255"
+    assert_contains "opgate ssh: 255 hint with page" "$out" "gate-ssh: if the key was refused, unlock grp.1 on the opgate page: https://opgate.example.test"
+    teardown
+}
+
+test_gate_ssh_opgate_group_unusable() {
+    _opgate_ssh_setup grp1
+    local gs="$OPGATE_TEST_DIR/ssh-grp1.sock" lockmsg="LOCKED — no key loaded. Ask Alice to run: unlock ssh [timeout]"
+    # opgate absent altogether
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh absent: old path rc" "$rc" "1"
+    assert_eq "opgate ssh absent: names socket, then old path" "$out" "gate-ssh: no usable opgate SSH socket at $gs; using the old gate"$'\n'"$lockmsg"
+    # broker present, group socket missing
+    _with_opgate
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh missing sock: rc" "$rc" "1"
+    assert_eq "opgate ssh missing sock: msg" "$out" "gate-ssh: no usable opgate SSH socket at $gs; using the old gate"$'\n'"$lockmsg"
+    # group socket is a plain file
+    : > "$gs"
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh non-socket: rc" "$rc" "1"
+    assert_contains "opgate ssh non-socket: msg" "$out" "no usable opgate SSH socket at $gs"
+    # group socket fine, broker socket gone: opgate is not present, so not used
+    rm -f "$gs" "$OPGATE_TEST_DIR/opgate.sock"; _bind_sock "$gs"
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh broker gone: rc" "$rc" "1"
+    assert_contains "opgate ssh broker gone: old path" "$out" "$lockmsg"
+    # old path still works once the old agent holds the key
+    stub ssh-add 'exit 0'
+    bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1; assert_exit "opgate ssh fallback unlocked rc" "$?" "0"
+    assert_contains "opgate ssh fallback argv" "$(stub_log)" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$HOME/.ssh/agent-gate.sock"
+    teardown
+}
+
+test_gate_ssh_opgate_group_invalid() {
+    local bad
+    for bad in '../x' '-x' '.x' 'a/b' 'a b' "$(printf 'a%.0s' {1..65})"; do
+        _opgate_ssh_setup x
+        printf 'GATE_OWNER=Alice\nGATE_SSH_OPGATE_GROUP=%q\n' "$bad" > "$XDG_CONFIG_HOME/agent-gate/config"
+        _with_opgate
+        out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+        assert_exit "invalid group '$bad' rc" "$rc" "1"
+        assert_eq "invalid group '$bad' lines" "$(wc -l <<<"$out")" "2"
+        assert_contains "invalid group '$bad' warns" "$(head -1 <<<"$out")" "gate-ssh: ignoring GATE_SSH_OPGATE_GROUP"
+        assert_eq "invalid group '$bad' old path" "$(tail -1 <<<"$out")" "LOCKED — no key loaded. Ask Alice to run: unlock ssh [timeout]"
+        teardown
+    done
+    # 64 characters is the longest valid name
+    _opgate_ssh_setup "$(printf 'a%.0s' {1..64})"; _with_opgate
+    _bind_sock "$OPGATE_TEST_DIR/ssh-$(printf 'a%.0s' {1..64}).sock"
+    bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1; assert_exit "64-char group rc" "$?" "0"
+    teardown
+}
+
 test_install_seeds_and_never_overwrites() {
     setup
     mkdir -p "$HOME/.local/bin"
@@ -513,5 +642,7 @@ test_agent_unlock_starts_agent_when_absent; test_agent_unlock_missing_key; test_
 test_gate_ssh_locked_and_unlocked; test_gate_ssh_missing_key_or_sock
 test_dispatcher_status_rows; test_dispatcher_bare_never_unlocks; test_dispatcher_unlock_all_order; test_dispatcher_all_prompts_back_to_back; test_dispatcher_unlock_all_subset; test_dispatcher_unlock_all_unknown_name; test_dispatcher_lock_all_and_enroll
 test_dispatcher_opgate_sa_gate; test_dispatcher_opgate_unreachable_falls_back
+test_opgate_page_url; test_opgate_messages_carry_page_url
+test_gate_ssh_opgate_group; test_gate_ssh_opgate_group_unusable; test_gate_ssh_opgate_group_invalid
 test_install_seeds_and_never_overwrites
 report

@@ -5,6 +5,9 @@
 #GATE_SSH_KEY=~/.ssh/agent-gate
 # The dedicated ssh-agent socket. Only gate-ssh uses it.
 #GATE_SSH_SOCK=~/.ssh/agent-gate.sock
+# An opgate SSH group for gate-ssh. When opgate serves this group's socket, gate-ssh
+# uses it instead of the socket above; otherwise it uses the old gate. Empty = never.
+#GATE_SSH_OPGATE_GROUP=
 # The real 1Password CLI. Set an absolute path if `op` on PATH is a wrapper.
 # A secret gate can read its ref through a different binary with op= on the gate.
 #GATE_OP_BIN=op
