@@ -437,21 +437,29 @@ Removing an item locks it.
     summary collapses to a one-line count and is open by default when it
     holds anything sensitive or an admin request. Begin is not an approval;
     the page renews the challenge 20 seconds before it expires while the
-    page is visible and discards it on any change. `/api/begin` allows 60
-    calls a minute.
+    page is visible and discards it on any change, on expiry, and when the
+    event stream reconnects (a reload replaces the challenge table).
+    `/api/begin` allows 60 calls a minute for the selection, with a
+    separate budget for revoke and passkey changes, and returns the
+    challenge's remaining seconds (`ttl`) so the page does not rely on its
+    own clock.
   - Approve, or Return when no text field, button or link has focus, calls
     the passkey prompt directly with that challenge, so Safari keeps the
     user gesture. Approve stays disabled until the summary shown matches the
     current selection.
-  - Settle guard: a summary must be on screen for `approve_settle` (default
-    2 s, 1–5 s) before Approve or Return can sign it. When lines are added
-    to what the bar showed (a request pushed in, or a replaced summary), the
-    new lines are marked "New", the summary opens, the wait restarts, and
-    a pushed-in request adds the note "New request added — review before
-    approving." Removing lines (unticking) does not restart the wait, and
-    Deny is never held.
-  - "Deny selected" denies the ticked pending requests. It and "Deny all"
-    ask `window.confirm("Deny N request(s) from …?")` before calling
+  - Settle guard: a summary must be in front of the owner for
+    `approve_settle` (default 2 s, 1–5 s) before Approve or Return can sign
+    it. Any line that is new or changed in any displayed field, a change
+    to a ticked request's card (reason, title, ref), or a request pushed
+    in restarts the wait; new lines are marked "New", the summary opens,
+    and a pushed-in request adds the note "New request added — review
+    before approving." Time behind a passkey prompt, a confirm dialog or a
+    hidden tab does not count: the full wait starts again when the bar is
+    back in view. Removing lines (unticking) does not restart the wait,
+    and Deny is never held.
+  - "Deny selected" denies the ticked pending requests, sent in batches of
+    50 after one confirmation. It and "Deny all" ask
+    `window.confirm("Deny N request(s) from …?")` before calling
     `/api/deny`.
   - Revoke and passkey add or remove show their own summary in the same bar
     with Cancel, under the same settle guard.
@@ -459,7 +467,8 @@ Removing an item locks it.
   The page learns of changes from `GET /api/events`, a server-sent event
   stream behind the same node check as `/api/state`. It carries only a
   "changed" ping (and a comment every 25 seconds); the page then reads
-  `/api/state`. At most 8 streams are open, 2 per node; a reload ends them
+  `/api/state`. At most 8 streams are open, 2 per node (a third from the
+  same node replaces that node's oldest); a reload ends them
   so pages reconnect under the new `allowed_nodes`, and a stream checked by
   a page that a reload replaced is refused. The 30-second poll stays as a
   fallback. The page does not redraw while a passkey prompt is open or a
@@ -724,7 +733,11 @@ earlier section disagree, this section wins.
    cooldown (`deny_cooldown`, owner chose 3–5 minutes; default 5m) per (project, ref) during which requests are refused without
    notifying. Reasons are limited to 300 characters and shown escaped. On
    the page every pending request is pre-ticked, including requests that
-   arrive while the page is open (owner decision, 2026-11-30); the owner
+   arrive while the page is open (owner decision, 2026-11-30). An admin
+   request is approved on its own, so while any admin request is pending
+   only the newest admin request is pre-ticked and agent requests wait
+   unticked until no admin request is left (controller ruling,
+   2026-11-30); "Tick all" follows the same rule. The owner
    unticks what they do not want, one by one or with an "Untick all"
    control in the Pending header (for a visit that is only an unlock). Unlocks (arm, open access, items, SSH
    groups) are never pre-ticked, by the page or by a URL. A sticky bar at

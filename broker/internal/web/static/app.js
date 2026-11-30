@@ -97,11 +97,14 @@ const when = (iso) => (iso ? new Date(iso).toLocaleString([], { month: 'short', 
 
 // --- selection model (survives refreshes) ---
 // Every pending request is ticked unless the owner unticked it in this page
-// session; unlocks are never ticked for the owner.
+// session; unlocks are never ticked for the owner. An admin request is
+// approved on its own, so while one is pending only the newest admin request
+// is ticked and agent requests wait unticked until no admin request is left.
 const linkID = location.pathname.startsWith('/r/') ? decodeURIComponent(location.pathname.slice(3)) : '';
 const historyView = location.pathname === '/activity';
 let S = null;          // last /api/state
 const unticked = new Set(); // pending IDs the owner unticked
+const autoTicked = new Set(); // pending IDs the page ticked (not the owner)
 const sel = {
   approve: new Set(),
   arm: { on: false, dur: null },
@@ -112,19 +115,37 @@ const sel = {
 
 const approvable = () => (S ? S.pending.filter((p) => !p.truncated) : []);
 
-// syncPending ticks new requests and forgets ones that are gone.
+// autoTick is what the page ticks by itself: the newest admin request while
+// any is pending, otherwise every request.
+function autoTick() {
+  const rows = approvable();
+  const admins = rows.filter((p) => p.admin);
+  if (!admins.length) return new Set(rows.map((p) => p.id));
+  const newest = admins.reduce((a, b) => (b.first > a.first ? b : a));
+  return new Set([newest.id]);
+}
+
+// syncPending ticks new requests, drops page ticks the admin rule no longer
+// allows, and forgets requests that are gone. The owner's own ticks and
+// unticks stand.
 function syncPending() {
   const live = new Set(approvable().map((p) => p.id));
-  for (const id of sel.approve) if (!live.has(id)) sel.approve.delete(id);
-  for (const id of unticked) if (!live.has(id)) unticked.delete(id);
-  for (const id of live) {
+  for (const set of [sel.approve, unticked, autoTicked]) for (const id of set) if (!live.has(id)) set.delete(id);
+  const want = autoTick();
+  for (const id of autoTicked) {
+    if (!want.has(id)) { autoTicked.delete(id); sel.approve.delete(id); }
+  }
+  for (const id of want) {
     if (unticked.has(id) || sel.approve.has(id)) continue;
     sel.approve.add(id);
+    autoTicked.add(id);
     pushedIn = true;
   }
 }
 
+// tick records the owner's own choice for one request.
 function tick(id, on) {
+  autoTicked.delete(id);
   if (on) { unticked.delete(id); sel.approve.add(id); } else { unticked.add(id); sel.approve.delete(id); }
 }
 
@@ -200,8 +221,10 @@ function renderPending() {
   if (ids.some((id) => sel.approve.has(id))) {
     controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) tick(id, false); render(); } }, 'Untick all'));
   }
-  if (ids.some((id) => !sel.approve.has(id))) {
-    controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) tick(id, true); render(); } }, 'Tick all'));
+  // Tick all returns the listed requests to the page's own rule (which,
+  // while an admin request is pending, ticks only the newest admin request).
+  if (ids.some((id) => unticked.has(id))) {
+    controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) unticked.delete(id); syncPending(); render(); } }, 'Tick all'));
   }
   // One "Deny all" per project with more than one row.
   const byProject = new Map();
@@ -383,35 +406,63 @@ let barAction = null;      // { begin, okText }: a one-off approval (revoke, pas
 let barShownKey = '';
 let passkeyOperations = 0;
 
-// Settle guard: a payload must have been on screen for settleMs() before
-// Approve or Return can sign it. Lines added to what the bar showed (a
-// request pushed in, or a replaced summary) are marked new and restart the
-// wait; removing lines (unticks) does not.
+// Settle guard: a payload must have been in front of the owner for
+// settleMs() before Approve or Return can sign it. Any line that is new or
+// changed in any displayed field, and any request pushed in, restarts the
+// wait and is marked New; removing lines (unticks) does not. Time behind a
+// passkey prompt, a confirm dialog or a hidden tab does not count: the full
+// wait starts again when the bar is in view and usable.
 // approve_settle in opgate.toml (1-5 s); 2 s until the state has loaded.
 const settleMs = () => S?.approveSettleMs || 2000;
 let pushedIn = false;          // syncPending ticked a request that just arrived
-let shownLineKeys = new Set(); // lines of the payload last shown in the bar
+let shownLineKeys = [];        // line keys (a multiset) of the payload last shown
+let shownSource = '';          // 'selection' or 'action'
 let newLineKeys = new Set();
 let shownSince = 0;
 let settleTimer = null;
 let settleNote = '';
 
-const lineKey = (l) => JSON.stringify([l.kind, l.sensitive, l.project, l.ref, l.account, l.operation, l.credential, l.spki, l.admin]);
-const settled = () => Date.now() - shownSince >= settleMs();
+// Every field of a line, so any change to what is displayed counts.
+const lineKey = (l) => JSON.stringify(l);
+const usable = () => !document.hidden && !passkeyOperations;
+const settled = () => usable() && Date.now() - shownSince >= settleMs();
 
-// noteShown records what the bar now shows and reports whether lines were added.
-function noteShown(lines) {
-  const keys = lines.map(lineKey);
-  const added = keys.filter((k) => !shownLineKeys.has(k));
-  const first = shownLineKeys.size === 0;
-  shownLineKeys = new Set(keys);
-  if (!added.length) return false;
-  newLineKeys = first ? new Set() : new Set(added);
-  settleNote = !first && pushedIn ? 'New request added — review before approving.' : '';
-  pushedIn = false;
+// restartSettle starts the full wait now.
+function restartSettle() {
   shownSince = Date.now();
   clearTimeout(settleTimer);
   settleTimer = setTimeout(renderBar, settleMs() + 50);
+}
+
+// added lists keys in next beyond their count in prev (multisets).
+function addedKeys(prev, next) {
+  const count = new Map();
+  for (const k of prev) count.set(k, (count.get(k) || 0) + 1);
+  return next.filter((k) => {
+    const n = count.get(k) || 0;
+    if (n) count.set(k, n - 1);
+    return !n;
+  });
+}
+
+// noteShown records what the bar now shows (lines plus the ticked requests'
+// own fields, such as the reason) and reports whether something was added.
+function noteShown(lines, source) {
+  // Displayed fields only: a re-request bumping count or time must not hold
+  // Approve off indefinitely.
+  const rowKey = (p) => 'row:' + JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin]);
+  const rows = source === 'selection' ? approvable().filter((p) => sel.approve.has(p.id)).map(rowKey) : [];
+  const keys = [...lines.map(lineKey), ...rows];
+  const first = source !== shownSource || !shownLineKeys.length;
+  const added = first ? keys : addedKeys(shownLineKeys, keys);
+  const pushed = pushedIn;
+  pushedIn = false;
+  shownLineKeys = keys;
+  shownSource = source;
+  if (!added.length && !pushed) return false;
+  newLineKeys = first ? new Set() : new Set(added);
+  settleNote = !first && pushed ? 'New request added — review before approving.' : '';
+  restartSettle();
   return !first;
 }
 
@@ -426,7 +477,7 @@ function discardPrepared() {
 
 function selectionChanged() {
   const key = selectionKey();
-  if ((prepared && prepared.key === key) || preparingKey === key) { renderBar(); return; }
+  if ((prepared && prepared.key === key && live(prepared.begin)) || preparingKey === key) { renderBar(); return; }
   discardPrepared();
   barMsg = '';
   if (key !== '{}') beginTimer = setTimeout(prepare, BEGIN_DEBOUNCE);
@@ -446,13 +497,14 @@ async function prepare() {
   try {
     const b = await api('/api/begin', s, ctl.signal);
     if (preparing !== ctl) return;
-    prepared = { key, begin: b };
+    prepared = { key, begin: stampExpiry(b) };
     barMsg = '';
     clearTimeout(renewTimer);
-    renewTimer = setTimeout(renew, Math.max(1000, new Date(b.expires) - Date.now() - RENEW_EARLY));
+    renewTimer = setTimeout(renew, Math.max(1000, b.expiresAt - Date.now() - RENEW_EARLY));
   } catch (e) {
     if (preparing !== ctl) return;
-    prepared = null;
+    // A failed renewal leaves a challenge that is still valid in place.
+    if (!(prepared && prepared.key === key && live(prepared.begin))) prepared = null;
     barMsg = e.message || String(e);
     // A refused selection waits for the owner to change it; a busy or
     // unreachable server is asked again.
@@ -471,9 +523,19 @@ function renew() {
   prepare();
 }
 
+// stampExpiry records when b's challenge expires on this device's clock,
+// from the server's remaining seconds, and redraws the bar then.
+function stampExpiry(b) {
+  b.expiresAt = Date.now() + (Number.isFinite(b.ttl) ? b.ttl * 1000 : new Date(b.expires) - Date.now());
+  setTimeout(() => { renderBar(); if (!barAction) selectionChanged(); }, Math.max(0, b.expiresAt - Date.now() - 2000));
+  return b;
+}
+// A challenge within 2 s of expiry is not offered: the prompt itself takes time.
+const live = (b) => Date.now() < b.expiresAt - 2000;
+
 function shownApproval() {
-  if (barAction) return { key: 'action:' + barAction.begin.challenge, begin: barAction.begin };
-  return prepared && prepared.key === selectionKey() ? prepared : null;
+  if (barAction) return live(barAction.begin) ? { key: 'action:' + barAction.begin.challenge, begin: barAction.begin } : null;
+  return prepared && prepared.key === selectionKey() && live(prepared.begin) ? prepared : null;
 }
 
 // Signed admin fields, labelled; the diff and diff stat keep their lines.
@@ -522,7 +584,7 @@ function renderBar() {
   const ticked = approvable().filter((p) => sel.approve.has(p.id)).length;
   const selected = selectionKey() !== '{}';
   bar.hidden = !barAction && !selected;
-  if (bar.hidden) { barShownKey = ''; shownLineKeys = new Set(); newLineKeys = new Set(); return; }
+  if (bar.hidden) { barShownKey = ''; shownLineKeys = []; shownSource = ''; newLineKeys = new Set(); return; }
 
   const list = $('bar-list');
   list.replaceChildren();
@@ -530,7 +592,7 @@ function renderBar() {
   details.hidden = !shown;
   if (shown) {
     const lines = shown.begin.summary;
-    const added = noteShown(lines);
+    const added = noteShown(lines, barAction ? 'action' : 'selection');
     renderSummary(list, lines, (l) => newLineKeys.has(lineKey(l)));
     const sensitive = lines.some((l) => l.sensitive || l.admin);
     $('bar-count').textContent = `${lines.length} ${lines.length === 1 ? 'item' : 'items'} to approve` + (sensitive ? ' · includes sensitive' : '');
@@ -543,7 +605,9 @@ function renderBar() {
     barShownKey = '';
   }
   const waiting = shown && !settled();
-  const msg = (waiting && settleNote) || (barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : ''));
+  const expired = !shown && (barAction || (prepared && prepared.key === selectionKey()));
+  const msg = (waiting && settleNote) || (expired ? 'This approval expired; preparing a new one.' : '') ||
+    (barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : ''));
   $('bar-msg').hidden = !msg;
   $('bar-msg').textContent = show(msg);
   const approve = $('approve');
@@ -600,12 +664,13 @@ async function finishApproval(get, okText, fromSelection) {
   } finally {
     passkeyOperations--;
     discardPrepared(); // a used or refused challenge is never offered again
+    restartSettle();   // the bar was behind the prompt
     refresh();
   }
 }
 
 $('approve').addEventListener('click', approveNow);
-$('bar-cancel').addEventListener('click', () => { barAction = null; renderBar(); });
+$('bar-cancel').addEventListener('click', () => { barAction = null; restartSettle(); renderBar(); });
 $('bar-deny').addEventListener('click', () => deny(approvable().filter((p) => sel.approve.has(p.id))));
 
 const typingFocus = () => document.activeElement?.matches('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable=true]');
@@ -623,7 +688,7 @@ document.addEventListener('keydown', (e) => {
 async function runAction(s, okText) {
   try {
     notice('', '');
-    barAction = { begin: await api('/api/begin', s), okText };
+    barAction = { begin: stampExpiry(await api('/api/begin', s)), okText };
     renderBar();
   } catch (e) { showError(e); }
 }
@@ -632,14 +697,26 @@ async function deny(rows) {
   if (!rows.length) return;
   const from = [...new Set(rows.map(rowName))];
   const where = from.length <= 3 ? from.join(', ') : `${from.length} sources`;
-  if (!window.confirm(`Deny ${rows.length} ${rows.length === 1 ? 'request' : 'requests'} from ${where}?`)) return;
+  const ok = window.confirm(`Deny ${rows.length} ${rows.length === 1 ? 'request' : 'requests'} from ${where}?`);
+  restartSettle(); // the dialog covered the bar
+  renderBar();
+  if (!ok) return;
+  // The server takes at most DENY_BATCH IDs per call.
+  let denied = 0;
   try {
-    await api('/api/deny', { ids: rows.map((p) => p.id) });
-    for (const p of rows) sel.approve.delete(p.id);
+    for (let i = 0; i < rows.length; i += DENY_BATCH) {
+      const batch = rows.slice(i, i + DENY_BATCH);
+      await api('/api/deny', { ids: batch.map((p) => p.id) });
+      for (const p of batch) sel.approve.delete(p.id);
+      denied += batch.length;
+    }
     notice('ok', 'Denied.');
-  } catch (e) { notice('bad', e.message); }
+  } catch (e) {
+    notice('bad', `Denied ${denied} of ${rows.length}. ${e.message}`);
+  }
   refresh();
 }
+const DENY_BATCH = 50;
 
 async function lock(kind, what = '') {
   try {
@@ -709,6 +786,7 @@ async function refresh() {
   try {
     const state = await api('/api/state' + (linkID ? '?r=' + encodeURIComponent(linkID) : ''), undefined, request.signal);
     if (request !== activeRefresh) return;
+    if (passkeyOperations) { refreshWanted = true; return; } // redraw after the prompt
     S = state;
     syncPending();
     render();
@@ -726,6 +804,7 @@ async function refresh() {
     if (request === activeRefresh) {
       activeRefresh = null;
       reload.textContent = 'Refresh';
+      if (refreshWanted) setTimeout(requestRefresh, 0);
     }
   }
 }
@@ -733,7 +812,8 @@ async function refresh() {
 // requestRefresh redraws now unless a passkey prompt is open or the owner is
 // typing; then it waits until they are done.
 function requestRefresh() {
-  if (document.hidden || passkeyOperations || typingFocus()) { refreshWanted = true; return; }
+  // One refresh at a time: a ping during a refresh queues one more after it.
+  if (document.hidden || passkeyOperations || typingFocus() || activeRefresh) { refreshWanted = true; return; }
   refresh();
 }
 document.addEventListener('focusout', () => setTimeout(() => { if (refreshWanted) requestRefresh(); }, 0));
@@ -745,7 +825,17 @@ function connectEvents() {
   const es = events = new EventSource('/api/events');
   es.onmessage = requestRefresh;
   // After a reconnect, catch up on what changed while the stream was down.
-  es.onopen = () => { if (eventsOpened) requestRefresh(); eventsOpened = true; };
+  // A reconnect may follow a reload, which replaces the challenge table:
+  // drop prefetched challenges so the next Approve is not refused.
+  es.onopen = () => {
+    if (eventsOpened) {
+      discardPrepared();
+      if (barAction) { barAction = null; notice('', 'The page reconnected; start that action again.'); }
+      selectionChanged();
+      requestRefresh();
+    }
+    eventsOpened = true;
+  };
   es.onerror = () => {
     if (es.readyState !== EventSource.CLOSED) return; // the browser retries by itself
     events = null;
@@ -809,6 +899,7 @@ if (historyView) {
   reload.addEventListener('click', refresh);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    restartSettle();
     connectEvents();
     if (!passkeyOperations) refresh();
   });
