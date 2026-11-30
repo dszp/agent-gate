@@ -104,6 +104,11 @@ case "\$2" in
            fi;;
   consume|approval-status) [[ \$3 == req-42 && \$4 == --token-file && \$(stat -c '%a' "\$5") == 600 &&
                 \$(cat "\$5") == "$TOKEN" ]] || exit 79
+           if [[ -e "$TMP/race_install" ]]; then
+               # Another install completes while this one waits for approval.
+               printf '99\n' >"$R/var/lib/opgate-build/generation"
+               printf 'OTHER-BINARY\n' >"$R/usr/local/libexec/opgate/opgate"
+           fi
            if [[ -e "$TMP/probe_lock" ]]; then
                if /usr/bin/flock -n "$R/var/lib/opgate-build" true; then echo free; else echo held; fi >"$TMP/lock_state"
            fi
@@ -276,6 +281,21 @@ test_build_source_rejected() {
         assert_not_contains "no git [$bs]" "$(stub_log)" "git "
         teardown
     done
+}
+
+# Security review of m20: a run that completes while an install waits for
+# approval makes the first refuse to promote.
+test_install_refuses_after_concurrent_change() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/race_install"; echo 0 > "$TMP/consume_rc"
+    echo "$C0" > "$R/var/lib/opgate-build/installed-commit"
+    local out rc
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
+    assert_exit "install after a concurrent change refused" "$rc" "1"
+    assert_contains "says why" "$out" "state changed while waiting for approval; nothing was installed"
+    assert_eq "other run's binary kept" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OTHER-BINARY"
+    assert_eq "commit not recorded" "$(cat "$R/var/lib/opgate-build/installed-commit")" "$C0"
+    assert_not_contains "no restart" "$(stub_log)" "systemctl restart opgate"
+    teardown
 }
 
 test_install_consume_refuses() {
@@ -1114,6 +1134,7 @@ test_install_bad_commit
 test_build_source_rejected
 test_install_consume_refuses
 test_install_approved
+test_install_refuses_after_concurrent_change
 test_builder_mounts
 test_build_artifact_checks
 test_external_assembly_include

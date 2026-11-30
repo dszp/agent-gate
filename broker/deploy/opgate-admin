@@ -148,6 +148,33 @@ own_root() { # mode path
 lock_build() {
     exec 9<"$B"
     /usr/bin/flock -n 9 || die "another opgate-admin is running"
+    bump_generation
+}
+
+# Every holder of the build lock (install, config and their rollbacks) bumps
+# $B/generation once on taking it, so a run that released the lock can tell
+# whether anything else held it meanwhile. Caller holds the lock.
+bump_generation() {
+    local n=0 tmp
+    trusted_path "$B/generation" file optional
+    if [[ -f "$B/generation" ]]; then n="$(/usr/bin/cat -- "$B/generation")"; fi
+    [[ "$n" =~ ^[0-9]{1,18}$ ]] || die "invalid $B/generation"
+    tmp="$(/usr/bin/mktemp -- "$B/.generation.XXXXXXXX")"
+    printf '%s\n' "$((n + 1))" >"$tmp"
+    own_root 0600 "$tmp"
+    /usr/bin/mv -T -- "$tmp" "$B/generation"
+}
+
+# install_state prints what an install approval was based on: the lock
+# generation, the recorded installed commit and the replaced binary's hash.
+install_state() { # destination
+    local f
+    for f in "$B/generation" "$B/installed-commit"; do
+        trusted_path "$f" file optional
+        if [[ -f "$f" ]]; then /usr/bin/cat -- "$f"; else printf 'none\n'; fi
+    done
+    trusted_path "$1" file optional
+    if [[ -f "$1" ]]; then sha256_of "$1"; else printf 'none'; fi
 }
 
 daemon_active() { helper /usr/bin/systemctl is-active --quiet opgate; }
@@ -504,10 +531,16 @@ cmd_install() {
         # private $WORK, so release the shared build lock for the wait and
         # take it back before promotion: a pending install must not block
         # the owner's own install or config.
+        # The approval covers the diff against the recorded commit, so the
+        # install proceeds only if nothing else held the lock meanwhile.
+        local before
+        before="$(install_state "$dst")"
         /usr/bin/flock -u 9
         request_grant 0 consume install --commit "$commit" --subject-file "$WORK/subject" \
             --diffstat-file "$WORK/diffstat" --sha256 "$sha"
-        /usr/bin/flock -n 9 || die "another opgate-admin started while this install waited; the approved install was not applied"
+        /usr/bin/flock -n 9 || die "another opgate-admin is running; nothing was installed"
+        # The grant is already consumed; it cannot be reused.
+        [[ "$(install_state "$dst")" == "$before" ]] || die "state changed while waiting for approval; nothing was installed"
     else
         say "opgate is not running: bootstrap install."
         say "  commit:  $commit"

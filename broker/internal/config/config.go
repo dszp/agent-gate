@@ -239,7 +239,7 @@ func loadConfig(path string, snapshot ...[]byte) (*Config, error) {
 		// server wait would outlive it.
 		return nil, fmt.Errorf("wait_max must be at most 10m")
 	}
-		if c.DenyCooldown, err = durOr("deny_cooldown", r.DenyCooldown, 5*time.Minute); err != nil {
+	if c.DenyCooldown, err = durOr("deny_cooldown", r.DenyCooldown, 5*time.Minute); err != nil {
 		return nil, err
 	}
 	if c.NotifyWindow, err = durOr("notify_window", r.NotifyWindow, 10*time.Minute); err != nil {

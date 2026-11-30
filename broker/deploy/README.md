@@ -132,7 +132,7 @@ While opgate runs, commands that change state wait for a one-time approval on th
 5. Revokes the builder's access to the output, copies the regular file into root's private staging area, hashes it, and asks for approval of the commit, subject, diff stat and SHA-256. The admin helper does not execute the build output.
 6. Copies the binary to an exclusive temporary file in `/usr/local/libexec/opgate`, verifies the approved hash, and atomically installs it as root 0755. It records the commit and restarts opgate.
 
-Installs and config updates share a lock. The install reads `build_source` after acquiring it. An install releases the lock while it waits for approval and takes it back before promotion; if another `opgate-admin` holds it by then, the approved install is not applied.
+Installs and config updates share a lock. The install reads `build_source` after acquiring it. An install releases the lock while it waits for approval and takes it back before promotion. Every run that takes the lock increments `/var/lib/opgate-build/generation`. If another `opgate-admin` holds the lock by then, or the generation, the recorded installed commit or the installed binary changed during the wait, the install stops with `state changed while waiting for approval; nothing was installed`; the approval is used up, so request it again.
 
 ### config
 
