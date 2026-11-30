@@ -851,6 +851,7 @@ async function refresh() {
     if (request !== activeRefresh) return;
     if (passkeyOperations) { refreshWanted = true; return; } // redraw after the prompt
     S = state;
+    noteSeen(state.pending);
     // Requests the page ticks after the initial load count as arrived.
     for (const id of syncPending()) if (loaded) arrived.add(id);
     loaded = true;
@@ -888,7 +889,7 @@ let events = null, eventsOpened = false, eventsRetry = null, resetSeen = false;
 function connectEvents() {
   if (historyView || events || !('EventSource' in window)) return;
   const es = events = new EventSource('/api/events');
-  es.onmessage = requestRefresh;
+  es.onmessage = () => { requestRefresh(); if (document.hidden) checkNotify(); };
   // After a reconnect, catch up on what changed while the stream was down.
   // "reset": a reload or shutdown ended the stream and replaced the
   // challenge table, so the reconnect drops prefetched challenges. A plain
@@ -925,6 +926,67 @@ function connectEvents() {
 // Pull to refresh for the Home Screen app only: standalone mode has no
 // browser pull-to-refresh, and in a browser tab the native one must win.
 const standalone = navigator.standalone === true || window.matchMedia?.('(display-mode: standalone)').matches;
+// --- desktop notifications (opt-in; only while this page is open) ---
+// The toggle asks for permission on click and is remembered per browser.
+// A request that arrives by push while the tab is hidden shows one local
+// notification; clicking it focuses the tab. No service worker, no web
+// push. Hidden where the Notification API is absent (iOS Safari tabs).
+const NOTIFY_KEY = 'opgate.notify';
+const canNotify = 'Notification' in window && !historyView;
+const notifyBtn = $('notify');
+let seenPending = null; // pending IDs already known; null until the first state
+function notifyWanted() {
+  try { return localStorage.getItem(NOTIFY_KEY) === 'on'; } catch { return false; }
+}
+const notifying = () => canNotify && notifyWanted() && Notification.permission === 'granted';
+function drawNotify() {
+  notifyBtn.setAttribute('aria-pressed', String(notifying()));
+  notifyBtn.textContent = notifying() ? 'Notifying' : 'Notify me';
+}
+if (canNotify) {
+  notifyBtn.hidden = false;
+  drawNotify();
+  notifyBtn.addEventListener('click', async () => {
+    let on = false;
+    if (!notifying()) {
+      const permission = await Notification.requestPermission();
+      on = permission === 'granted';
+      if (permission === 'denied') notice('bad', 'This browser blocks notifications for this page; allow them in its site settings.');
+    }
+    try { localStorage.setItem(NOTIFY_KEY, on ? 'on' : 'off'); } catch { /* not remembered */ }
+    drawNotify();
+  });
+}
+
+// noteSeen records the pending IDs in a state and returns the ones that are
+// new since the last state (none for the first).
+function noteSeen(pending) {
+  const ids = new Set(pending.map((p) => p.id));
+  const fresh = seenPending ? pending.filter((p) => !seenPending.has(p.id)) : [];
+  seenPending = ids;
+  return fresh;
+}
+
+// checkNotify runs on a push while the tab is hidden: the page itself is
+// not redrawn until it is shown again.
+let notifyCheck = null;
+async function checkNotify() {
+  if (!notifying() || notifyCheck) return;
+  notifyCheck = new AbortController();
+  try {
+    const state = await api('/api/state', undefined, notifyCheck.signal);
+    if (!document.hidden) return;
+    for (const p of noteSeen(state.pending)) {
+      const n = new Notification(show('opgate: ' + rowName(p)), {
+        body: show([p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
+        tag: p.id,
+      });
+      n.onclick = () => { window.focus(); n.close(); };
+    }
+  } catch { /* the next push or the visible refresh catches up */ }
+  finally { notifyCheck = null; }
+}
+
 const canPull = () => standalone && window.scrollY === 0 && !typingFocus() && !passkeyOperations && !activeRefresh;
 const pullHint = $('pull-hint');
 let pullStart = null;

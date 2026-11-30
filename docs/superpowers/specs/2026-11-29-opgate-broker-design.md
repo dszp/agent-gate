@@ -508,6 +508,17 @@ Removing an item locks it.
   a page that a reload replaced is refused. The 30-second poll stays as a
   fallback. The page does not redraw while a passkey prompt is open or a
   text field has focus; it redraws afterwards.
+
+  A "Notify me" toggle in the header (hidden where the browser has no
+  Notification API, such as an iOS Safari tab) asks for notification
+  permission on click and is remembered in `localStorage`. While it is on
+  and the tab is hidden, a pending request that arrives by push shows one
+  local notification ("opgate: <title>", tagged with the request ID);
+  clicking it focuses the tab. There is no service worker and no web push,
+  so this works only while the page is open. In the Home Screen app
+  (standalone display mode), which has no browser pull-to-refresh, a pull
+  of about 70 px at the top of the page refreshes it; it never arms in a
+  browser tab, while typing or during a passkey prompt.
   4. **Approved refs:** per project, with Revoke. Each ref has one status
      line computed by the server in `/api/state` from the project-serving
      rules: "Served now · Daily arm until HH:MM" for a ref outside any
