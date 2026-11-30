@@ -499,6 +499,27 @@ func renderVisible(s string, sourceMax, outputMax int, exact bool) (string, bool
 	return b.String(), false
 }
 
+// visibleBlock renders signed multi-line text losslessly: newlines and tabs
+// stay as they are, every other hidden or control character becomes a
+// marker, and nothing is cut.
+func visibleBlock(s string) string {
+	var b strings.Builder
+	for len(s) > 0 {
+		i := strings.IndexAny(s, "\n\t")
+		if i < 0 {
+			i = len(s)
+		}
+		out, _ := renderVisible(s[:i], 0, 0, true)
+		b.WriteString(out)
+		if i < len(s) {
+			b.WriteByte(s[i])
+			i++
+		}
+		s = s[i:]
+	}
+	return b.String()
+}
+
 func label(s string) string {
 	s = strings.TrimSpace(s)
 	if utf8.RuneCountInString(s) > labelMax {
@@ -905,8 +926,20 @@ type line struct {
 	Operation     string `json:"operation,omitempty"`
 	Credential    string `json:"credential,omitempty"`
 	SPKI          string `json:"spki,omitempty"`
-	SignedDetails string `json:"signedDetails,omitempty"`
-	Unverified    bool   `json:"unverified,omitempty"`
+	Admin         *adminView `json:"admin,omitempty"`
+	Unverified    bool       `json:"unverified,omitempty"`
+}
+
+// adminView is a signed admin payload, field by field, every value passed
+// through visibleBlock.
+type adminView struct {
+	Operation string `json:"operation,omitempty"`
+	Commit    string `json:"commit,omitempty"`
+	Subject   string `json:"subject,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	File      string `json:"file,omitempty"`
+	DiffStat  string `json:"diffStat,omitempty"`
+	Diff      string `json:"diff,omitempty"`
 }
 
 var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Revoke": 3, "Add passkey": 4, "Remove passkey": 5}
@@ -1190,23 +1223,17 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 	out := []line{}
 	var err error
 	if p.Install != nil || p.Config != nil || (p.Action == "admin" && x.oldKey == nil) {
-		details, err := json.MarshalIndent(struct {
-			Install   *approve.Install      `json:",omitempty"`
-			Config    *approve.ConfigChange `json:",omitempty"`
-			Operation string                `json:",omitempty"`
-		}{p.Install, p.Config, p.Admin}, "", "  ")
-		if err != nil {
-			return nil, err
+		// Labelled fields, with the diff and diff stat as real lines: the diff
+		// is the owner's only view of a config change, so it must read like a
+		// diff, with every hidden or control character shown as a marker.
+		v := &adminView{Operation: visibleBlock(p.Admin)}
+		if i := p.Install; i != nil {
+			v.Commit, v.Subject, v.SHA256, v.DiffStat = visibleBlock(i.Commit), visibleBlock(i.Subject), visibleBlock(i.SHA256), visibleBlock(i.DiffStat)
 		}
-		var shown strings.Builder
-		for _, r := range string(details) {
-			if unicode.Is(unicode.Cf, r) {
-				_, _ = fmt.Fprintf(&shown, "\\u{%X}", r)
-			} else {
-				shown.WriteRune(r)
-			}
+		if c := p.Config; c != nil {
+			v.File, v.SHA256, v.Diff = visibleBlock(c.File), visibleBlock(c.NewSHA256), visibleBlock(c.Diff)
 		}
-		return []line{{Kind: "Admin approval", Sensitive: true, SignedDetails: shown.String()}}, nil
+		return []line{{Kind: "Admin approval", Sensitive: true, Admin: v}}, nil
 	}
 	add := func(kind string, sensitive bool, project, ref, display string) *line {
 		if err != nil {

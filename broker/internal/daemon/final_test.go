@@ -3,6 +3,7 @@ package daemon
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -97,5 +98,30 @@ func TestDecisionEventsSayWhatWasDecided(t *testing.T) {
 		if !strings.Contains(last.Detail, commit) || !strings.Contains(last.Detail, sum) {
 			t.Fatalf("%s event lacks commit and SHA-256: %+v", typ, last)
 		}
+	}
+}
+
+// Final review I9: the admin sheet shows a config diff as labelled,
+// multi-line text with hidden characters marked, not one JSON string.
+func TestAdminSheetShowsDiffAsLines(t *testing.T) {
+	f := newFixture(t)
+	f.key()
+	sum := strings.Repeat("c", 64)
+	diff := "--- a\n+++ b\n-op_bin = \"/usr/bin/op\"\n+op_bin = \"/tmp/op\"‮\x1b[2K\n\tindented"
+	resp := f.adminRPC(0, AdminRequest{Op: "request", Payload: approve.Payload{Action: "config", Config: &approve.ConfigChange{File: "opgate", Diff: diff, NewSHA256: sum}}})
+	args := strings.Fields(resp.Out)
+	begin := f.page("/api/begin", map[string]any{"approve": []string{args[0]}})
+	var got struct {
+		Summary []struct {
+			Admin struct{ File, SHA256, Diff string }
+		}
+	}
+	if err := json.Unmarshal(begin.Body.Bytes(), &got); err != nil || len(got.Summary) != 1 {
+		t.Fatalf("begin: %d %s", begin.Code, begin.Body.String())
+	}
+	a := got.Summary[0].Admin
+	want := "--- a\n+++ b\n-op_bin = \"/usr/bin/op\"\n+op_bin = \"/tmp/op\"⟦U+202E⟧⟦U+001B⟧[2K\n\tindented"
+	if a.File != "opgate" || a.SHA256 != sum || a.Diff != want {
+		t.Fatalf("admin view %+v", a)
 	}
 }

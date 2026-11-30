@@ -321,6 +321,20 @@ function clearSelection() {
 let pending = null; // { begin, resolve, reject }
 let passkeyOperations = 0;
 
+// Signed admin fields, labelled; the diff and diff stat keep their lines.
+function adminFields(a) {
+  const row = (name, cls, v) => v && el('div', {}, name + ' ', field('code', cls, v));
+  return el('div', {},
+    row('Operation', 'operation', a.operation),
+    row('Commit', 'commit', a.commit),
+    row('Subject', 'subject', a.subject),
+    row('File', 'file', a.file),
+    row(a.file ? 'New SHA-256' : 'SHA-256', 'sha256', a.sha256),
+    a.diffStat && el('div', {}, 'Diff stat'), field('pre', 'signed-details', a.diffStat),
+    a.diff && el('div', {}, 'Diff'), field('pre', 'signed-details', a.diff),
+  );
+}
+
 function showConfirm(b) {
   const list = $('confirm-list');
   list.replaceChildren();
@@ -342,7 +356,7 @@ function showConfirm(b) {
       l.unverified && el('div', { class: 'meta' }, 'not yet verified'),
       l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
       l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
-      field('pre', 'signed-details', l.signedDetails),
+      l.admin && adminFields(l.admin),
     ));
   }
   $('confirm-exp').textContent = `This approval is valid ${until(b.expires)}.`;
