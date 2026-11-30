@@ -27,12 +27,13 @@ var (
 
 // Group is a read-only ssh agent for one key group.
 type Group struct {
-	name     string
-	pub      ssh.PublicKey
-	listable func() bool
-	acquire  func() (string, error)
-	key      func() (ssh.Signer, error)
-	log      func(audit.Event)
+	name       string
+	pub        ssh.PublicKey
+	listable   func() bool
+	acquire    func() (string, error)
+	key        func() (ssh.Signer, error)
+	log        func(audit.Event)
+	serveAudit func(audit.Event) error
 }
 
 var _ agent.ExtendedAgent = (*Group)(nil)
@@ -55,10 +56,16 @@ func NewGroup(name string, pub ssh.PublicKey, listable func() bool, acquire func
 	return &Group{name: name, pub: pub, listable: listable, acquire: acquire, key: key, log: log}
 }
 
+// SetServeAudit must be called before serving the group. A signature is
+// withheld if this callback cannot confirm the audit append.
+func (g *Group) SetServeAudit(write func(audit.Event) error) {
+	g.serveAudit = write
+}
+
 // List advertises the group's public key, or nothing while not listable so
 // ssh moves on to its next identity instead of failing.
 func (g *Group) List() ([]*agent.Key, error) {
-	if !g.listable() {
+	if g.pub == nil || !g.listable() {
 		return nil, nil
 	}
 	return []*agent.Key{{Format: g.pub.Type(), Blob: g.pub.Marshal(), Comment: g.name}}, nil
@@ -77,7 +84,7 @@ func (g *Group) refuse(word string, err error) (*ssh.Signature, error) {
 // SignWithFlags signs an SSH userauth request, honoring rsa-sha2-256/512
 // flags for RSA keys. Order: key match, payload check, acquire, key fetch.
 func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
-	if !bytes.Equal(key.Marshal(), g.pub.Marshal()) {
+	if g.pub == nil || !bytes.Equal(key.Marshal(), g.pub.Marshal()) {
 		return g.refuse("unknown-key", errors.New("unknown key"))
 	}
 	user, host, err := parseUserauth(data, g.pub, flags)
@@ -99,12 +106,14 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if host != "" {
 		detail += " host=" + host
 	}
-	g.log(audit.Event{
-		Type:   "ssh-sign",
-		Item:   g.name,
-		Result: "served",
-		Detail: detail,
-	})
+	event := audit.Event{Type: "ssh-sign", Item: g.name, Result: "served", Detail: detail}
+	if g.serveAudit != nil {
+		if err := g.serveAudit(event); err != nil {
+			return nil, errors.New("signature audit failed")
+		}
+	} else {
+		g.log(event)
+	}
 	return sig, nil
 }
 
@@ -289,6 +298,11 @@ var (
 // once. Accept errors other than a closed listener (EMFILE, say) are retried
 // with backoff, so one bad moment does not kill the agent.
 func Serve(l net.Listener, g *Group) {
+	ServeGroups(l, func(net.Conn) *Group { return g })
+}
+
+// ServeGroups provides each connection with its own peer identity and grant state.
+func ServeGroups(l net.Listener, group func(net.Conn) *Group) {
 	sem := make(chan struct{}, maxConns)
 	delay := time.Duration(0)
 	for {
@@ -314,6 +328,10 @@ func Serve(l net.Listener, g *Group) {
 		}
 		go func() {
 			defer func() { <-sem; c.Close() }()
+			g := group(c)
+			if g == nil {
+				return
+			}
 			ic := &idleConn{Conn: c, end: time.Now().Add(maxLifetime)}
 			_ = agent.ServeAgent(g, struct {
 				io.Reader

@@ -115,6 +115,10 @@ type Deps struct {
 	// pending rows. It runs without a passkey assertion. Deny is all-or-nothing
 	// and must error if any ID is no longer pending.
 	Deny func(ids []string) error
+	// AdminPayload returns the immutable request fields to sign for an admin row.
+	AdminPayload func(id string) (approve.Payload, bool)
+	// Lock serializes locking with authorization and secret release.
+	Lock func(what string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -823,8 +827,9 @@ type line struct {
 	Kind      string `json:"kind"`
 	Sensitive bool   `json:"sensitive"`
 	refFields
-	Credential string `json:"credential,omitempty"`
-	SPKI       string `json:"spki,omitempty"`
+	Credential    string `json:"credential,omitempty"`
+	SPKI          string `json:"spki,omitempty"`
+	SignedDetails string `json:"signedDetails,omitempty"`
 }
 
 var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Revoke": 3, "Add passkey": 4, "Remove passkey": 5}
@@ -989,6 +994,20 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		if !ok {
 			return approve.Payload{}, x, bad("a request is no longer pending; reload")
 		}
+		if pe.Admin != nil {
+			if s.d.AdminPayload == nil {
+				return approve.Payload{}, x, bad("admin request unavailable")
+			}
+			admin, ok := s.d.AdminPayload(id)
+			if !ok {
+				return approve.Payload{}, x, bad("admin request is no longer pending")
+			}
+			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.Items) > 0 || sel.Preset != nil {
+				return approve.Payload{}, x, bad("approve an admin request on its own")
+			}
+			admin.Once = []string{id}
+			return admin, x, nil
+		}
 		if pe.Kind == store.KindAction {
 			p.Once = append(p.Once, id)
 			continue
@@ -1085,6 +1104,25 @@ func (s *server) buildUnlock(sel selection) (*grants.Unlock, error) {
 func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 	out := []line{}
 	var err error
+	if p.Install != nil || p.Config != nil || (p.Action == "admin" && x.oldKey == nil) {
+		details, err := json.MarshalIndent(struct {
+			Install   *approve.Install      `json:",omitempty"`
+			Config    *approve.ConfigChange `json:",omitempty"`
+			Operation string                `json:",omitempty"`
+		}{p.Install, p.Config, p.Admin}, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		var shown strings.Builder
+		for _, r := range string(details) {
+			if unicode.Is(unicode.Cf, r) {
+				_, _ = fmt.Fprintf(&shown, "\\u{%X}", r)
+			} else {
+				shown.WriteRune(r)
+			}
+		}
+		return []line{{Kind: "Admin approval", Sensitive: true, SignedDetails: shown.String()}}, nil
+	}
 	add := func(kind string, sensitive bool, project, ref, display string) {
 		if err != nil {
 			return
@@ -1378,20 +1416,27 @@ func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev := audit.Event{Type: "web-lock", Result: "ok"}
-	switch req.What {
+	what := req.What
+	switch what {
 	case "all":
-		s.d.Grants.Lock("")
+		what = ""
 		ev.Tier = "all"
 	case "arm", "open":
-		s.d.Grants.Lock(req.What)
-		ev.Tier = req.What
+		ev.Tier = what
 	default:
-		if _, ok := s.d.Items.Items[req.What]; !ok {
+		if _, ok := s.d.Items.Items[what]; !ok {
 			apiError(w, http.StatusBadRequest, "unknown lock target")
 			return
 		}
-		s.d.Grants.Lock(req.What)
-		ev.Item = req.What
+		ev.Item = what
+	}
+	if s.d.Lock != nil {
+		if err := s.d.Lock(what); err != nil {
+			apiError(w, http.StatusConflict, "lock target changed")
+			return
+		}
+	} else {
+		s.d.Grants.Lock(what)
 	}
 	s.audit(ev)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1514,8 +1559,8 @@ func (s *server) registerFinish(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	delete(s.regs, req.Challenge)
 	s.mu.Unlock()
-	if reg.enrol && len(s.d.Store.Passkeys()) == 0 {
-		if err := s.d.Store.AddPasskey(pk); err != nil {
+	if reg.enrol {
+		if err := s.d.Store.AddFirstPasskey(pk); err != nil {
 			apiError(w, http.StatusInternalServerError, "could not store the passkey")
 			return
 		}

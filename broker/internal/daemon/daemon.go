@@ -1,0 +1,490 @@
+// Package daemon wires the broker's local clients, approval page and admin
+// listener to the same grants, sealed values and persistent state.
+package daemon
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/notify"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"github.com/dszp/agent-gate/broker/internal/seal"
+	"github.com/dszp/agent-gate/broker/internal/store"
+)
+
+const (
+	AdminSocket  = "/run/opgate-admin/admin.sock"
+	clientSocket = "opgate.sock"
+)
+
+type Listener interface{ Listen() (net.Listener, error) }
+
+// Local is for development. With no explicit WhoIs it denies every caller.
+type Local struct {
+	Addr      string
+	AdminPath string
+	WhoIs     func(string) (string, error)
+}
+
+func (l Local) Listen() (net.Listener, error) { return net.Listen("tcp", l.Addr) }
+
+type clock struct{}
+
+func (clock) Now() time.Time { return time.Now() }
+
+type broker struct {
+	webMu         sync.RWMutex
+	ctx           context.Context
+	mu            sync.Mutex
+	cfg           *config.Config
+	items         *config.Items
+	store         *store.Store
+	seal          *seal.Store
+	grants        *grants.State
+	audit         *audit.Log
+	writeAudit    func(audit.Event) error
+	salt          []byte
+	stateDir      string
+	page          http.Handler
+	whoIs         func(string) (string, error)
+	names         store.NameCache
+	writeRoutes   map[string]map[string][]store.TokenRef
+	pusher        *notify.Pushover
+	changed       chan struct{}
+	recentUse     map[string]time.Time
+	warned        map[string]time.Time
+	waiters       map[string][]*waiter
+	nwait         int
+	onceKeys      map[string]time.Time
+	waitOwners    map[string]*waiter
+	admin         map[string]*adminApproval
+	adminTickets  map[string][]time.Time
+	codeHash      [32]byte
+	codeExpiry    time.Time
+	sshSockets    map[string]*net.UnixListener
+	runDir        string
+	gid           int
+	logLimit      rateLimit
+	manifestSlots chan struct{}
+	notifySlots   chan struct{}
+}
+
+func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
+	cfg, items, err := config.Load(cfgPath, itemsPath)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkBin(cfg.OpBin); err != nil {
+		return nil, err
+	}
+	st, err := store.Open(filepath.Join(stateDir, "state"))
+	if err != nil {
+		return nil, err
+	}
+	if err = validateSensitive(cfg, items, st.Names()); err != nil {
+		return nil, err
+	}
+	ss, err := seal.Open(filepath.Join(stateDir, "sealed"))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.RequirePRF && !ss.RequirePRFEnabled() {
+		ev := st.PRFEvidence()
+		if !ev.IOS || !ev.MacOS {
+			return nil, errors.New("require_prf needs successful iOS and macOS assertions")
+		}
+	}
+	salt, err := ss.PRFSalt()
+	if err != nil {
+		return nil, err
+	}
+	al, err := audit.Open(auditDir, 10<<20, 5)
+	if err != nil {
+		return nil, err
+	}
+	b := &broker{ctx: ctx, cfg: cfg, items: items, store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
+		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]time.Time{}, waitOwners: map[string]*waiter{},
+		admin: map[string]*adminApproval{}, adminTickets: map[string][]time.Time{}, sshSockets: map[string]*net.UnixListener{},
+		manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
+	b.grants = grants.New(clock{}, b.wake)
+	if err = b.restoreAdmin(); err != nil {
+		al.Close()
+		return nil, err
+	}
+	b.whoIs = verifiedWhoIs(nil)
+	if b.page, err = b.makePage(cfg, items); err != nil {
+		al.Close()
+		return nil, err
+	}
+	b.pusher = b.newPusher(cfg)
+	return b, nil
+}
+
+func validateOpBin(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("op_bin must be an absolute path")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("op_bin: %w", err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if st.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Mode().Perm()&0o111 == 0 {
+		return errors.New("op_bin must be a root-owned executable regular file and must not be group/world-writable")
+	}
+	return nil
+}
+
+func (b *broker) wake() {
+	select {
+	case b.changed <- struct{}{}:
+	default:
+	}
+}
+func (b *broker) log(e audit.Event) {
+	if err := b.writeAudit(e); err != nil {
+		log.Printf("opgate audit: %v", err)
+	}
+}
+
+func randomBytes(n int) []byte { buf := make([]byte, n); _, _ = rand.Read(buf); return buf }
+func randomID(n int) string    { return base64.RawURLEncoding.EncodeToString(randomBytes(n)) }
+
+// The handler applies the current wait_max so a reload can change it. Leave
+// headroom for rpc.Serve to add its processing budget.
+const maxRPCWait = time.Duration(1<<63-1) - 25*time.Second
+
+func (b *broker) maintenance() {
+	for {
+		b.mu.Lock()
+		b.grants.Sweep()
+		for key, expiry := range b.onceKeys {
+			if !time.Now().Before(expiry) {
+				delete(b.onceKeys, key)
+			}
+		}
+		b.expireAdmin()
+		b.lockIdle()
+		next, ok := b.grants.NextExpiry()
+		if warning := b.warnExpiring(); !warning.IsZero() && (!ok || warning.Before(next)) {
+			next, ok = warning, true
+		}
+		for _, a := range b.admin {
+			expiry := maxTime(a.expires, time.Now().Add(100*time.Millisecond))
+			if !ok || expiry.Before(next) {
+				next, ok = expiry, true
+			}
+		}
+		b.mu.Unlock()
+		var tc <-chan time.Time
+		var timer *time.Timer
+		if ok {
+			timer = time.NewTimer(max(time.Until(next), time.Millisecond))
+			tc = timer.C
+		}
+		select {
+		case <-b.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-b.changed:
+		case <-tc:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func (b *broker) lockIdle() {
+	st := b.grants.Snapshot()
+	if st.Arm.IsZero() && st.Open.IsZero() && len(st.Items) == 0 && len(b.onceKeys) == 0 {
+		b.seal.Lock()
+	}
+}
+
+func devListener(l Listener) (Local, bool) {
+	switch l := l.(type) {
+	case Local:
+		return l, true
+	case *Local:
+		return *l, true
+	default:
+		return Local{}, false
+	}
+}
+
+// Run serves until ctx is cancelled or one of the required listeners fails.
+func Run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, listen Listener) error {
+	return run(ctx, cfgPath, itemsPath, stateDir, runDir, listen, validateOpBin)
+}
+
+func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, listen Listener, checkBin func(string) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dev, isDev := devListener(listen)
+	gid := -1
+	auditDir := filepath.Join(stateDir, "audit")
+	if !isDev {
+		auditDir = "/var/log/opgate"
+		g, err := user.LookupGroup("opgate-clients")
+		if err != nil {
+			return err
+		}
+		gid, err = strconv.Atoi(g.Gid)
+		if err != nil {
+			return err
+		}
+	}
+	if err := prepareDir(runDir, gid, 0o750); err != nil {
+		return err
+	}
+	if err := prepareDir(auditDir, gid, 0o750|os.ModeSetgid); err != nil {
+		return err
+	}
+	b, err := newBroker(ctx, cfgPath, itemsPath, stateDir, auditDir, checkBin)
+	if err != nil {
+		return err
+	}
+	defer b.audit.Close()
+	b.runDir, b.gid = runDir, gid
+	if gid >= 0 {
+		if err := os.Chown(filepath.Join(auditDir, "audit.jsonl"), -1, gid); err != nil {
+			return err
+		}
+	}
+	if listen == nil {
+		listen = &TSNet{Hostname: b.cfg.TSHostname, StateDir: b.cfg.TSStateDir}
+	}
+	if ts, ok := listen.(*TSNet); ok {
+		if ts.StateDir == "" {
+			ts.StateDir = filepath.Join(stateDir, "tsnet")
+		}
+		defer ts.close()
+	}
+	if isDev {
+		b.whoIs = verifiedWhoIs(dev.WhoIs)
+	}
+	client, err := listenUnix(filepath.Join(runDir, clientSocket), gid, 0o660)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	var admin *net.UnixListener
+	if !isDev {
+		admin, err = activatedAdmin()
+	} else if dev.AdminPath != "" {
+		admin, err = listenUnix(dev.AdminPath, -1, 0o600)
+	}
+	if err != nil {
+		return err
+	}
+	if admin != nil {
+		defer admin.Close()
+	}
+	pageListener, err := listen.Listen()
+	if err != nil {
+		return err
+	}
+	defer pageListener.Close()
+	if ts, ok := listen.(*TSNet); ok {
+		b.whoIs = verifiedWhoIs(ts.whoIs)
+	}
+	b.page, err = b.makePage(b.cfg, b.items)
+	if err != nil {
+		return err
+	}
+	if err = b.reconcileSSH(b.items, nil); err != nil {
+		return err
+	}
+	defer b.closeSSH()
+
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	restoreLog := routeAgentLog()
+	defer restoreLog()
+	b.log(audit.Event{Type: "startup", Result: "ok"})
+	defer b.log(audit.Event{Type: "shutdown", Result: "ok"})
+	var wg sync.WaitGroup
+	results := make(chan error, 3)
+	start := func(fn func() error) {
+		wg.Go(func() { results <- fn() })
+	}
+	wg.Go(b.maintenance)
+	start(func() error {
+		return rpc.Serve(ctx, client, b, rpc.Limits{WaitMax: maxRPCWait, MaxConns: 64, MaxPerUID: 16})
+	})
+	if admin != nil {
+		start(func() error { return b.serveAdmin(admin) })
+	}
+	httpServer := &http.Server{Handler: http.HandlerFunc(b.servePage), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second}
+	start(func() error { return httpServer.Serve(pageListener) })
+	defer func() {
+		cancel()
+		if admin != nil {
+			admin.Close()
+		}
+		httpServer.Close()
+		b.webMu.Lock()
+		defer b.webMu.Unlock()
+		b.mu.Lock()
+		b.grants.Lock("")
+		b.clearOnce()
+		b.seal.Lock()
+		b.mu.Unlock()
+		wg.Wait()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-results:
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err == nil {
+				return errors.New("opgate listener stopped unexpectedly")
+			}
+			return err
+		case <-hup:
+			if err := b.reloadChecked(cfgPath, itemsPath, checkBin); err != nil {
+				b.log(audit.Event{Type: "config-reload", Result: "refused", Detail: err.Error()})
+			}
+		}
+	}
+}
+
+func prepareDir(path string, gid int, mode os.FileMode) error {
+	if err := os.MkdirAll(path, mode.Perm()); err != nil {
+		return err
+	}
+	if gid >= 0 {
+		if err := os.Chown(path, -1, gid); err != nil {
+			return err
+		}
+	}
+	return os.Chmod(path, mode)
+}
+
+func listenUnix(path string, gid int, mode os.FileMode) (*net.UnixListener, error) {
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	if gid >= 0 {
+		err = os.Chown(path, -1, gid)
+	}
+	if err == nil {
+		err = os.Chmod(path, mode)
+	}
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) error) error {
+	cfg, items, err := config.Load(cfgPath, itemsPath)
+	if err != nil {
+		return err
+	}
+	if err = check(cfg.OpBin); err != nil {
+		return err
+	}
+	b.webMu.Lock()
+	defer b.webMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err = validateSensitive(cfg, items, b.names); err != nil {
+		return err
+	}
+	h, err := b.makePage(cfg, items)
+	if err != nil {
+		return err
+	}
+	if err = b.reconcileSSH(items, func() error {
+		if cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
+			return b.seal.RequirePRF(b.store.PRFEvidence())
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(b.cfg.Accounts, cfg.Accounts) || b.cfg.OpBin != cfg.OpBin || b.cfg.RequirePRF != cfg.RequirePRF {
+		b.grants.Lock("")
+		b.clearOnce()
+		b.seal.Lock()
+		b.writeRoutes = nil
+	}
+	for name, item := range b.items.Items {
+		if next, ok := items.Items[name]; !ok || !reflect.DeepEqual(item, next) {
+			b.grants.Lock(name)
+			for _, p := range b.store.Pending() {
+				if p.Action == "ssh-sign "+name || (item.Ref != "" && sameItem(item.Ref, p.Ref)) {
+					b.answer(p.ID, "locked", false)
+				}
+			}
+		}
+	}
+	for _, tier := range []string{"arm", "open"} {
+		if b.cfg.Tiers[tier] != cfg.Tiers[tier] {
+			b.grants.Lock(tier)
+		}
+	}
+	if b.cfg.PushoverUser != cfg.PushoverUser || b.cfg.NotifyMax != cfg.NotifyMax || b.cfg.NotifyWindow != cfg.NotifyWindow {
+		b.pusher = b.newPusher(cfg)
+	}
+	b.clearOnce()
+	b.cfg, b.items, b.page = cfg, items, h
+	b.lockIdle()
+	b.log(audit.Event{Type: "config-reload", Result: "ok"})
+	return nil
+}
+
+func (b *broker) newPusher(cfg *config.Config) *notify.Pushover {
+	return &notify.Pushover{Token: func() ([]byte, error) { return b.seal.GetAlways("pushover") }, User: cfg.PushoverUser, Clock: clock{},
+		NotifyMax: min(10, cfg.NotifyMax), NotifyWindow: max(10*time.Minute, cfg.NotifyWindow)}
+}
+
+func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {
+	b.webMu.RLock()
+	defer b.webMu.RUnlock()
+	if b.ctx.Err() != nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	b.page.ServeHTTP(w, r)
+}
+
+func (b *broker) hasPasskey(id string) bool {
+	return slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool { return pk.ID == id })
+}

@@ -120,7 +120,11 @@ func Open(dir string, maxBytes int64, keep int) (*Log, error) {
 		return nil, fmt.Errorf("audit: create dir: %w", err)
 	}
 	// MkdirAll is subject to the umask and leaves an existing dir alone.
-	if err := os.Chmod(dir, dirMode); err != nil {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dir, dirMode|info.Mode()&os.ModeSetgid); err != nil {
 		return nil, fmt.Errorf("audit: chmod dir: %w", err)
 	}
 	l := &Log{dir: dir, maxBytes: maxBytes, keep: keep}
@@ -216,6 +220,18 @@ func (l *Log) Write(e Event) error {
 	}
 	// The event is on disk even if rotation failed; the next write retries it.
 	return rotErr
+}
+
+// Close releases the active log file after its writers have stopped.
+func (l *Log) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return nil
+	}
+	err := l.f.Close()
+	l.f = nil
+	return err
 }
 
 // Tail returns the newest n events, oldest first, reading across rotated

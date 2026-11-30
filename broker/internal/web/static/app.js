@@ -332,6 +332,7 @@ function showConfirm(b) {
       field('code', 'ref', l.ref),
       l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
       l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
+      field('pre', 'signed-details', l.signedDetails),
     ));
   }
   $('confirm-exp').textContent = `This approval is valid ${until(b.expires)}.` + (b.prfSalt ? ' It unlocks sealed tokens.' : '');

@@ -142,6 +142,12 @@ The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes 
 
 `<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Only the first `enroll-code` can receive `not-required`, before any passkey is registered. The daemon enforces that condition and enforces approval for the enrolment operations itself.
 
+## First start and sensitive items
+
+On a fresh state directory, start with the configured account token sets and no `op-ref` items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock refreshes the inventory before activating grants.
+
+For open-access item and document commands, specify the target vault with `--vault` after the subcommand. Writes also take `--set shared` or `--set project`. Supply document contents over stdin using `-`. The Ansible helper uses the configured `ansible-vault` op-ref, which must be covered by the working project's manifest.
+
 ## Sandboxing
 
 The unit applies the sandboxing in the design spec. If `op` fails under `MemoryDenyWriteExecute=yes`, remove that line from `/etc/systemd/system/opgate.service` and from `opgate.service` here, then run `systemctl daemon-reload` and `opgate-admin restart`.

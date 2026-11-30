@@ -29,4 +29,6 @@ max = "12h"
 [[account]]
 name = "example-account"
 [account.sets]
-example-set = "example-token"
+shared = "example-shared-token"
+project = "example-project-token"
+sensitive = "example-sensitive-token"

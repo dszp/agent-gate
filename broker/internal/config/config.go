@@ -3,6 +3,8 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -177,6 +179,9 @@ func loadConfig(path string) (*Config, error) {
 	if r.OpBin != "" {
 		c.OpBin = r.OpBin
 	}
+	if !filepath.IsAbs(c.OpBin) {
+		return nil, fmt.Errorf("op_bin must be an absolute path")
+	}
 	if r.RequireIDRefs != nil {
 		c.RequireIDRefs = *r.RequireIDRefs
 	}
@@ -204,10 +209,15 @@ func loadConfig(path string) (*Config, error) {
 	if c.NotifyWindow, err = durOr("notify_window", r.NotifyWindow, 10*time.Minute); err != nil {
 		return nil, err
 	}
+	seenOrigins := map[string]bool{}
 	for _, o := range r.Origin {
-		if o.Origin == "" || o.RPID == "" {
-			return nil, fmt.Errorf("origin entries need both origin and rp_id")
+		if o.RPID == "" || o.Origin != "https://"+o.RPID {
+			return nil, fmt.Errorf("origin must equal https:// followed by rp_id")
 		}
+		if seenOrigins[o.RPID] {
+			return nil, fmt.Errorf("duplicate approval origin %q", o.Origin)
+		}
+		seenOrigins[o.RPID] = true
 		c.Origins = append(c.Origins, Origin{o.Origin, o.RPID})
 	}
 	for name, rt := range r.Tier {
@@ -292,9 +302,24 @@ func loadItems(path string) (*Items, error) {
 	return out, nil
 }
 
+var sshGroupName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
 func validateItem(it Item) error {
 	switch it.Kind {
 	case "ssh-group":
+		if !sshGroupName.MatchString(it.Name) {
+			return fmt.Errorf("invalid SSH group name")
+		}
+		switch it.Storage {
+		case "", "sealed":
+		case "vault":
+			ref, err := manifest.ParseRef(it.Ref)
+			if err != nil || !ref.IsIDOnly() {
+				return fmt.Errorf("SSH group needs an ID-only vault reference")
+			}
+		default:
+			return fmt.Errorf("unknown SSH group storage %q", it.Storage)
+		}
 	case "op-ref":
 		if it.Ref == "" {
 			return fmt.Errorf("kind op-ref needs ref")
@@ -328,4 +353,18 @@ func validateItem(it Item) error {
 		return fmt.Errorf("default %v exceeds max %v", it.Default, it.Max)
 	}
 	return nil
+}
+
+// ValidateFile validates a staged config file independently of the daemon.
+func ValidateFile(kind, path string) error {
+	switch kind {
+	case "opgate":
+		_, err := loadConfig(path)
+		return err
+	case "items":
+		_, err := loadItems(path)
+		return err
+	default:
+		return fmt.Errorf("unknown config kind %q", kind)
+	}
 }

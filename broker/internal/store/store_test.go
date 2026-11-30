@@ -71,7 +71,7 @@ func TestFilePermissions(t *testing.T) {
 	if err != nil || di.Mode().Perm() != 0o700 {
 		t.Fatalf("dir mode = %v err=%v", di.Mode().Perm(), err)
 	}
-	for _, f := range []string{"approvals.json", "passkeys.json", "pending.json", "denies.json", "names.json"} {
+	for _, f := range []string{"decisions.json", "passkeys.json", "names.json"} {
 		fi, err := os.Stat(filepath.Join(dir, f))
 		if err != nil {
 			t.Fatalf("%s: %v", f, err)
@@ -87,11 +87,11 @@ func TestPendingDedup(t *testing.T) {
 	s := open(t, dir)
 	t1 := time.Unix(1700000000, 0).UTC()
 	t2 := t1.Add(time.Minute)
-	p1, err := s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r", Reason: "first", First: t1, Last: t1, SecretHash: []byte{1, 2, 3}})
+	p1, err := s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r", Reason: "first", First: t1, Last: t1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p2, err := s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r", Reason: "second", First: t2, Last: t2, SecretHash: []byte{9, 9, 9}})
+	p2, err := s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r", Reason: "second", First: t2, Last: t2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,11 +107,9 @@ func TestPendingDedup(t *testing.T) {
 	if p2.Reason != "second" {
 		t.Fatalf("Reason = %q", p2.Reason)
 	}
-	if !bytes.Equal(p2.SecretHash, []byte{1, 2, 3}) {
-		t.Fatalf("SecretHash replaced: %v", p2.SecretHash)
-	}
+
 	list := open(t, dir).Pending()
-	if len(list) != 1 || list[0].Count != 2 || !bytes.Equal(list[0].SecretHash, []byte{1, 2, 3}) {
+	if len(list) != 1 || list[0].Count != 2 {
 		t.Fatalf("persisted pending = %+v", list)
 	}
 }
@@ -338,7 +336,7 @@ func TestGettersReturnCopies(t *testing.T) {
 	s := open(t, t.TempDir())
 	_ = s.Approve(Approval{Project: "p", Ref: "r", Account: "orig"})
 	_ = s.AddPasskey(Passkey{ID: "k", PublicKeySPKI: []byte{1, 2}, PRF: map[string]bool{"ios": true}})
-	pend, _ := s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r", SecretHash: []byte{7, 7}})
+	pend, _ := s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r"})
 	_ = s.SetNames(NameCache{Vaults: map[string]string{"v": "n"}})
 
 	s.Approvals()[0].Account = "mutated"
@@ -346,8 +344,9 @@ func TestGettersReturnCopies(t *testing.T) {
 	pk.PublicKeySPKI[0] = 99
 	pk.PRF["ios"] = false
 	pk.PRF["macos"] = true
-	s.Pending()[0].SecretHash[0] = 0
-	pend.SecretHash[1] = 0 // AddPending's return value is a copy too
+	s.Pending()[0].Reason = "modified"
+	pend.Reason = "modified"
+	_ = pend // AddPending returns a value
 	nc := s.Names()
 	nc.Vaults["v"] = "mutated"
 	nc.Vaults["x"] = "y"
@@ -359,7 +358,7 @@ func TestGettersReturnCopies(t *testing.T) {
 	if pk.PublicKeySPKI[0] != 1 || !pk.PRF["ios"] || pk.PRF["macos"] {
 		t.Fatalf("passkey mutated: %+v", pk)
 	}
-	if got := s.Pending()[0].SecretHash; !bytes.Equal(got, []byte{7, 7}) {
+	if got := s.Pending()[0].Reason; got != "" {
 		t.Fatalf("pending hash mutated: %v", got)
 	}
 	if got := s.Names(); got.Vaults["v"] != "n" || len(got.Vaults) != 1 {
@@ -393,5 +392,49 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	if p := s.Pending(); len(p) != 1 || p[0].Count != 80 {
 		t.Fatalf("pending = %+v", p)
+	}
+}
+
+func TestPendingDedupKeepsSensitiveAndNewest(t *testing.T) {
+	s := open(t, t.TempDir())
+	newer := time.Now()
+	row, err := s.AddPending(Pending{Kind: KindRef, Project: "example", Ref: "ref", Last: newer, Reason: "newer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := s.AddPending(Pending{Kind: KindRef, Project: "example", Ref: "ref", Last: newer.Add(-time.Minute), Reason: "older", Sensitive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.ID != row.ID || merged.Count != 2 || !merged.Last.Equal(newer) || merged.Reason != "newer" || !merged.Sensitive {
+		t.Fatalf("incorrect merge: %#v", merged)
+	}
+	merged, err = s.AddPending(Pending{Kind: KindRef, Project: "example", Ref: "ref", Last: newer.Add(time.Minute)})
+	if err != nil || !merged.Sensitive || !merged.Last.Equal(newer.Add(time.Minute)) {
+		t.Fatalf("incorrect subsequent merge: %#v, %v", merged, err)
+	}
+}
+
+func TestDecisionBatchRejectsStaleRows(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	p, err := s.AddPending(Pending{Kind: KindRef, Project: "example", Ref: "ref", DenyKey: "vault/item"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cooldown := range []time.Duration{0, time.Minute} {
+		if err := s.ResolvePending([]string{p.ID, "missing"}, []Approval{{Project: p.Project, Ref: p.Ref}}, cooldown); err == nil {
+			t.Fatal("accepted stale pending selection")
+		}
+		if len(s.Pending()) != 1 || s.IsApproved(p.Project, p.Ref) || !s.DeniedUntil(p.Project, p.DenyKey).IsZero() {
+			t.Fatal("partial pending decision")
+		}
+	}
+	if err := s.ResolvePending([]string{p.ID}, nil, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, dir)
+	if len(s.Pending()) != 0 || s.DeniedUntil(p.Project, p.DenyKey).IsZero() {
+		t.Fatal("denial did not persist atomically")
 	}
 }

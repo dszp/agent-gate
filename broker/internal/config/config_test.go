@@ -46,7 +46,7 @@ func TestLoadExamples(t *testing.T) {
 	if len(cfg.Origins) != 1 || cfg.Origins[0].RPID == "" || cfg.Origins[0].Origin == "" {
 		t.Errorf("Origins = %+v", cfg.Origins)
 	}
-	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Sets["example-set"] != "example-token" {
+	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Sets["sensitive"] != "example-sensitive-token" {
 		t.Errorf("Accounts = %+v", cfg.Accounts)
 	}
 	if len(items.Items) != 3 || len(items.Presets) != 1 {

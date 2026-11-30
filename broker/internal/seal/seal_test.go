@@ -137,7 +137,7 @@ func TestInvalidNamesAndCredIDs(t *testing.T) {
 			t.Errorf("PutAlways(%q) = %v, want ErrInvalidName", n, err)
 		}
 	}
-	for _, c := range []string{"", "../x", "a/b", "a.b", "machine/../x", string(bytes.Repeat([]byte("a"), 129))} {
+	for _, c := range []string{"", "../x", "a/b", "a.b", "machine/../x", string(bytes.Repeat([]byte("a"), 341))} {
 		if err := s.AddPRFWrap(c, prfBytes(1)); !errors.Is(err, ErrInvalidCredID) {
 			t.Errorf("AddPRFWrap(%q) = %v, want ErrInvalidCredID", c, err)
 		}

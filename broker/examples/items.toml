@@ -7,7 +7,7 @@ default = "4h"
 max = "12h"
 storage = "sealed"
 
-[item.example-vault-password]
+[item.ansible-vault]
 kind = "op-ref"
 label = "Example vault password"
 ref = "op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password"
@@ -27,4 +27,4 @@ projects = ["*"]
 
 [preset.deploy]
 label = "Deploy (example SSH + vault password)"
-items = ["ssh-example", "example-vault-password"]
+items = ["ssh-example", "ansible-vault"]

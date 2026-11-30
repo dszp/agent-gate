@@ -78,3 +78,5 @@ button:disabled { opacity: .45; cursor: default; }
 .sheet li { margin: .2rem 0; }
 .group-sensitive h3 { color: var(--warn-text); }
 .sheet .row button { flex: 1; }
+
+.signed-details { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 45vh; overflow: auto; }

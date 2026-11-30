@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -213,7 +214,16 @@ func (s *session) dispatch(args []string) error {
 			return fail("unsupported", "usage: opgate %s [flags] <subcommand> [args...]", verb)
 		}
 		req.Op, req.Args = verb+"."+pos[0], pos[1:]
-		return s.simple(req, o, true, s.printOut)
+		if req.Op == "document.create" || req.Op == "document.edit" {
+			if slices.Contains(req.Args, "-") {
+				data, err := io.ReadAll(io.LimitReader(s.Stdin, rpc.MaxRequest+1))
+				if err != nil || len(data) > rpc.MaxRequest {
+					return fail("unsupported", "cannot read document input")
+				}
+				req.Stdin = data
+			}
+		}
+		return s.simple(req, o, false, s.printOut)
 
 	case "inject":
 		var in, out string

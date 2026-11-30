@@ -310,7 +310,7 @@ func (e *env) begin(sel any) beginResp {
 func ref(item, field string) string { return "op://" + vaultID + "/" + item + "/" + field }
 
 func refPending(project, r, reason string) store.Pending {
-	return store.Pending{Kind: store.KindRef, Project: project, Ref: r, Reason: reason, SecretHash: bytes.Repeat([]byte{0xAB}, 32)}
+	return store.Pending{Kind: store.KindRef, Project: project, Ref: r, Reason: reason}
 }
 
 func auditTypes(t *testing.T, l *audit.Log) []string {
@@ -461,16 +461,13 @@ func TestForeignOriginRejected(t *testing.T) {
 func TestStateNoSecrets(t *testing.T) {
 	e := newEnv(t)
 	a := e.withPasskey()
-	p := e.addPending(refPending("/home/u/proj", ref(itemID, "password"), "deploy"))
+	e.addPending(refPending("/home/u/proj", ref(itemID, "password"), "deploy"))
 	w := e.do(http.MethodGet, "/api/state", nil)
 	e.json(w, http.StatusOK, nil)
 	body := w.Body.String()
 	forbidden := map[string]string{
-		"secret hash (hex)":  hex.EncodeToString(p.SecretHash),
-		"secret hash (b64)":  base64.StdEncoding.EncodeToString(p.SecretHash),
 		"spki (b64)":         base64.StdEncoding.EncodeToString(a.spki()),
 		"spki (b64url)":      b64(a.spki()),
-		"SecretHash key":     "SecretHash",
 		"PublicKeySPKI key":  "PublicKeySPKI",
 		"prf salt (b64url)":  b64(e.salt),
 		"prf salt (b64 std)": base64.StdEncoding.EncodeToString(e.salt),

@@ -1,11 +1,12 @@
 // Package store persists the broker's operational state: approvals, passkeys,
 // pending requests, deny cooldowns and a cache of non-secret display names.
 //
-// Each kind of state lives in its own JSON file inside one 0700 directory.
+// Decisions share one JSON file in a 0700 directory. Passkeys and names have
+// their own files.
 // Files are 0600 and replaced atomically (temp file in the same directory,
 // fsync, rename, fsync of the directory), so a crash leaves either the old or
 // the new file, never a torn one. Nothing here is secret: pending requests
-// carry only a SHA-256 of the request secret.
+// never carry credentials.
 package store
 
 import (
@@ -14,8 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +27,7 @@ import (
 )
 
 const (
+	fileDecisions = "decisions.json"
 	fileApprovals = "approvals.json"
 	filePasskeys  = "passkeys.json"
 	filePending   = "pending.json"
@@ -63,8 +67,34 @@ type Pending struct {
 	Sensitive                              bool
 	First, Last                            time.Time
 	Count, Waiting                         int
-	// SecretHash is the SHA-256 of the request secret.
-	SecretHash []byte
+	Admin                                  *AdminApproval `json:",omitempty"`
+	DenyKey                                string         `json:",omitempty"`
+}
+
+// AdminApproval retains an immutable payload and token digest until
+// redemption, cancellation or expiry. Decided rows are hidden from Pending.
+type AdminApproval struct {
+	Payload   json.RawMessage
+	TokenHash [32]byte
+	Expires   time.Time
+	Status    AdminStatus
+}
+
+type AdminStatus uint8
+
+const (
+	AdminPending AdminStatus = iota
+	AdminApproved
+	AdminDenied
+)
+
+func copyPending(p Pending) Pending {
+	if p.Admin != nil {
+		copy := *p.Admin
+		copy.Payload = slices.Clone(copy.Payload)
+		p.Admin = &copy
+	}
+	return p
 }
 
 // TokenRef names a service-account token: the 1Password account and the token
@@ -74,9 +104,10 @@ type TokenRef struct{ Account, Set string }
 // NameCache holds non-secret display names so the approval UI can show
 // something readable. Keys are IDs; values are names.
 type NameCache struct {
-	Vaults   map[string]string   // vault id -> name
-	Accounts map[string]TokenRef // account id -> token reference
-	Items    map[string]string   // vault/item[/field] id path -> display
+	Vaults          map[string]string   // vault id -> name
+	Accounts        map[string]TokenRef // account id -> token reference
+	Items           map[string]string   // vault/item[/field] id path -> display
+	SensitiveVaults map[string]bool     `json:",omitempty"`
 }
 
 type deny struct {
@@ -119,19 +150,27 @@ func Open(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{dir: dir}
-	for _, l := range []struct {
-		name string
-		into any
-	}{
-		{fileApprovals, &s.approvals},
-		{filePasskeys, &s.passkeys},
-		{filePending, &s.pending},
-		{fileDenies, &s.denies},
-		{fileNames, &s.names},
-	} {
-		if err := s.load(l.name, l.into); err != nil {
+	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &s.names}
+	var snapshot decisionState
+	switch _, err := os.Stat(filepath.Join(dir, fileDecisions)); {
+	case err == nil:
+		files[fileDecisions] = &snapshot
+	case errors.Is(err, os.ErrNotExist):
+		files[fileApprovals] = &snapshot.Approvals
+		files[filePending] = &snapshot.Pending
+		files[fileDenies] = &snapshot.Denies
+	default:
+		return nil, err
+	}
+	for file, into := range files {
+		if err := s.load(file, into); err != nil {
 			return nil, err
 		}
+	}
+	s.approvals, s.pending, s.denies = snapshot.Approvals, snapshot.Pending, snapshot.Denies
+	// Pending requests survive a restart, but their live connections do not.
+	for i := range s.pending {
+		s.pending[i].Waiting = 0
 	}
 	return s, nil
 }
@@ -179,16 +218,19 @@ func (s *Store) write(name string, v any) (err error) {
 	if err = f.Close(); err != nil {
 		return fmt.Errorf("store: close %s: %w", name, err)
 	}
-	if err = os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
-		return fmt.Errorf("store: rename %s: %w", name, err)
-	}
 	d, err := os.Open(s.dir)
 	if err != nil {
 		return fmt.Errorf("store: open dir: %w", err)
 	}
 	defer d.Close()
-	if err = d.Sync(); err != nil {
-		return fmt.Errorf("store: sync dir: %w", err)
+	if err = os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
+		return fmt.Errorf("store: rename %s: %w", name, err)
+	}
+	if syncErr := d.Sync(); syncErr != nil {
+		// Rename already published the entire transaction. Keep memory
+		// consistent with the published snapshot and report the lost
+		// durability guarantee to the operator.
+		log.Printf("opgate store: sync directory after publishing %s: %v", name, syncErr)
 	}
 	return nil
 }
@@ -214,7 +256,7 @@ func (s *Store) Approve(a Approval) error {
 		}
 	}
 	next = append(next, a)
-	if err := s.write(fileApprovals, next); err != nil {
+	if err := s.writeDecisions(next, s.pending, s.denies); err != nil {
 		return err
 	}
 	s.approvals = next
@@ -234,7 +276,7 @@ func (s *Store) Revoke(project, ref string) error {
 	if len(next) == len(s.approvals) {
 		return nil
 	}
-	if err := s.write(fileApprovals, next); err != nil {
+	if err := s.writeDecisions(next, s.pending, s.denies); err != nil {
 		return err
 	}
 	s.approvals = next
@@ -286,6 +328,20 @@ func (s *Store) Passkeys() []Passkey {
 func (s *Store) AddPasskey(p Passkey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addPasskey(p)
+}
+
+// AddFirstPasskey commits a bootstrap credential only while none exists.
+func (s *Store) AddFirstPasskey(p Passkey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.passkeys) != 0 {
+		return errors.New("store: first passkey already exists")
+	}
+	return s.addPasskey(p)
+}
+
+func (s *Store) addPasskey(p Passkey) error {
 	for _, x := range s.passkeys {
 		if x.ID == p.ID {
 			return fmt.Errorf("store: passkey %q already exists", p.ID)
@@ -359,28 +415,34 @@ func (s *Store) PRFEvidence() seal.PRFEvidence {
 
 // --- pending ---
 
-func clonePending(p Pending) Pending {
-	p.SecretHash = append([]byte(nil), p.SecretHash...)
-	return p
-}
-
-func clonePendings(in []Pending) []Pending {
-	out := make([]Pending, len(in))
-	for i, p := range in {
-		out[i] = clonePending(p)
+// Pending returns copies of rows still awaiting a page decision.
+func (s *Store) Pending() []Pending {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Pending
+	for _, p := range s.pending {
+		if p.Admin == nil || p.Admin.Status == AdminPending {
+			out = append(out, copyPending(p))
+		}
 	}
 	return out
 }
 
-// Pending returns a deep copy of all pending requests.
-func (s *Store) Pending() []Pending {
+// AdminRequests returns pending and decided admin rows for startup recovery.
+func (s *Store) AdminRequests() []Pending {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return clonePendings(s.pending)
+	var out []Pending
+	for _, p := range s.pending {
+		if p.Admin != nil {
+			out = append(out, copyPending(p))
+		}
+	}
+	return out
 }
 
 func samePending(a, b Pending) bool {
-	if a.Kind != b.Kind || a.Project != b.Project {
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project {
 		return false
 	}
 	if a.Kind == KindAction {
@@ -399,8 +461,8 @@ func newID() (string, error) {
 
 // AddPending records a request. A request matching an existing one (same kind,
 // project and ref, or same kind, project and action) is merged into it: the ID,
-// First and SecretHash are kept, Last and Reason are updated and Count is
-// incremented. The stored entry is returned.
+// First is kept, the newest Last and Reason are retained, and Count is
+// incremented. A caller-supplied ID inserts a distinct row.
 func (s *Store) AddPending(p Pending) (Pending, error) {
 	if p.Kind != KindRef && p.Kind != KindAction {
 		return Pending{}, fmt.Errorf("store: pending kind %q must be %q or %q", p.Kind, KindRef, KindAction)
@@ -408,28 +470,51 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
-	next := clonePendings(s.pending)
+	next := slices.Clone(s.pending)
 	for i := range next {
-		if !samePending(next[i], p) {
+		if p.ID != "" || !samePending(next[i], p) {
 			continue
 		}
-		next[i].Count++
-		next[i].Reason = p.Reason
-		next[i].Last = p.Last
-		if next[i].Last.IsZero() {
-			next[i].Last = now
+		if p.Kind == KindAction && p.Waiting > 0 && next[i].Waiting == 0 {
+			// A new connection gets a new approval identity when the
+			// previous connection (if any) has stopped waiting.
+			id, err := newID()
+			if err != nil {
+				return Pending{}, err
+			}
+			next[i].ID = id
 		}
-		if err := s.write(filePending, next); err != nil {
+		next[i].Count++
+		next[i].Sensitive = next[i].Sensitive || p.Sensitive
+		if p.Last.IsZero() {
+			p.Last = now
+		}
+		if !p.Last.Before(next[i].Last) {
+			next[i].Last, next[i].Reason = p.Last, p.Reason
+		}
+		if p.DenyKey != "" {
+			next[i].DenyKey = p.DenyKey
+		}
+		next[i].Waiting += p.Waiting
+		if err := s.writeDecisions(s.approvals, next, s.denies); err != nil {
 			return Pending{}, err
 		}
 		s.pending = next
-		return clonePending(next[i]), nil
+		return next[i], nil
 	}
-	id, err := newID()
-	if err != nil {
-		return Pending{}, err
+	id := p.ID
+	if id == "" {
+		var err error
+		id, err = newID()
+		if err != nil {
+			return Pending{}, err
+		}
 	}
-	p = clonePending(p)
+	for _, row := range next {
+		if row.ID == id {
+			return Pending{}, errors.New("store: duplicate pending ID")
+		}
+	}
 	p.ID = id
 	p.Count = 1
 	if p.First.IsZero() {
@@ -438,12 +523,12 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 	if p.Last.IsZero() {
 		p.Last = p.First
 	}
-	next = append(next, p)
-	if err := s.write(filePending, next); err != nil {
+	next = append(next, copyPending(p))
+	if err := s.writeDecisions(s.approvals, next, s.denies); err != nil {
 		return Pending{}, err
 	}
 	s.pending = next
-	return clonePending(p), nil
+	return p, nil
 }
 
 // RemovePending deletes a pending request. A missing ID is not an error.
@@ -459,7 +544,7 @@ func (s *Store) RemovePending(id string) error {
 	if len(next) == len(s.pending) {
 		return nil
 	}
-	if err := s.write(filePending, next); err != nil {
+	if err := s.writeDecisions(s.approvals, next, s.denies); err != nil {
 		return err
 	}
 	s.pending = next
@@ -484,7 +569,7 @@ func (s *Store) Deny(project, ref string, until time.Time) error {
 	if until.After(now) {
 		next = append(next, deny{project, ref, until})
 	}
-	if err := s.write(fileDenies, next); err != nil {
+	if err := s.writeDecisions(s.approvals, s.pending, next); err != nil {
 		return err
 	}
 	s.denies = next
@@ -519,7 +604,7 @@ func cloneMap[V any](m map[string]V) map[string]V {
 }
 
 func cloneNames(n NameCache) NameCache {
-	return NameCache{Vaults: cloneMap(n.Vaults), Accounts: cloneMap(n.Accounts), Items: cloneMap(n.Items)}
+	return NameCache{Vaults: cloneMap(n.Vaults), Accounts: cloneMap(n.Accounts), Items: cloneMap(n.Items), SensitiveVaults: cloneMap(n.SensitiveVaults)}
 }
 
 // Names returns a copy of the names cache.

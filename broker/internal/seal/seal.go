@@ -68,7 +68,7 @@ var (
 	ErrRequirePRF = errors.New("seal: require-prf refused")
 
 	nameRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	credIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	credIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,340}$`)
 )
 
 // PRFEvidence records which platforms have shown a working PRF unlock.
@@ -545,6 +545,85 @@ func dirHasEntries(dir string) (bool, error) {
 const prfWrapPrefix = "prf-"
 
 // prfWrapName keeps PRF wraps out of the machine wrap's namespace.
-func prfWrapName(credID string) string { return prfWrapPrefix + credID }
+func prfWrapName(credID string) string {
+	if len(credID) > 128 {
+		return fmt.Sprintf("%slong.%x", prfWrapPrefix, sha256.Sum256([]byte(credID)))
+	}
+	return prfWrapPrefix + credID
+}
 
 func zero(b []byte) { clear(b) }
+
+// UnlockWithPRF opens an existing wrap or, while the machine wrap is still
+// allowed, provisions a wrap for a credential that has never had one.
+func (s *Store) UnlockWithPRF(prf []byte, credID string, provision bool) error {
+	if !credIDRE.MatchString(credID) {
+		return ErrInvalidCredID
+	}
+	_, err := os.Stat(s.wrapPath(prfWrapName(credID)))
+	if provision && errors.Is(err, fs.ErrNotExist) {
+		if len(prf) != prfLen {
+			return ErrInvalidPRF
+		}
+		if err := s.Unlock(nil, ""); err != nil {
+			return err
+		}
+		if err := s.AddPRFWrap(credID, prf); err != nil {
+			return err
+		}
+	}
+	return s.Unlock(prf, credID)
+}
+
+// RemovePRFWrap deletes the key wrap for a revoked credential.
+func (s *Store) RemovePRFWrap(credID string) error {
+	if !credIDRE.MatchString(credID) {
+		return ErrInvalidCredID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.Remove(s.wrapPath(prfWrapName(credID))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDir(s.path("wraps"))
+}
+
+// RequirePRFEnabled reports whether the machine wrap was disabled.
+func (s *Store) RequirePRFEnabled() bool {
+	_, err := os.Stat(s.path(requirePRFFile))
+	return err == nil
+}
+
+// PRFSalt creates the fixed browser input that wraps depend on. A malformed
+// existing salt is fatal because replacing it would make those wraps unusable.
+func (s *Store) PRFSalt() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.path("prf-salt")
+	b, err := os.ReadFile(p)
+	if err == nil && len(b) != prfLen {
+		return nil, errors.New("seal: invalid PRF salt")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return b, err
+	}
+	has, err := s.hasPRFWrap()
+	if err != nil {
+		return nil, err
+	}
+	if has {
+		return nil, errors.New("seal: missing PRF salt for existing wraps")
+	}
+	b = make([]byte, prfLen)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	return b, writeAtomic(p, b)
+}
+
+// Unlocked reports whether a data key is currently loaded.
+func (s *Store) Unlocked() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dataKey != nil
+}
