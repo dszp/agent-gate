@@ -147,7 +147,6 @@ function syncPending() {
 
 // tick records the owner's own choice for one request.
 function tick(id, on) {
-  ownerActed();
   autoTicked.delete(id);
   if (on) { unticked.delete(id); sel.approve.add(id); } else { unticked.add(id); sel.approve.delete(id); }
 }
@@ -228,7 +227,6 @@ function renderPending() {
   // while an admin request is pending, ticks only the newest admin request).
   if (ids.some((id) => unticked.has(id))) {
     controls.append(el('button', { type: 'button', onclick: () => {
-      ownerActed();
       for (const id of ids) unticked.delete(id);
       syncPending(); // the owner's own action: nothing counts as arrived
       render();
@@ -272,10 +270,9 @@ function unlockRow(title, sub, state, chips, extra) {
   if (!state.dur) state.dur = defaultChip(chips);
   const box = el('input', { type: 'checkbox', 'aria-label': title });
   box.checked = state.on;
-  box.addEventListener('change', () => { ownerActed(); state.on = box.checked; selectionChanged(); });
+  box.addEventListener('change', () => { state.on = box.checked; selectionChanged(); });
   const holder = el('div', {});
   const draw = () => holder.replaceChildren(chipRow(chips, state.dur, (v, redraw) => {
-    ownerActed();
     state.dur = v;
     state.on = true;
     box.checked = true;
@@ -297,7 +294,7 @@ function renderUnlock() {
     sets.replaceChildren();
     for (const [label, val] of [['Shared', ['shared']], ['Project', ['project']], ['Both', ['shared', 'project']]]) {
       const on = sel.open.sets.length === val.length && val.every((v) => sel.open.sets.includes(v));
-      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { ownerActed(); sel.open.sets = val; drawSets(); selectionChanged(); } }, label));
+      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { sel.open.sets = val; drawSets(); selectionChanged(); } }, label));
     }
   };
   drawSets();
@@ -415,18 +412,19 @@ let barAction = null;      // { begin, okText }: a one-off approval (revoke, pas
 let barShownKey = '';
 let passkeyOperations = 0;
 
-// Settle guard (owner's decision): Approve and Return wait settleMs() only
-// when a pending request arrives after the owner started working on the
-// current selection, that is between their first tick, untick or duration
-// choice and pressing Approve. "Arrives" means pushed in and ticked by the
-// page, or a ticked request whose displayed fields change. The owner's own
-// ticks, unticks and duration choices and the initial load never start it.
+// Settle guard: Approve and Return wait settleMs() whenever a pending
+// request arrives after the initial load: pushed in and ticked by the page,
+// or a ticked request whose displayed fields change. This holds whether or
+// not the owner has touched the selection yet, so a request pre-ticked while
+// the owner is idle cannot be signed by an immediate Return. The initial
+// load and the owner's own ticks, unticks and duration choices never start
+// it, so ticking an unlock alone gives a live Approve at once.
 // While a wait runs, time behind a passkey prompt, a confirm dialog or a
 // hidden tab does not count: the full wait starts again when the bar is
 // back in view and usable. The arrived lines are marked New.
 // approve_settle in opgate.toml (1-5 s); 2 s until the state has loaded.
 const settleMs = () => S?.approveSettleMs || 2000;
-let ownerTouched = false;      // the owner changed the current selection
+let loaded = false;            // the initial state has been applied
 const arrived = new Set();     // requests ticked by a refresh after that
 let shownLineKeys = [];        // line keys (a multiset) of the selection last shown
 let shownRows = new Map();     // ticked request id -> displayed fields, as last shown
@@ -449,13 +447,9 @@ function settled() {
   return true;
 }
 
-function ownerActed() { ownerTouched = true; }
-
-// forgetSelection ends the owner's work on a selection (approved, or the
-// bar emptied): the next one starts without a wait.
+// forgetSelection drops the wait and marks of a selection that was
+// approved or emptied. Requests that arrive later still start a wait.
 function forgetSelection() {
-  ownerTouched = false;
-  arrived.clear();
   waitOn = false;
   newLineKeys = new Set();
   settleNote = '';
@@ -484,7 +478,7 @@ function addedKeys(prev, next) {
 }
 
 // noteShown records what the bar now shows and reports whether a request
-// arrived after the owner started, which starts the wait. A one-off action
+// arrived since it was last shown, which starts the wait. A one-off action
 // (revoke, passkeys) carries no requests; the selection's record is kept
 // for when it returns.
 function noteShown(lines, isAction) {
@@ -498,7 +492,7 @@ function noteShown(lines, isAction) {
   const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin]);
   const rows = new Map(approvable().filter((p) => sel.approve.has(p.id)).map((p) => [p.id, rowKey(p)]));
   const keys = lines.map(lineKey);
-  const came = ownerTouched && [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
+  const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
   const added = addedKeys(shownLineKeys, keys);
   arrived.clear();
   shownLineKeys = keys;
@@ -848,8 +842,9 @@ async function refresh() {
     if (request !== activeRefresh) return;
     if (passkeyOperations) { refreshWanted = true; return; } // redraw after the prompt
     S = state;
-    // Requests the page ticks after the owner started count as arrived.
-    for (const id of syncPending()) if (ownerTouched) arrived.add(id);
+    // Requests the page ticks after the initial load count as arrived.
+    for (const id of syncPending()) if (loaded) arrived.add(id);
+    loaded = true;
     render();
     if (linkID && !refresh.scrolled) {
       refresh.scrolled = true;

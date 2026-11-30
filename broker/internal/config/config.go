@@ -32,7 +32,7 @@ type Config struct {
 	RequireIDRefs, RequirePRF                                bool
 	WaitMax, DenyCooldown, NotifyWindow                      time.Duration
 	// ApproveSettle is how long the page holds Approve and Return off after
-	// a request arrives while the owner is working on the selection.
+	// a request arrives once the page has loaded.
 	ApproveSettle                    time.Duration
 	MaxWaiters, NotifyMax, ReasonMax int
 	Tiers                            map[string]Tier

@@ -11,7 +11,7 @@ require_prf = false
 wait_max = "10m"
 
 # How long the approval page holds Approve and Return off when a request
-# arrives after you started ticking the selection. From "1s" to "5s".
+# arrives after the page loaded. From "1s" to "5s".
 # approve_settle = "2s"
 
 # Stable tailnet node IDs allowed to load the approval page.
