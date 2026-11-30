@@ -1009,12 +1009,12 @@ type line struct {
 	Kind      string `json:"kind"`
 	Sensitive bool   `json:"sensitive"`
 	refFields
-	Account       string `json:"account,omitempty"`
-	Operation     string `json:"operation,omitempty"`
-	Credential    string `json:"credential,omitempty"`
-	SPKI          string `json:"spki,omitempty"`
-	Admin         *adminView `json:"admin,omitempty"`
-	Unverified    bool       `json:"unverified,omitempty"`
+	Account    string     `json:"account,omitempty"`
+	Operation  string     `json:"operation,omitempty"`
+	Credential string     `json:"credential,omitempty"`
+	SPKI       string     `json:"spki,omitempty"`
+	Admin      *adminView `json:"admin,omitempty"`
+	Unverified bool       `json:"unverified,omitempty"`
 }
 
 // adminView is a signed admin payload, field by field, every value passed

@@ -683,6 +683,16 @@ func (b *broker) verifyPRFWrap(pk store.Passkey, prf []byte, platform string, pr
 		}
 	}
 	err := b.seal.UnlockWithPRF(prf, pk.ID, provisionFromMachine)
+	if err != nil && provisionFromMachine && hadWrap {
+		// Machine mode: a PRF wrap that exists but does not open (wrong
+		// salt, restored from elsewhere) must not lock the owner out while
+		// the machine wrap still opens the store. The failure is recorded
+		// and audited; recovery of the wrap is root deleting the file.
+		b.log(audit.Event{Type: "prf-wrap-unwrap", Passkey: pk.ID, Result: "failed", Detail: "fell back to the machine wrap"})
+		if merr := b.seal.Unlock(nil, ""); merr == nil {
+			return b.store.RecordPRF(pk.ID, platform, false)
+		}
+	}
 	if err != nil {
 		return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
 	}

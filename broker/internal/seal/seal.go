@@ -725,7 +725,10 @@ func (s *Store) SweepPRFWraps(proofs map[string]string) (deferred bool, err erro
 	if len(orphans) == 0 {
 		return false, nil
 	}
-	prfOnly := s.RequirePRFEnabled() || !present(s.wrapPath(machineWrapName))
+	// Only a machine wrap that machine.key actually opens counts as
+	// recovery: after a partial restore the file can exist without the key
+	// that decrypts it, and an orphan PRF wrap may then be the last way in.
+	prfOnly := s.RequirePRFEnabled() || !s.machineWrapOpens()
 	if inconsistent || (prfOnly && survivors == 0) {
 		return true, nil
 	}
@@ -735,6 +738,23 @@ func (s *Store) SweepPRFWraps(proofs map[string]string) (deferred bool, err erro
 		}
 	}
 	return false, syncDir(dir)
+}
+
+// machineWrapOpens reports whether machine.key decrypts the machine wrap to
+// a data key. The key is discarded. Caller holds s.mu.
+func (s *Store) machineWrapOpens() bool {
+	mk, err := os.ReadFile(s.path(machineKeyFile))
+	if err != nil {
+		return false
+	}
+	defer zero(mk)
+	blob, err := os.ReadFile(s.wrapPath(machineWrapName))
+	if err != nil {
+		return false
+	}
+	dk, err := decrypt(mk, blob, adWrap+machineWrapName)
+	defer zero(dk)
+	return err == nil && len(dk) == keyLen
 }
 
 func present(p string) bool {

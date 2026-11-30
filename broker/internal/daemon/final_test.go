@@ -18,6 +18,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/peer"
@@ -480,5 +481,34 @@ func TestAdmissionWaitsAreDeadlineAware(t *testing.T) {
 	// Once free, the same challenge still works: nothing consumed it.
 	if w = serve("/api/finish", json.RawMessage(f.finishBody(key, begin))); w.Code != http.StatusOK {
 		t.Fatalf("finish after the waits: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Final review m12: in machine mode a PRF wrap that no longer opens falls
+// back to the machine wrap instead of failing the unlock.
+func TestMachineModeFallsBackWhenPRFWrapDoesNotOpen(t *testing.T) {
+	f := newFixture(t)
+	key := f.key()
+	f.approve(key, map[string]any{"arm": "1h"}, bytes.Repeat([]byte{0x51}, 32))
+	f.b.mu.Lock()
+	f.b.lock(grants.All())
+	f.b.mu.Unlock()
+	f.approve(key, map[string]any{"arm": "1h"}, bytes.Repeat([]byte{0x52}, 32))
+	if !f.b.grants.Armed() {
+		t.Fatal("unlock with a non-opening PRF wrap failed in machine mode")
+	}
+	assertAudit(t, f, func(e audit.Event) bool { return e.Type == "prf-wrap-unwrap" && e.Result == "failed" })
+}
+
+// Final review m3: require_prf configured before any passkey is ready does
+// not lock the owner out; unlocks use the machine wrap until the switch.
+func TestDeferredRequirePRFStillUnlocksWithMachineWrap(t *testing.T) {
+	f := newFixture(t)
+	f.b.mu.Lock()
+	f.b.cfg.RequirePRF = true
+	f.b.mu.Unlock()
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	if !f.b.grants.Armed() || f.b.seal.RequirePRFEnabled() {
+		t.Fatal("deferred require_prf blocked a machine-wrap unlock")
 	}
 }
