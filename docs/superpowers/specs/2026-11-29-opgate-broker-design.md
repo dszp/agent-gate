@@ -243,6 +243,23 @@ process run by root or by `opgate` (via the install script, or `sudo -u opgate
 opgate enroll-token <set> <account>`), never from the owner's user. A token
 pasted into the owner's terminal would be readable by agents.
 
+Enrolments that write sealed data (`enroll-token`, `ssh-import`, `ssh-new`)
+open the seal themselves; the owner does not unlock first. When an unlock,
+grant or held `--once` already keeps the seal open, the enrolment uses it.
+Otherwise the seal opens for that one operation and closes again right
+after: with the machine wrap until `require_prf` has run, and afterwards
+with the PRF output of the enrolment's own page approval. The page requests
+PRF on such an approval (the begin response carries the salt), and the
+broker keeps that output in memory, attached to the approved request, until
+the request is consumed, cancelled or expires; a restart drops it. Opening
+the seal this way creates no unlock, grant or window, and is audited as
+`seal` `open-for <operation> <arguments>`. In PRF-only mode an approval that
+carried no PRF output, or one that does not open the approving passkey's
+wrap, fails the enrolment with that cause and writes nothing. When no
+registered passkey has a PRF wrap and the seal is closed, the request is
+refused before it is queued. `enroll-pushover` writes under the permanent
+machine key and never needs the seal.
+
 ### Unlock tiers
 
 | Tier | Grants | Default / max | Notes |
@@ -587,7 +604,9 @@ build, never general root access.
    for the registered credential. Then it executes exactly the stored
    payload, never parameters from the finishing request.
 5. PRF output, when present, is used to unwrap the data key and then
-   discarded.
+   discarded. The one exception is an approved enrolment that writes sealed
+   data: its output stays in memory with the request until the enrolment
+   runs (see Enrolling a token).
 
 The test page's verification logic (Node) is the reference implementation;
 use a maintained Go WebAuthn library (`github.com/go-webauthn/webauthn`) or a

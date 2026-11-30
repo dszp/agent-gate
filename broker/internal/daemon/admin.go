@@ -54,6 +54,13 @@ type adminApproval struct {
 	digest  [32]byte
 	expires time.Time
 	status  store.AdminStatus
+	// An approval of an enrolment that writes sealed data keeps the
+	// assertion's PRF output, in memory only, so the enrolment can open
+	// the seal in PRF-only mode (enrollmentKey). prfIssue says why it holds
+	// none. Both are dropped with the approval (dropAdmin).
+	prf        []byte
+	prfPasskey string
+	prfIssue   string
 }
 
 var (
@@ -225,7 +232,7 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 			if err := b.store.RemovePending(id); err != nil {
 				return adminError(70, "could not cancel request")
 			}
-			delete(b.admin, id)
+			b.dropAdmin(id)
 		}
 		return AdminResponse{}
 	case "enroll-code", "enroll-token", "enroll-pushover", "ssh-import", "ssh-new":
@@ -271,6 +278,11 @@ func (b *broker) requestAdmin(p approve.Payload) AdminResponse {
 	}
 	if p.Action == "admin" && p.Admin == "enroll-code" && len(b.store.Passkeys()) == 0 {
 		return AdminResponse{Out: "not-required\n"}
+	}
+	if p.Action == "admin" && approve.AdminNeedsSeal(p.Admin) && b.seal.RequirePRFEnabled() && !b.seal.Unlocked() &&
+		!slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool { return b.seal.PRFWrapFingerprint(pk.ID) != "" }) {
+		// Refuse before queuing: no approval could open the seal for it.
+		return adminError(78, "the seal is closed and no registered passkey has a PRF wrap to open it; "+p.Admin+" cannot run until a passkey with a PRF wrap exists")
 	}
 	if len(b.admin) >= 64 {
 		return adminError(71, "too many admin requests")
@@ -327,7 +339,7 @@ func (b *broker) adminPayload(id string) (approve.Payload, bool) {
 	return a.payload, true
 }
 
-func (b *broker) approveAdmin(p approve.Payload, pk string) error {
+func (b *broker) approveAdmin(p approve.Payload, pk string, prf []byte) error {
 	if len(p.Once) != 1 {
 		return errors.New("admin approval must reference one request")
 	}
@@ -337,7 +349,7 @@ func (b *broker) approveAdmin(p approve.Payload, pk string) error {
 		return errors.New("admin request is no longer pending")
 	}
 	signed := p
-	signed.Once, signed.Nonce, signed.Exp = nil, nil, time.Time{}
+	signed.Once, signed.Nonce, signed.Exp, signed.PRFRequested = nil, nil, time.Time{}, false
 	if !bytes.Equal(approve.Canonical(signed), approve.Canonical(a.payload)) {
 		return errors.New("admin approval payload changed")
 	}
@@ -345,6 +357,18 @@ func (b *broker) approveAdmin(p approve.Payload, pk string) error {
 		return err
 	}
 	a.status = store.AdminApproved
+	if a.payload.Action == "admin" && approve.AdminNeedsSeal(a.payload.Admin) {
+		// Checked now, used only if the seal is closed when the enrolment
+		// runs. The output is unauthenticated: only the wrap unwrap trusts it.
+		switch {
+		case len(prf) == 0:
+			a.prfIssue = "the approval carried no PRF output (this passkey or browser did not return one)"
+		case b.seal.CheckPRFWrap(pk, prf) != nil:
+			a.prfIssue = "the approving passkey's PRF output does not open a seal wrap (it has none yet, or it is stale)"
+		default:
+			a.prf, a.prfPasskey = bytes.Clone(prf), pk
+		}
+	}
 	b.log(audit.Event{Type: "approve", Passkey: pk, Result: "ok", Detail: adminDetail(a.payload, id)})
 	return nil
 }
@@ -408,7 +432,7 @@ func (b *broker) redeemAdmin(id, tok, target string, consume bool) AdminResponse
 	}
 	published, err := b.store.ConsumeAdmin(id)
 	if published {
-		delete(b.admin, id)
+		b.dropAdmin(id)
 	}
 	if err != nil {
 		return adminError(70, "could not durably consume approval")
@@ -427,9 +451,17 @@ func (b *broker) expireAdmin() {
 			// Keep failed cleanups inaccessible and try again on a later event.
 			continue
 		}
-		delete(b.admin, id)
+		b.dropAdmin(id)
 	}
+}
 
+// dropAdmin forgets an admin request and zeroes any PRF output it held.
+func (b *broker) dropAdmin(id string) {
+	if a := b.admin[id]; a != nil {
+		clear(a.prf)
+		a.prf = nil
+	}
+	delete(b.admin, id)
 }
 
 func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResponse {
@@ -466,7 +498,11 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 			return adminError(64, "invalid account, set or token")
 		}
 		defer b.lockIdle()
-		if err = b.enrollmentKey(); err == nil {
+		var refused enrollmentRefused
+		if err = b.enrollmentKey(req); errors.As(err, &refused) {
+			return refused.AdminResponse
+		}
+		if err == nil {
 			if r := redeem(); r.Code != 0 {
 				return r
 			}
@@ -537,14 +573,49 @@ func (b *broker) validateCandidate(kind string, data []byte) (bool, error) {
 	return cfg.RequirePRF && !b.seal.RequirePRFEnabled(), err
 }
 
-func (b *broker) enrollmentKey() error {
+// enrollmentKey makes the seal available to one enrolment. An open seal
+// (an unlock, grant or held --once keeps it open) is used as it is.
+// Otherwise the seal opens for this operation alone: with the machine wrap,
+// or in PRF-only mode with the PRF output of the request's own approval. It
+// creates no unlock, grant or window; the caller's deferred lockIdle closes
+// it again because nothing holds it. Every such opening is audited.
+//
+// In PRF-only mode the request credential is checked (not consumed) first,
+// so a wrong token cannot use another request's PRF output and a failure
+// here keeps the approval redeemable. The caller's redeem consumes it.
+func (b *broker) enrollmentKey(req AdminRequest) error {
 	if b.seal.Unlocked() {
 		return nil
 	}
-	if b.seal.RequirePRFEnabled() {
-		return errors.New("unlock the broker with a PRF passkey first")
+	target := strings.Join(append([]string{req.Op}, req.Args...), " ")
+	passkey := ""
+	if !b.seal.RequirePRFEnabled() {
+		if err := b.seal.Unlock(nil, ""); err != nil {
+			return err
+		}
+	} else {
+		if r := b.redeemAdmin(req.RequestID, req.Token, target, false); r.Code != 0 {
+			b.log(audit.Event{Type: "admin-refused", Result: "refused", Word: "denied", Detail: req.Op})
+			return enrollmentRefused{r}
+		}
+		a := b.admin[req.RequestID]
+		if a.payload.Action != "admin" || a.payload.Admin != target {
+			return enrollmentRefused{adminError(78, "enrollment target does not match the approval")}
+		}
+		if len(a.prf) == 0 {
+			issue := a.prfIssue
+			if issue == "" {
+				issue = "the broker restarted after the approval, which drops its PRF output"
+			}
+			return fmt.Errorf("the seal is closed and PRF-only mode opens it only with the approval's PRF output, but %s; nothing was written. Cancel and approve again with a passkey that has a PRF wrap, or unlock first", issue)
+		}
+		if err := b.seal.Unlock(a.prf, a.prfPasskey); err != nil {
+			return fmt.Errorf("the approval's PRF output did not open the seal (%v); nothing was written", err)
+		}
+		passkey = a.prfPasskey
 	}
-	return b.seal.Unlock(nil, "")
+	b.log(audit.Event{Type: "seal", Passkey: passkey, Result: "ok", Detail: "open-for " + target})
+	return nil
 }
 
 // ReadInput reads a bounded root-provided admin input.

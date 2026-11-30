@@ -1245,11 +1245,11 @@ type buildExtra struct {
 	oldKey  *store.Passkey
 }
 
-// needsSealed: unlocking tiers or items, serving a sensitive request, and
-// verifying a deferred reference need the sealed tokens, so the assertion
-// should carry PRF output.
+// needsSealed: unlocking tiers or items, serving a sensitive request,
+// verifying a deferred reference and an enrolment that writes sealed data
+// need the seal open, so the assertion should carry PRF output.
 func needsSealed(p approve.Payload, x buildExtra) bool {
-	if p.Unlock != nil {
+	if p.Unlock != nil || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
 		return true
 	}
 	for _, id := range append(append([]string{}, p.Pending...), p.Once...) {

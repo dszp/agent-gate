@@ -432,10 +432,10 @@ func (b *broker) enrollSSH(req AdminRequest, redeem func() error) (string, error
 	if err != nil {
 		return "", errors.New("cannot prepare private key")
 	}
-	if err = b.enrollmentKey(); err != nil {
+	defer b.lockIdle()
+	if err = b.enrollmentKey(req); err != nil {
 		return "", err
 	}
-	defer b.lockIdle()
 	if err = redeem(); err != nil {
 		return "", err
 	}

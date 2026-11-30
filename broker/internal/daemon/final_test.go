@@ -422,7 +422,7 @@ func TestUnknownSensitiveInventoryRefusesArm(t *testing.T) {
 	}
 	f.b.mu.Lock()
 	defer f.b.mu.Unlock()
-	if !strings.Contains(w.Body.String(), "To re-enrol the sensitive token, keep the seal open with another unlock") {
+	if !strings.Contains(w.Body.String(), "To re-enrol the sensitive token, run opgate-admin enroll-token") {
 		t.Fatalf("refusal lacks the re-enrol guidance: %s", w.Body.String())
 	}
 	if f.b.grants.Armed() || !f.b.sensitiveUnknown("example") {

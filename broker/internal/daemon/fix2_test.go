@@ -227,7 +227,7 @@ func TestEnrollmentPreconditionsPreserveApprovedRequest(t *testing.T) {
 	f.b.seal.Lock()
 	f.b.mu.Unlock()
 	operation.Input = []byte("project-token")
-	if r := f.adminRPC(0, operation); r.Code != 70 || !strings.Contains(r.Detail, "unlock the broker") {
+	if r := f.adminRPC(0, operation); r.Code != 70 || !strings.Contains(r.Detail, "carried no PRF output") {
 		t.Fatalf("missing enrollment key: %+v", r)
 	}
 	if r := f.adminRPC(0, poll); r.Code != 0 {

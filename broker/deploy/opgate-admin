@@ -285,23 +285,27 @@ await_grant() { # deadline in centiseconds, token file
 }
 
 request_grant() { # allow-not-required, poll operation, request arguments
-    local allow_skip="$1" poll="$2" reply token token_file deadline rc=0; shift 2
+    local allow_skip="$1" poll="$2" reply token token_file deadline request_err rc=0; shift 2
     check_build_dir
     if [[ -z "$WORK" ]]; then WORK="$(/usr/bin/mktemp -d -- "$B/request.XXXXXXXX")"; fi
     REQUEST_REPLY="$(/usr/bin/mktemp -- "$WORK/reply.XXXXXXXX")"
+    request_err="$(/usr/bin/mktemp -- "$WORK/error.XXXXXXXX")"
     monotonic_clock
     deadline=$((CLOCK + APPROVAL_SECONDS * 100))
     check_admin request
     "$TIMEOUT" --signal=KILL "$APPROVAL_SECONDS" "$OPGATE" admin request "$@" \
-        </dev/null >"$REQUEST_REPLY" 2>/dev/null &
+        </dev/null >"$REQUEST_REPLY" 2>"$request_err" &
     ADMIN_PID=$!
     wait "$ADMIN_PID" || rc=$?
     ADMIN_PID=""
     case "$rc" in
         0) ;;
         124|137) die "admin request timed out";;
-        *) die "admin request failed (exit $rc)";;
+        # The daemon's refusal (for example: no passkey can open the seal
+        # for this enrolment) says why; show its first line.
+        *) die "admin request failed (exit $rc)$(/usr/bin/head -c 512 -- "$request_err" | /usr/bin/head -n 1 | clean | /usr/bin/sed 's/^opgate: /: /')";;
     esac
+    /usr/bin/rm -f -- "$request_err"
     reply="$(<"$REQUEST_REPLY")"
     if [[ "$reply" == not-required && "$allow_skip" == 1 ]]; then return 0; fi
     if [[ "$reply" =~ $RESPONSE_FORMAT ]]; then

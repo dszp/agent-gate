@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -53,6 +54,14 @@ type Install struct{ Commit, Subject, DiffStat, SHA256 string }
 
 // ConfigChange describes a config file change the owner is approving.
 type ConfigChange struct{ File, Diff, NewSHA256 string }
+
+// AdminNeedsSeal reports whether an admin operation writes sealed data (an
+// account token or an SSH key). Approving one requests PRF output so the
+// broker can open the seal for that operation alone.
+func AdminNeedsSeal(target string) bool {
+	op, _, _ := strings.Cut(target, " ")
+	return op == "enroll-token" || op == "ssh-import" || op == "ssh-new"
+}
 
 // ErrInvalidPayload is returned by Validate.
 var ErrInvalidPayload = errors.New("approve: invalid payload")

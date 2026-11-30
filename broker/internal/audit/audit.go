@@ -35,7 +35,7 @@ var decisionTypes = map[string]bool{
 	"web-approve": true, "web-deny": true, "web-lock": true,
 	"admin-request": true, "admin-consume": true, "admin-operation": true,
 	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
-	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true,
+	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true, "seal": true,
 	"config-reload": true, "ssh-sign": true, "startup": true, "shutdown": true,
 }
 

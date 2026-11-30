@@ -267,9 +267,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if id, ok := strings.CutPrefix(p.Admin, "remove-passkey "); ok {
 			return nil, b.removePasskey(pk, id)
 		}
-		return nil, b.approveAdmin(p, pk.ID)
+		return nil, b.approveAdmin(p, pk.ID, prf)
 	case "install", "config":
-		return nil, b.approveAdmin(p, pk.ID)
+		return nil, b.approveAdmin(p, pk.ID, nil)
 	case "approve", "once", "unlock":
 	default:
 		return nil, errors.New("unsupported approval action")
@@ -350,7 +350,7 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 			return nil, err
 		}
 		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0) && len(b.names.SensitiveUnknown) > 0 {
-			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds. To re-enrol the sensitive token, keep the seal open with another unlock (an item or an SSH group) or a held --once grant, then run opgate-admin enroll-token; in PRF-only mode this refusal closes the seal again", strings.Join(b.names.SensitiveUnknown, ", "))
+			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds. To re-enrol the sensitive token, run opgate-admin enroll-token; its approval opens the seal for the enrolment", strings.Join(b.names.SensitiveUnknown, ", "))
 		}
 	}
 	b.planLookups(plan)
