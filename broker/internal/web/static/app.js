@@ -312,6 +312,14 @@ function renderUnlock() {
   }
 }
 
+// serveText is the server's served-now state for one approved ref, with
+// times in local time like the rest of the page.
+function serveText(v) {
+  const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  if (!v.served) return `Not served · ${v.locked}`;
+  return ['Served now', ...v.holds.map((h) => `${h.what} until ${hhmm(h.until)}` + (h.usesLeft ? ` (${h.usesLeft} uses left)` : ''))].join(' · ');
+}
+
 function renderApproved() {
   const b = section('approved');
   if (!S.approved.length) {
@@ -322,7 +330,8 @@ function renderApproved() {
     const card = el('div', { class: 'card' }, el('div', { class: 'title' }, proj.project));
     for (const r of proj.refs) {
       card.append(el('div', { class: 'spread row' },
-        el('div', {}, el('div', {}, r.display), el('code', {}, r.ref), el('div', { class: 'meta' }, `approved ${when(r.approvedAt)}`)),
+        el('div', {}, el('div', {}, r.display), el('code', {}, r.ref), el('div', { class: 'meta' }, `approved ${when(r.approvedAt)}`),
+          el('div', { class: 'serve ' + (r.serve.served ? 'on' : 'off') }, serveText(r.serve))),
         el('button', { type: 'button', class: 'danger', onclick: () => runAction({ revoke: [r.id] }, 'Revoked.') }, 'Revoke')));
     }
     b.append(card);

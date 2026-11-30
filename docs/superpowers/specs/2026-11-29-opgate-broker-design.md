@@ -503,7 +503,16 @@ Removing an item locks it.
   a page that a reload replaced is refused. The 30-second poll stays as a
   fallback. The page does not redraw while a passkey prompt is open or a
   text field has focus; it redraws afterwards.
-  4. **Approved refs:** per project, with Revoke.
+  4. **Approved refs:** per project, with Revoke. Each ref has one status
+     line computed by the server in `/api/state` from the project-serving
+     rules: "Served now · Daily arm until HH:MM" for a ref outside any
+     sensitive item; for a ref of an `op-ref` item, "Served now · <item
+     label> until HH:MM" (budget items add the uses left), because the
+     item's unlock alone serves it and the daily arm is not consulted.
+     Otherwise "Not served · <what is missing>" ("Daily arm off", "<item
+     label> locked", the item does not list the project, a per-use item,
+     a sensitive vault without an item). Times are local; the line
+     re-renders on every pushed refresh.
   5. **Activity:** collapsed by default, headed "Activity — N in the last 3
      days"; opened, it lists those decisions, newest first, at most 200.
      `/activity` is a separate view of the same page that pages back through

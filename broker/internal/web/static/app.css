@@ -31,6 +31,9 @@ code, .mono { font: .8rem ui-monospace, SFMono-Regular, Menlo, monospace; }
 code, .title, .display, #bar-list li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .ref { display: block; }
 .hint, .meta { color: var(--muted); font-size: .85rem; }
+.serve { font-size: .85rem; }
+.serve.on { color: var(--ok); }
+.serve.off { color: var(--muted); }
 .empty { color: var(--muted); font-size: .9rem; padding: .5rem 0; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: .75rem; padding: .75rem; margin: .5rem 0; }
 .card.sensitive { background: var(--warn-bg); border-color: var(--warn-line); border-left-width: .35rem; }

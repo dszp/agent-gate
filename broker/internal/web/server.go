@@ -824,10 +824,66 @@ type statusView struct {
 }
 
 type refView struct {
-	ID         string `json:"id"`
-	Ref        string `json:"ref"`
-	Display    string `json:"display"`
-	ApprovedAt string `json:"approvedAt"`
+	ID         string    `json:"id"`
+	Ref        string    `json:"ref"`
+	Display    string    `json:"display"`
+	ApprovedAt string    `json:"approvedAt"`
+	Serve      serveView `json:"serve"`
+}
+
+// serveView says whether an approved ref is served right now. Served lists
+// what holds it open (each must hold); Locked names what is missing. The
+// page formats the times in local time.
+type serveView struct {
+	Served bool       `json:"served"`
+	Holds  []holdView `json:"holds,omitempty"`
+	Locked string     `json:"locked,omitempty"`
+}
+
+type holdView struct {
+	What     string `json:"what"`
+	Until    string `json:"until"`
+	UsesLeft int    `json:"usesLeft,omitempty"`
+}
+
+// serveState applies the project-serving rules of policy.Decide to a
+// standing approval: a ref of an op-ref item is served while that item is
+// unlocked (window or budget mode, project listed); any other ref while the
+// daily arm is on, unless its vault is sensitive.
+func serveState(a store.Approval, items config.Items, names store.NameCache, snap grants.Status) serveView {
+	r, err := manifest.ParseRef(a.Ref)
+	if err != nil {
+		return serveView{Locked: "reference cannot be parsed"}
+	}
+	for _, n := range sortedKeys(items.Items) {
+		it := items.Items[n]
+		ir, err := manifest.ParseRef(it.Ref)
+		if it.Kind != "op-ref" || err != nil || ir.Vault != r.Vault || ir.Item != r.Item {
+			continue
+		}
+		label := it.Label
+		if label == "" {
+			label = n
+		}
+		switch {
+		case !slices.Contains(it.Projects, "*") && !slices.Contains(it.Projects, a.Project):
+			return serveView{Locked: label + " does not list this project"}
+		case it.Mode == "per-use":
+			return serveView{Locked: label + " needs a one-time approval for each use"}
+		}
+		until, ok := snap.Items[n]
+		if !ok {
+			return serveView{Locked: label + " locked"}
+		}
+		return serveView{Served: true, Holds: []holdView{{What: label, Until: stamp(until), UsesLeft: snap.Budgets[n]}}}
+	}
+	if names.SensitiveVaults[r.Vault] || slices.Contains(names.SensitiveUnknown, a.Account) {
+		return serveView{Locked: "sensitive vault without an item"}
+	}
+	if snap.Arm.IsZero() {
+		return serveView{Locked: "Daily arm off"}
+	}
+	return serveView{Served: true, Holds: []holdView{{What: "Daily arm", Until: stamp(snap.Arm)}}}
 }
 
 type projectView struct {
@@ -964,7 +1020,8 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	byProject := map[string][]refView{}
 	for _, a := range s.d.Store.Approvals() {
-		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), visible(accountDisplay(a.Account, displayName(a.Account, a.Ref, names))), stamp(a.ApprovedAt)})
+		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), visible(accountDisplay(a.Account, displayName(a.Account, a.Ref, names))), stamp(a.ApprovedAt),
+			serveState(a, *s.d.Items, names, snap)})
 	}
 	for _, p := range sortedKeys(byProject) {
 		refs := byProject[p]
