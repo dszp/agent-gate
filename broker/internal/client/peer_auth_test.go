@@ -2,6 +2,7 @@ package client
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"golang.org/x/sys/unix"
 )
 
 // The fake brokers in this package's tests run as the test's own UID.
@@ -87,9 +89,17 @@ func TestProductionLookupNamesBrokerUser(t *testing.T) {
 	}
 }
 
+// capture is what a raw listener observed on one connection. Err is set when
+// the listener did not reach a clean EOF; the byte counts are then not trusted.
+type capture struct {
+	data, oob, fds int
+	err            error
+}
+
 // rawCapture accepts one connection and records every payload byte and every
-// ancillary (SCM_RIGHTS) byte until EOF, independent of the RPC server.
-func rawCapture(t *testing.T) (sock string, got <-chan [2]int) {
+// ancillary byte until EOF, independent of the RPC server. Descriptors passed
+// with SCM_RIGHTS are counted and closed at once.
+func rawCapture(t *testing.T) (sock string, got <-chan capture) {
 	t.Helper()
 	sock = filepath.Join(sockDir(t), "raw")
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
@@ -97,35 +107,63 @@ func rawCapture(t *testing.T) (sock string, got <-chan [2]int) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	ch := make(chan [2]int, 1)
+	ch := make(chan capture, 1)
 	go func() {
-		c, err := l.AcceptUnix()
+		var c capture
+		defer func() { ch <- c }()
+		conn, err := l.AcceptUnix()
 		if err != nil {
-			ch <- [2]int{-1, -1}
+			c.err = err
 			return
 		}
-		defer c.Close()
-		c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		var data, oob int
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		buf, obuf := make([]byte, 4096), make([]byte, 4096)
 		for {
-			n, on, _, _, err := c.ReadMsgUnix(buf, obuf)
-			data, oob = data+n, oob+on
-			if err != nil {
-				if !errors.Is(err, os.ErrDeadlineExceeded) {
-					ch <- [2]int{data, oob}
-				} else {
-					ch <- [2]int{-2, -2}
-				}
-				return
+			n, on, flags, _, err := conn.ReadMsgUnix(buf, obuf)
+			c.data, c.oob = c.data+n, c.oob+on
+			if flags&unix.MSG_CTRUNC != 0 {
+				c.err = errors.New("ancillary data truncated")
 			}
-			if n == 0 && on == 0 {
-				ch <- [2]int{data, oob}
+			if on > 0 {
+				msgs, perr := unix.ParseSocketControlMessage(obuf[:on])
+				if perr != nil && c.err == nil {
+					c.err = perr
+				}
+				for _, m := range msgs {
+					fds, ferr := unix.ParseUnixRights(&m)
+					if ferr != nil && c.err == nil {
+						c.err = ferr
+					}
+					for _, fd := range fds {
+						unix.Close(fd)
+						c.fds++
+					}
+				}
+			}
+			switch {
+			case errors.Is(err, io.EOF), err == nil && n == 0 && on == 0:
+				return // clean EOF
+			case err != nil:
+				if c.err == nil {
+					c.err = err
+				}
 				return
 			}
 		}
 	}()
 	return sock, ch
+}
+
+func waitCapture(t *testing.T, got <-chan capture) capture {
+	t.Helper()
+	select {
+	case c := <-got:
+		return c
+	case <-time.After(6 * time.Second):
+		t.Fatal("listener never finished")
+		return capture{}
+	}
 }
 
 // The refusal happens before the first byte: nothing, not even the manifest
@@ -141,19 +179,18 @@ func TestWrongUIDListenerReceivesNoBytes(t *testing.T) {
 		if r.code != 71 {
 			t.Fatalf("%v: got %d %q", args, r.code, r.err)
 		}
-		select {
-		case n := <-got:
-			if n != [2]int{0, 0} {
-				t.Fatalf("%v: listener received %d payload bytes and %d ancillary bytes (-2 = no EOF)", args, n[0], n[1])
-			}
-		case <-time.After(6 * time.Second):
-			t.Fatalf("%v: listener never finished", args)
+		c := waitCapture(t, got)
+		if c.err != nil {
+			t.Fatalf("%v: capture failed: %v", args, c.err)
+		}
+		if c.data != 0 || c.oob != 0 || c.fds != 0 {
+			t.Fatalf("%v: listener received %d payload bytes, %d ancillary bytes, %d descriptors", args, c.data, c.oob, c.fds)
 		}
 	}
 }
 
-// Sanity check for rawCapture: with the right UID the same listener does see
-// the marker, descriptor and request.
+// Control for rawCapture: with the right UID the same listener does see the
+// marker, the manifest descriptor and the request.
 func TestRawCaptureSeesTraffic(t *testing.T) {
 	sock, got := rawCapture(t)
 	old := baseDeadline
@@ -163,9 +200,12 @@ func TestRawCaptureSeesTraffic(t *testing.T) {
 	if r.code != 71 {
 		t.Fatalf("got %d %q", r.code, r.err)
 	}
-	n := <-got
-	if n[0] <= 0 || n[1] <= 0 {
-		t.Fatalf("listener saw %v, want payload and SCM_RIGHTS", n)
+	c := waitCapture(t, got)
+	if c.err != nil {
+		t.Fatalf("capture failed: %v", c.err)
+	}
+	if c.data <= 0 || c.oob <= 0 || c.fds != 1 {
+		t.Fatalf("listener saw %+v, want payload and one SCM_RIGHTS descriptor", c)
 	}
 }
 

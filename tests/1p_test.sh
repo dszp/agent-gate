@@ -488,11 +488,19 @@ test_opgate_ignores_path_and_bad_override() {
     assert_eq "shadowed stat still routes" "$out" "opgate-ran"
     rm -f "$TMP/bin/stat"
     # relative and abstract-looking overrides are ignored, never narrowed to
-    python3 -c "$SOCK_UP" "$TMP/rel.sock"
+    # Both names exist as eligible filesystem sockets in the working directory,
+    # so only the absolute-path rule can explain falling back to production.
+    python3 -c "$SOCK_UP" "$TMP/rel.sock"; python3 -c "$SOCK_UP" "$TMP/@rel.sock"
     for bad in rel.sock @rel.sock; do
-        (cd "$TMP" && OPGATE_SOCKET="$bad" bash "$ONEP" read op://x/y/z >/dev/null 2>&1)
-        assert_contains "override '$bad' ignored" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "SOCKET=$OPGATE_TEST_DIR/opgate.sock"
+        rm -f "$XDG_RUNTIME_DIR/opgate.env"
+        (cd "$TMP" && OPGATE_SOCKET="$bad" bash "$ONEP" read op://x/y/z >/dev/null 2>&1); rc=$?
+        assert_exit "override '$bad' exit" "$rc" "0"
+        assert_contains "override '$bad' ignored" "$(cat "$XDG_RUNTIME_DIR/opgate.env" 2>/dev/null)" "SOCKET=$OPGATE_TEST_DIR/opgate.sock"
     done
+    # control: the same socket given by absolute path is accepted
+    rm -f "$XDG_RUNTIME_DIR/opgate.env"
+    OPGATE_SOCKET="$TMP/@rel.sock" run read op://x/y/z >/dev/null 2>&1
+    assert_contains "absolute override accepted" "$(cat "$XDG_RUNTIME_DIR/opgate.env" 2>/dev/null)" "SOCKET=$TMP/@rel.sock"
     # an override that passes the check narrows to it
     python3 -c "$SOCK_UP" "$TMP/alt.sock"
     OPGATE_SOCKET="$TMP/alt.sock" run read op://x/y/z >/dev/null 2>&1

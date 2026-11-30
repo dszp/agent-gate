@@ -92,15 +92,20 @@ The same backup also holds `machine-always.key` and `always/pushover.bin`. That 
 
 When you turn on `require_prf`, destroy every backup of `/var/lib/opgate` taken before the change. If you can't account for every copy, treat the sealed secrets as exposed and rebuild the sealed store under a new data key:
 
-1. Stop opgate.
-2. If `/etc/opgate/opgate.toml` has `require_prf = true`, set it to `false` in that file as root. Without this, opgate refuses to start: the passkeys in `state/` stay registered, but the new store has no PRF wraps for them.
-3. As root, move `/var/lib/opgate/sealed/` aside and destroy it.
-4. Start opgate. It creates a new data key and a new `machine-always.key`.
-5. In 1Password, revoke the old service-account tokens and issue new ones. Enrol each with `opgate-admin enroll-token`.
-6. In Pushover, replace opgate's application token so the copy in the backup stops working. Enrol the new one with `opgate-admin enroll-pushover`. Until you do, opgate sends no notifications.
-7. For each SSH group whose key opgate seals, create a new key with `opgate-admin ssh-new`. Install the new public key on every destination host, then remove the old public key from each host's `authorized_keys`. Until you remove it, the old private key in the backup still logs in. `ssh-new` does not apply to groups whose key lives in a 1Password item; rotate those keys in 1Password and update the group's `public_key`.
-8. Unlock once from the iPhone and once from the Mac, so each passkey gets a new PRF wrap. The audit log shows a `prf-wrap-add` event for each.
-9. While that PRF unlock is still active, set `require_prf = true` again with `opgate-admin config opgate` and approve the change on the page.
+Run every `opgate-admin` command below as root on a terminal. Each enrolment command prints a request ID and waits until the owner approves it on the opgate page. Notifications don't work until step 6, so open the page directly.
+
+1. Stop opgate: `systemctl stop opgate`.
+2. If `/etc/opgate/opgate.toml` has `require_prf = true`, edit that file as root and set `require_prf = false`. Keep it a root-owned file with mode 0644. Without this, opgate refuses to start: the passkeys in `state/` stay registered, but the new store has no PRF wraps for them.
+3. Move `/var/lib/opgate/sealed/` aside and destroy it.
+4. Start opgate: `systemctl start opgate`. It creates a new data key and a new `machine-always.key`.
+5. In 1Password, revoke the old service-account tokens and issue new ones. Enrol each with `opgate-admin enroll-token <account> <set>`, for example `opgate-admin enroll-token example-account shared`. The command asks for the token without echoing it; you can also pipe it in on stdin. Repeat for every account and set in `opgate.toml`.
+6. In Pushover, replace opgate's application token so the copy in the backup stops working. Enrol the new one with `opgate-admin enroll-pushover`, which reads the token the same way. Until you do, opgate sends no notifications.
+7. Replace the SSH keys:
+   - For each SSH group whose key opgate seals, run `opgate-admin ssh-new <group>`. Install the new public key on every destination host, then remove the old public key from each host's `authorized_keys`. Until you remove it, the old private key in the backup still logs in.
+   - For each group whose key lives in a 1Password item, `ssh-new` does not apply. Rotate the key in 1Password, put the new public key in the group's `public_key` in your copy of `items.toml`, and apply it with `opgate-admin config items < /root/items.toml` (the complete file, not a fragment). Then swap the public keys on the destination hosts in the same way.
+8. Unlock once from the iPhone and once from the Mac, with each passkey you intend to use for recovery, so each gets a new PRF wrap.
+9. Confirm on the opgate page that every registered passkey shows a PRF wrap. The audit log, `/var/log/opgate/audit.jsonl`, also has a `prf-wrap-add` entry with each passkey's ID; check that the entries are newer than step 4, because the log survives the reset. Remove any passkey you won't use, or unlock with it, before you continue.
+10. While a PRF unlock is still active, copy `/etc/opgate/opgate.toml`, set `require_prf = true` in the copy, and apply the complete file with `opgate-admin config opgate < /root/opgate.toml`. Approve the change on the page.
 
 ### How `1p` changes when opgate runs
 
