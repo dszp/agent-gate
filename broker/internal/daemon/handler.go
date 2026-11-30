@@ -192,7 +192,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			event.Type, event.Result, event.Word = "refused", "refused", resp.Word
-			b.logRefusal(event)
+			b.logLimited(event)
 		}
 	}()
 	// Deferred calls run last-first, so each guard below sits after a
@@ -217,7 +217,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		if len(req.Args) > 0 {
 			what = req.Args[0]
 		}
-		err := b.lock(grants.LockTarget(what))
+		err := b.lock(grants.LockTarget(what), &caller)
 		b.mu.Unlock()
 		if err != nil {
 			return failure("not_found", err.Error()), nil
@@ -356,10 +356,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	}
 }
 
-// refusalsPerMinute bounds refused-request events per caller UID. Any local
-// agent can cause refusals at no cost; past the bound they are counted and
-// the count is written as one refused-summary event when that UID's next
-// window opens.
+// refusalsPerMinute bounds the events per caller UID that cost the caller
+// no approval: refusals, no-op locks and admin requests. Past the bound
+// they are counted and the count is written as one refused-summary event
+// when that UID's next window opens.
 const refusalsPerMinute = 30
 
 type refusalWindow struct {
@@ -367,8 +367,8 @@ type refusalWindow struct {
 	count, suppressed int
 }
 
-// logRefusal needs b.mu.
-func (b *broker) logRefusal(e audit.Event) {
+// logLimited needs b.mu.
+func (b *broker) logLimited(e audit.Event) {
 	uid := -1
 	if e.Caller != nil {
 		uid = e.Caller.UID
@@ -381,7 +381,7 @@ func (b *broker) logRefusal(e audit.Event) {
 	if w == nil || now.Sub(w.start) >= time.Minute {
 		if w != nil && w.suppressed > 0 {
 			b.log(audit.Event{Type: "refused-summary", Result: "refused", Caller: &audit.Caller{UID: uid},
-				Detail: fmt.Sprintf("%d similar refusals suppressed since %s", w.suppressed, w.start.UTC().Format(time.RFC3339))})
+				Detail: fmt.Sprintf("%d similar events suppressed since %s", w.suppressed, w.start.UTC().Format(time.RFC3339))})
 		}
 		if len(b.refusals) >= 1024 {
 			for k, old := range b.refusals {
@@ -658,20 +658,40 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	})
 }
 
-func (b *broker) lock(target grants.Target) error {
+// lock needs b.mu. caller is the client that asked, nil for the page (which
+// writes its own web-lock event). A lock that ended a grant is a decision
+// event; one that changed nothing costs no approval, so it goes through the
+// caller's rate-limited window and never reaches decisions.jsonl.
+func (b *broker) lock(target grants.Target, caller *audit.Caller) error {
 	if target.Kind == "item" {
 		if _, ok := b.items.Items[target.Name]; !ok {
 			return fmt.Errorf("unknown lock target")
 		}
 	}
-	b.grants.Lock(target)
+	changed := b.grants.Lock(target)
 	b.cancelOpenIfChanged()
+	discarded := 0
 	if target.Kind == "item" {
-		b.clearOnceFor(target.Name)
+		discarded = b.clearOnceFor(target.Name)
 	} else {
-		b.clearOnce()
+		discarded = b.clearOnce()
 	}
 	b.lockIdle()
-	b.log(audit.Event{Type: "lock", Item: target.Name, Result: "ok"})
+	e := audit.Event{Type: "lock", Result: "ok", Caller: caller}
+	if target.Kind == "item" {
+		e.Item = target.Name
+	} else {
+		e.Tier = target.Kind
+		if target.Name != "" {
+			e.Tier = target.Name
+		}
+	}
+	switch {
+	case changed || discarded > 0:
+		b.log(e)
+	case caller != nil:
+		e.Type = "lock-noop"
+		b.logLimited(e)
+	}
 	return nil
 }

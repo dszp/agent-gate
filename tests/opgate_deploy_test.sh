@@ -104,6 +104,14 @@ case "\$2" in
            fi;;
   consume|approval-status) [[ \$3 == req-42 && \$4 == --token-file && \$(stat -c '%a' "\$5") == 600 &&
                 \$(cat "\$5") == "$TOKEN" ]] || exit 79
+           if [[ -e "$TMP/noop_run" ]]; then
+               # Another opgate-admin takes and releases the lock, changing nothing.
+               cat "$R/var/lib/opgate-build/generation" >"$TMP/noop_generation_before" 2>/dev/null || echo none >"$TMP/noop_generation_before"
+               echo 1 >"$TMP/validate_rc"
+               printf 'x = 1\n' | bash "$ADMIN" config items >"$TMP/noop_out" 2>&1 || true
+               rm -f "$TMP/validate_rc"
+               cat "$R/var/lib/opgate-build/generation" >"$TMP/noop_generation" 2>/dev/null || echo none >"$TMP/noop_generation"
+           fi
            if [[ -e "$TMP/race_install" ]]; then
                # Another install completes while this one waits for approval.
                printf '99\n' >"$R/var/lib/opgate-build/generation"
@@ -295,6 +303,20 @@ test_install_refuses_after_concurrent_change() {
     assert_eq "other run's binary kept" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OTHER-BINARY"
     assert_eq "commit not recorded" "$(cat "$R/var/lib/opgate-build/installed-commit")" "$C0"
     assert_not_contains "no restart" "$(stub_log)" "systemctl restart opgate"
+    teardown
+}
+
+# Re-review Minor 2: a run that takes the lock but changes nothing does not
+# void an install that waits for approval.
+test_install_survives_noop_run_during_wait() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/noop_run"; echo 0 > "$TMP/consume_rc"
+    echo "$C0" > "$R/var/lib/opgate-build/installed-commit"
+    local out rc
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
+    assert_exit "install after a no-op run" "$rc" "0"
+    assert_eq "no-op run left the generation" "$(cat "$TMP/noop_generation")" "$(cat "$TMP/noop_generation_before")"
+    assert_eq "approved binary installed" "$(cat "$R/usr/local/libexec/opgate/opgate")" "NEW-BINARY"
+    assert_contains "the no-op run took the lock and was refused" "$(cat "$TMP/noop_out")" "does not validate"
     teardown
 }
 
@@ -1135,6 +1157,7 @@ test_build_source_rejected
 test_install_consume_refuses
 test_install_approved
 test_install_refuses_after_concurrent_change
+test_install_survives_noop_run_during_wait
 test_builder_mounts
 test_build_artifact_checks
 test_external_assembly_include

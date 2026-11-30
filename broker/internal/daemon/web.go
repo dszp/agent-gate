@@ -40,7 +40,7 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
 			Apply: b.apply, Deny: b.deny, AddPasskey: b.addPasskey, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
-			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what) },
+			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what, nil) },
 		})
 	}
 	if len(pages) == 0 {
@@ -349,7 +349,7 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 			return nil, err
 		}
 		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0) && len(b.names.SensitiveUnknown) > 0 {
-			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds", strings.Join(b.names.SensitiveUnknown, ", "))
+			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds. To re-enrol the sensitive token, keep the seal open with another unlock (an item or an SSH group) or a held --once grant, then run opgate-admin enroll-token; in PRF-only mode this refusal closes the seal again", strings.Join(b.names.SensitiveUnknown, ", "))
 		}
 	}
 	b.planLookups(plan)
@@ -661,6 +661,11 @@ func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) (
 	}
 	if err := b.verifyPRFWrap(pk, prf, platform, !required); err != nil {
 		return false, err
+	}
+	if b.cfg.RequirePRF && !required && !b.seal.PRFUnlocked() {
+		// The machine-wrap fallback ran: this unlock proves no PRF wrap, so
+		// it cannot start the switch.
+		return false, nil
 	}
 	if b.cfg.RequirePRF && !required {
 		// The configured switch waits until every passkey is ready. The

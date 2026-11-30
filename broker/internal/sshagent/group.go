@@ -160,6 +160,10 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 // returned. The algorithm string must agree with the key type and, for RSA,
 // with the signature flags. Anything else (git commit signing, SSHSIG, an
 // arbitrary blob) is refused so the agent cannot be used as a signing oracle.
+// maxUser bounds the remote user name. It is shown on the approval page and
+// persisted with the pending row; real user names are far shorter.
+const maxUser = 64
+
 func parseUserauth(data []byte, pub ssh.PublicKey, flags agent.SignatureFlags) (user, hostFP string, err error) {
 	bad := errors.New("not an ssh userauth request")
 	r := data
@@ -183,7 +187,7 @@ func parseUserauth(data []byte, pub ssh.PublicKey, flags agent.SignatureFlags) (
 	}
 	r = r[1:]
 	u, ok := str()
-	if !ok {
+	if !ok || len(u) > maxUser {
 		return "", "", bad
 	}
 	service, ok := str()

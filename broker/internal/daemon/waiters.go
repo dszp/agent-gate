@@ -109,20 +109,26 @@ func (b *broker) onceAvailable(w *waiter) bool {
 
 // clearOnceFor discards the one-time grants for one configured item: its
 // SSH signatures, or refs in its 1Password item. Other grants stay.
-func (b *broker) clearOnceFor(name string) {
+func (b *broker) clearOnceFor(name string) int {
 	item := b.items.Items[name]
+	n := 0
 	for key, grant := range b.onceKeys {
 		t := grant.target
 		if t.Item == "ssh-sign "+name || (item.Ref != "" && t.Ref != "" && sameItem(item.Ref, t.Ref)) {
 			b.discardOnce(key)
+			n++
 		}
 	}
+	return n
 }
 
-func (b *broker) clearOnce() {
+// clearOnce discards every one-time grant and reports how many there were.
+func (b *broker) clearOnce() int {
+	n := len(b.onceKeys)
 	for key := range b.onceKeys {
 		b.discardOnce(key)
 	}
+	return n
 }
 
 func (b *broker) waitFor(ctx context.Context, timeout time.Duration, row store.Pending, w *waiter) (res rpc.Resp) {

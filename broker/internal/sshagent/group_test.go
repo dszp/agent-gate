@@ -644,3 +644,14 @@ func TestEmptySessionIDRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Re-review Minor 4: a remote user over 64 bytes is not a userauth request.
+func TestLongUserRefused(t *testing.T) {
+	s := edSigner(t)
+	if _, _, err := parseUserauth(userauth(s.PublicKey(), strings.Repeat("u", 65)), s.PublicKey(), 0); err == nil {
+		t.Fatal("65-byte user accepted")
+	}
+	if _, _, err := parseUserauth(userauth(s.PublicKey(), strings.Repeat("u", 64)), s.PublicKey(), 0); err != nil {
+		t.Fatal(err)
+	}
+}

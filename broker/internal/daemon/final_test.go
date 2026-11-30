@@ -34,14 +34,14 @@ func TestRefusalFloodIsRateLimitedPerUID(t *testing.T) {
 	f := newFixture(t)
 	for range refusalsPerMinute + 50 {
 		f.b.mu.Lock()
-		f.b.logRefusal(audit.Event{Type: "refused", Result: "refused", Caller: &audit.Caller{UID: 4242}})
+		f.b.logLimited(audit.Event{Type: "refused", Result: "refused", Caller: &audit.Caller{UID: 4242}})
 		f.b.mu.Unlock()
 	}
 	f.b.mu.Lock()
-	f.b.logRefusal(audit.Event{Type: "refused", Result: "refused", Caller: &audit.Caller{UID: 4343}})
+	f.b.logLimited(audit.Event{Type: "refused", Result: "refused", Caller: &audit.Caller{UID: 4343}})
 	// Open the next window for 4242 to flush its count.
 	f.b.refusals[4242].start = f.b.refusals[4242].start.Add(-61e9)
-	f.b.logRefusal(audit.Event{Type: "refused", Result: "refused", Caller: &audit.Caller{UID: 4242}})
+	f.b.logLimited(audit.Event{Type: "refused", Result: "refused", Caller: &audit.Caller{UID: 4242}})
 	f.b.mu.Unlock()
 	events, err := f.b.audit.Tail(1000)
 	if err != nil {
@@ -57,7 +57,7 @@ func TestRefusalFloodIsRateLimitedPerUID(t *testing.T) {
 			summary = e.Detail
 		}
 	}
-	if counts[4242] != refusalsPerMinute+1 || counts[4343] != 1 || !strings.HasPrefix(summary, "50 similar refusals suppressed") {
+	if counts[4242] != refusalsPerMinute+1 || counts[4343] != 1 || !strings.HasPrefix(summary, "50 similar events suppressed") {
 		t.Fatalf("counts %v, summary %q", counts, summary)
 	}
 }
@@ -422,6 +422,9 @@ func TestUnknownSensitiveInventoryRefusesArm(t *testing.T) {
 	}
 	f.b.mu.Lock()
 	defer f.b.mu.Unlock()
+	if !strings.Contains(w.Body.String(), "To re-enrol the sensitive token, keep the seal open with another unlock") {
+		t.Fatalf("refusal lacks the re-enrol guidance: %s", w.Body.String())
+	}
 	if f.b.grants.Armed() || !f.b.sensitiveUnknown("example") {
 		t.Fatal("armed, or the unknown inventory was not recorded")
 	}
@@ -492,7 +495,7 @@ func TestMachineModeFallsBackWhenPRFWrapDoesNotOpen(t *testing.T) {
 	key := f.key()
 	f.approve(key, map[string]any{"arm": "1h"}, bytes.Repeat([]byte{0x51}, 32))
 	f.b.mu.Lock()
-	f.b.lock(grants.All())
+	f.b.lock(grants.All(), nil)
 	f.b.mu.Unlock()
 	f.approve(key, map[string]any{"arm": "1h"}, bytes.Repeat([]byte{0x52}, 32))
 	if !f.b.grants.Armed() {
@@ -591,7 +594,7 @@ func TestSSHReasonNamesUserAndHost(t *testing.T) {
 	if got := sshReason(sshagent.SignRequest{User: "deploy"}); got != `SSH authentication as "deploy"` {
 		t.Fatal(got)
 	}
-	if got := sshReason(sshagent.SignRequest{User: "root", HostKey: "SHA256:abc"}); got != `SSH authentication as "root" to host key SHA256:abc` {
+	if got := sshReason(sshagent.SignRequest{User: "root", HostKey: "SHA256:abc"}); got != `SSH authentication to host key SHA256:abc as "root"` {
 		t.Fatal(got)
 	}
 }
@@ -632,7 +635,7 @@ func TestLockItemKeepsOtherOnceGrants(t *testing.T) {
 	f.b.onceKeys["mine"] = onceGrant{expiry: until, target: audit.Event{Ref: onceRef}}
 	f.b.onceKeys["other"] = onceGrant{expiry: until, target: audit.Event{Ref: testRef}}
 	f.b.onceKeys["ssh"] = onceGrant{expiry: until, target: audit.Event{Item: "ssh-sign deploy"}}
-	if err := f.b.lock(grants.Item("example")); err != nil {
+	if err := f.b.lock(grants.Item("example"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := f.b.onceKeys["mine"]; ok {
@@ -643,5 +646,104 @@ func TestLockItemKeepsOtherOnceGrants(t *testing.T) {
 	}
 	if _, ok := f.b.onceKeys["ssh"]; !ok {
 		t.Fatal("an SSH group's one-time grant was discarded")
+	}
+}
+
+// Re-review Important 1: a flood of client locks, most of them no-ops,
+// cannot rotate the earlier unlock out of decisions.jsonl; a lock that ends
+// a grant is a decision event naming its caller.
+func TestLockFloodKeepsDecisions(t *testing.T) {
+	f := newFixture(t)
+	small, err := audit.Open(t.TempDir(), 2000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.b.mu.Lock()
+	f.b.audit, f.b.writeAudit = small, small.Write
+	f.b.mu.Unlock()
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	caller := audit.Caller{UID: 4242}
+	for range 500 {
+		if r, _ := f.b.Handle(context.Background(), caller, rpc.Req{Op: "lock", Args: []string{"arm"}}, nil); !r.OK {
+			t.Fatalf("lock: %+v", r)
+		}
+	}
+	decisions, err := small.TailDecisions(10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unlocks, locks int
+	for _, e := range decisions {
+		switch e.Type {
+		case "unlock":
+			unlocks++
+		case "lock":
+			locks++
+			if e.Caller == nil || e.Caller.UID != 4242 || e.Tier != "arm" {
+				t.Fatalf("lock event %+v", e)
+			}
+		}
+	}
+	if unlocks != 1 || locks != 1 {
+		t.Fatalf("decisions after a lock flood: %d unlock, %d lock events", unlocks, locks)
+	}
+}
+
+// Re-review Important 1: admin requests share the per-UID window.
+func TestAdminRequestsRateLimited(t *testing.T) {
+	f := newFixture(t)
+	f.key()
+	for range refusalsPerMinute + 10 {
+		r := f.adminRPC(0, AdminRequest{Op: "request", Payload: approve.Payload{Action: "admin", Admin: "restart"}})
+		args := strings.Fields(r.Out)
+		if r.Code != 0 || len(args) != 2 {
+			t.Fatalf("request %#v", r)
+		}
+		f.adminRPC(0, AdminRequest{Op: "cancel", Args: args[:1]})
+	}
+	if n := len(eventsOf(t, f, "admin-request")); n != refusalsPerMinute {
+		t.Fatalf("%d admin-request events, want %d", n, refusalsPerMinute)
+	}
+}
+
+// Re-review Minor 1: a vault first seen while the account's sensitive
+// listing fails is treated as sensitive, never served through another set.
+func TestFirstSeenVaultDuringSensitiveFailureIsSensitive(t *testing.T) {
+	f := newFixture(t)
+	const fresh = "dddddddddddddddddddddddddd"
+	putFile(t, f.b.cfg.OpBin, `#!/bin/sh
+case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
+vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"},{"id":"`+fresh+`","name":"New"}]';;
+vault:sensitive-token) echo "listing failed" >&2; exit 1;;
+*) exit 1;;
+esac
+`, 0700)
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if !f.b.names.SensitiveVaults[fresh] || f.b.names.SensitiveVaults[testVault] {
+		t.Fatalf("sensitive vaults %v", f.b.names.SensitiveVaults)
+	}
+}
+
+// Re-review Minor 3: an unlock that fell back to the machine wrap never
+// starts the configured switch, so the approval is not refused at commit.
+func TestMachineFallbackDoesNotStartPRFSwitch(t *testing.T) {
+	f := newFixture(t)
+	a := f.key()
+	prfA := bytes.Repeat([]byte{0x41}, 32)
+	f.b.mu.Lock()
+	for _, platform := range []string{"ios", "macos"} {
+		if err := f.b.unlockNow(a.pk, prfA, platform); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.b.seal.Lock()
+	f.b.cfg.RequirePRF = true
+	f.b.mu.Unlock()
+	// Wrong PRF output: the wrap does not open, the machine wrap is used.
+	f.approve(a, map[string]any{"arm": "1h"}, bytes.Repeat([]byte{0x42}, 32))
+	if !f.b.grants.Armed() || f.b.seal.RequirePRFEnabled() {
+		t.Fatal("fallback unlock refused, or it switched to PRF-only")
 	}
 }

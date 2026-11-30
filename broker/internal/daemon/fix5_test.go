@@ -79,7 +79,7 @@ func TestLockWaitsForApprovalThenUnloadsKey(t *testing.T) {
 	w := assertWaits(t, approval, func() {
 		f.b.mu.Lock()
 		defer f.b.mu.Unlock()
-		if err := f.b.lock(grants.All()); err != nil {
+		if err := f.b.lock(grants.All(), nil); err != nil {
 			t.Error(err)
 		}
 	})

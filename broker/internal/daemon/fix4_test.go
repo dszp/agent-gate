@@ -166,7 +166,7 @@ func TestStandingApprovalEvidenceNeedsOwnWrapUnwrap(t *testing.T) {
 	prfA, prfB := bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x42}, 32)
 	f.approve(a, map[string]any{"arm": "1h"}, prfA) // iOS, provisions A's wrap
 	f.b.mu.Lock()
-	if err := f.b.lock(grants.All()); err != nil {
+	if err := f.b.lock(grants.All(), nil); err != nil {
 		t.Fatal(err)
 	}
 	f.b.mu.Unlock()

@@ -252,7 +252,7 @@ func (s *State) Lease(target Target) Lease {
 }
 
 // Lock clears the explicitly selected grant and invalidates its instance.
-func (s *State) Lock(target Target) {
+func (s *State) Lock(target Target) bool {
 	s.mu.Lock()
 	changed := false
 	switch target {
@@ -281,6 +281,7 @@ func (s *State) Lock(target Target) {
 	delete(s.instances, target)
 	s.mu.Unlock()
 	s.notify(changed)
+	return changed
 }
 
 func (s *State) Snapshot() Status {

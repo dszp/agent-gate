@@ -148,12 +148,12 @@ own_root() { # mode path
 lock_build() {
     exec 9<"$B"
     /usr/bin/flock -n 9 || die "another opgate-admin is running"
-    bump_generation
 }
 
-# Every holder of the build lock (install, config and their rollbacks) bumps
-# $B/generation once on taking it, so a run that released the lock can tell
-# whether anything else held it meanwhile. Caller holds the lock.
+# promote bumps $B/generation after every file it replaces (install,
+# config and their rollbacks), so an install that released the lock while
+# it waited can tell whether anything changed meanwhile. A run that only
+# takes the lock changes nothing and leaves it alone. Caller holds the lock.
 bump_generation() {
     local n=0 tmp
     trusted_path "$B/generation" file optional
@@ -430,6 +430,7 @@ promote() { # source target mode [approved SHA-256]
             printf 'opgate-admin: copy does not match approval\n' >&2
         elif helper /usr/bin/mv -T -- "$PROMOTION" "$dst"; then
             PROMOTION=""
+            bump_generation
             return 0
         fi
     fi

@@ -293,7 +293,8 @@ func (b *broker) requestAdmin(p approve.Payload) AdminResponse {
 	b.admin[id] = a
 	b.notify(row, false)
 	b.wake()
-	b.log(audit.Event{Type: "admin-request", Result: "pending", Detail: adminDetail(p, id)})
+	// deploy can cause requests without approval; same window as refusals.
+	b.logLimited(audit.Event{Type: "admin-request", Result: "pending", Caller: &audit.Caller{UID: 0}, Detail: adminDetail(p, id)})
 	return AdminResponse{Out: id + " " + tok + "\n"}
 }
 

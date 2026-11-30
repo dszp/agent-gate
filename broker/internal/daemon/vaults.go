@@ -252,6 +252,29 @@ func (b *broker) discoverTokens(ctx context.Context, cfg *config.Config, items *
 				names.SensitiveVaults[id] = true
 			}
 		}
+		// A vault of that account seen for the first time now may be one
+		// the failed sensitive token would have listed; it counts as
+		// sensitive (served by no non-sensitive route) until a listing
+		// succeeds.
+		for _, key := range failed {
+			if key.Set != "sensitive" {
+				continue
+			}
+			known := map[string]bool{}
+			for id := range b.names.AccountVaults[key.Account] {
+				known[id] = true
+			}
+			for id, r := range b.names.Accounts {
+				if r.Account == key.Account {
+					known[id] = true
+				}
+			}
+			for id := range names.AccountVaults[key.Account] {
+				if !known[id] {
+					names.SensitiveVaults[id] = true
+				}
+			}
+		}
 	}
 	if _, err := validateSensitive(cfg, items, names, b.seal.Has); err != nil {
 		return nil, err

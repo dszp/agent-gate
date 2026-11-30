@@ -240,11 +240,12 @@ func (a sshAuthorization) valid(b *broker, name string, item config.Item, pub ss
 // to. The client supplies both, as it does the signed data; the page shows
 // them marked as agent text.
 func sshReason(req sshagent.SignRequest) string {
-	reason := fmt.Sprintf("SSH authentication as %q", req.User)
+	// The host key comes first: it has a fixed length, and the page may cut
+	// the end of a reason.
 	if req.HostKey != "" {
-		reason += " to host key " + req.HostKey
+		return fmt.Sprintf("SSH authentication to host key %s as %q", req.HostKey, req.User)
 	}
-	return reason
+	return fmt.Sprintf("SSH authentication as %q", req.User)
 }
 
 func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c *net.UnixConn, req sshagent.SignRequest) (sshAuthorization, string) {
