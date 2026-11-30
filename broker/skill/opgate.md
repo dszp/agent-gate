@@ -15,10 +15,10 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 
 | Command | Does |
 |---|---|
-| `opgate read <ref>` | Prints one secret value on stdout. |
+| `opgate read <ref>` | Prints one secret value on stdout. The ref must name a field; an item-level ref returns `unsupported`. |
 | `opgate inject [-i template] [-o file]` | Replaces each `{{ op://... }}` in the template, read from stdin without `-i`. `-o` writes a new mode-0600 file. |
 | `opgate run [--env-file f]... -- <cmd> [args]` | Runs the command with each `NAME=op://...` line set to its secret value. Other `NAME=value` lines are set as written. |
-| `opgate check` | Prints `available` if every ref in this project's manifest can be served now. |
+| `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
 | `opgate ref-id <ref>` | Prints the ID-only form of a ref. Needs open access. |
 | `opgate whoami`, `opgate status` | Shows the service account, or what is unlocked and for how long. |
 | `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
@@ -119,7 +119,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 
 `not_approved` does not always mean a request is waiting for the owner. Check the detail:
 
-- `queued as request <id>; approve on the opgate page`: a request is pending. Tell the owner the request ID and what it is for. Run the command again only after they say they approved it.
+- `queued as request <id>; approve on the opgate page`: a request is pending. Tell the owner the request ID and what it is for. Run the command again only after they say they approved it. A pending request that nobody waits on is dropped 24 hours after its last request.
 - `reference is not in the project manifest`: nothing was queued. Add the ref to `.agents/vault.json`, or ask the owner to, before asking again.
 - `project is not listed for this item`: nothing was queued. The sensitive item does not list this project; only the owner can change that.
 - `recently denied`: nothing was queued. The owner denied this ref a few minutes ago. Ask them in chat before asking again.

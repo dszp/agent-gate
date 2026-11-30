@@ -16,6 +16,8 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
 ## First install
 
+Run every root command on this page from a root login that does not descend from the owner's account: the VM console, or SSH as root from another machine with a key that is not forwarded into the host. Don't use `sudo` from the owner's shell, and don't keep a root shell in the owner's tmux server or editor terminal: an agent running as the owner can record a typed password, type into a tmux pane, or inject terminal input, and so can type the `yes` these scripts ask for. Set `dev.tty.legacy_tiocsti = 0` in `/etc/sysctl.d/` before you start. [The root prerequisite](../../docs/security-model.md#the-root-prerequisite) explains each path.
+
 1. As root, clone the repository to a root-owned directory and check out the reviewed commit.
 
    ```bash
@@ -59,7 +61,26 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
    Configure the effective `sshd` policy for `deploy` with `AuthenticationMethods publickey` and only this root-controlled key file. Disable password and keyboard-interactive authentication, additional `AuthorizedKeysFile` paths, `AuthorizedKeysCommand`, and trusted user CAs for this account. Keep user-controlled login environments and SSH rc files disabled. If `sshd` uses `AllowUsers` or `AllowGroups`, include `deploy`.
 
-6. Bootstrap from a root terminal with `opgate-admin install <commit>`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`. The installed `items.toml` starts with the sealed SSH example. Its vault references and their preset are commented out so the daemon can start with an empty vault inventory.
+6. Bootstrap from a root terminal with `opgate-admin install <commit>`. `deploy` cannot bootstrap: while opgate is not running, `opgate-admin` refuses requests that come through `deploy`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`. The installed `items.toml` starts with the sealed SSH example. Its vault references and their preset are commented out so the daemon can start with an empty vault inventory.
+
+## Tailnet, approval origin and first passkey
+
+The daemon joins the tailnet as its own node with the name in `ts_hostname`, and serves the approval page only there.
+
+1. Before the first start, edit `/etc/opgate/opgate.toml` as root (keep it root-owned, mode 0644):
+   - Put the stable node ID of each approval device in `allowed_nodes`. `tailscale status --json` on any node of the tailnet lists it as `ID`, under `Self` for that device and under `Peer` for the others. The page refuses every other node, even one the tailnet policy lets through.
+   - Set the `[[origin]]` entry to the HTTPS name the node will get, `ts_hostname` plus the tailnet's DNS name, for example `origin = "https://opgate.<tailnet>.ts.net"` and `rp_id = "opgate.<tailnet>.ts.net"`. Passkeys are bound to `rp_id`, so changing it later means registering them again.
+
+   The page needs both before a passkey exists, and later changes to the file need a passkey's approval (`opgate-admin config opgate`).
+2. Start opgate (`systemctl start opgate`). On first start it prints a Tailscale login URL to its journal: `journalctl -u opgate`. Open the URL and authorize the node.
+3. In the tailnet's admin console, tag the node `tag:opgate`. Change the tailnet policy so only the approval devices can reach `tag:opgate` on port 443. Agents on this host must not be able to reach it.
+4. Run `opgate-admin enroll-code`. It prints a one-time code valid for 10 minutes. Open the page on the first approval device, enter the code and register a passkey. Add further devices from the page; an existing passkey approves each one.
+5. To sign SSH logins through a group, point `ssh` at the group's socket, `/run/opgate/ssh-<group>.sock`, for the hosts that use it:
+
+   ```text
+   Host <host-pattern>
+       IdentityAgent /run/opgate/ssh-<group>.sock
+   ```
 
 ## What install.sh creates
 
@@ -146,9 +167,11 @@ The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes 
 
 ## First start and sensitive items
 
-On a fresh state directory, start with the configured account token sets and the installed seed items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock refreshes the inventory before activating grants.
+On a fresh state directory, start with the configured account token sets and the installed seed items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock that reads 1Password (the daily arm, open access, an `op-ref` item or a vault-backed SSH group) refreshes the inventory before activating grants, listing up to four tokens at a time. An unlock of locally sealed SSH groups only does not list vaults.
 
-`require_id_refs` defaults to `true`. An ID reference eligible for approval can queue and trigger a notification while its token is sealed if its vault is in the persisted inventory. The queue and confirmation sheet mark it as “not yet verified.” Include the section ID for a field in a section so the broker can verify the exact reference shown on the sheet. Approving such a request asks for PRF output and loads the key for the check, with or without an unlock in the same selection. The check uses the persisted vault routes; only a selected unlock refreshes the full inventory first. The broker looks up each item once, with a 10-second limit per item. The whole approval must finish within 35 seconds of the request arriving, or it is refused and nothing changes. Other clients, Lock, reload and enrolment wait while an approval runs. If any reference is not approved, the broker leaves all approvals in the batch pending and reports the request IDs in groups. "Not found" means 1Password answered that the item or field does not exist. "Not checked" means the broker could not reach 1Password or the token, and nothing was changed for that request. "Request again" means the item and field exist but the reference is not in canonical form, for example a field in a section named without its section ID; have the agent request the reference again. Requests that passed stay verified for the next attempt. Any unlock selected in that assertion still applies. The broker remembers a reference 1Password reported missing for 10 minutes and answers repeat requests for it without a lookup.
+If one token's listing fails, the unlock still applies. That token keeps its earlier inventory, and `opgate-admin status` shows a `pending: vault discovery failed` entry until a later unlock lists it. A vault never stops counting as sensitive because a listing failed. If the sensitive token's listing fails and there is no earlier inventory for it, none of that account's vaults is served through the shared or project sets, and the daily arm and open access are refused until the listing succeeds.
+
+`require_id_refs` defaults to `true`. An ID reference eligible for approval can queue and trigger a notification while its token is sealed if its vault is in the persisted inventory. The queue and confirmation sheet mark it as “not yet verified.” Include the section ID for a field in a section so the broker can verify the exact reference shown on the sheet. Approving such a request asks for PRF output and loads the key for the check, with or without an unlock in the same selection. The check uses the persisted vault routes; only a selected unlock refreshes the full inventory first. The broker looks up each item once, with a 10-second limit per item. The whole approval must finish within 35 seconds of the request arriving, or it is refused: nothing is approved, unlocked or switched to PRF-only, and the page names anything saved before the refusal, such as PRF results for the passkey or the refreshed vault inventory. A request that waits more than 40 seconds behind a reload or another approval is refused with nothing changed. Other clients, Lock, reload and enrolment wait while an approval runs. If any reference is not approved, the broker leaves all approvals in the batch pending and reports the request IDs in groups. "Not found" means 1Password answered that the item or field does not exist. "Not checked" means the broker could not reach 1Password or the token, and nothing was changed for that request. "Request again" means the item and field exist but the reference is not in canonical form, for example a field in a section named without its section ID; have the agent request the reference again. Requests that passed stay verified for the next attempt. Any unlock selected in that assertion still applies. The broker remembers a reference 1Password reported missing for 10 minutes and answers repeat requests for it without a lookup.
 
 Named references return `locked` while the broker is sealed. With `require_id_refs = false`, the broker can resolve names while the daily arm is active for project requests or while the corresponding set is open for open-access requests. Requests can reveal through their status whether a name exists before it is approved. Resolution failures use the fixed detail `could not verify the 1Password reference`.
 

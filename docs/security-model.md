@@ -52,7 +52,7 @@ Every passphrase prompt in agent-gate (the `secret` blob passphrase, the `1p` ga
 
 ## opgate: a hard boundary for 1Password and SSH
 
-opgate (in [`broker/`](../broker/)) moves the 1Password service-account tokens and the SSH private keys out of the owner's Unix account. A daemon running as its own user, `opgate`, holds them. Agents ask it over a Unix socket for one secret value, one SSH signature, or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet address. opgate writes every decision to an audit log the owner's user can read but not change.
+opgate (in [`broker/`](../broker/)) moves the 1Password service-account tokens and the SSH private keys out of the owner's Unix account. A daemon running as its own user, `opgate`, holds them. Agents ask it over a Unix socket for one secret value, one SSH signature, or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet address. opgate writes every decision to an audit log the owner's user can read but not change. `/var/log/opgate/audit.jsonl` has every event; `decisions.jsonl` beside it has a second copy of each approval, unlock, revoke, lock, admin and serve event. Refused requests never go to `decisions.jsonl`, and they are rate-limited per caller, so an agent cannot rotate the record of what was decided off disk by causing refusals.
 
 ### What it protects against
 
@@ -65,6 +65,18 @@ When opgate runs `op`, the child process inherits one extra descriptor, fd 3. It
 ### The root prerequisite
 
 opgate is a hard boundary only if the owner's user has no usable path to root. Passwordless sudo is the obvious one, but it is not the only one: a sudo rule that runs any shell, editor or interpreter as root counts the same, and so does sudo's cached authentication right after the owner typed a password, because an agent in the same session can use it. With any of these, an agent can become root, read opgate's memory and state, and replace its binary. Until they are gone, opgate has the right structure but stops only agents that won't use root.
+
+A root session the owner opens is a path too, if it starts from the owner's account or runs where the owner's processes can reach it:
+
+- **Typed passwords.** The owner's shell startup files and `PATH` are writable by the owner's user, so an agent can put a wrapper `sudo` or a shell hook in front of the real one and record the password.
+- **tmux.** The owner's tmux server runs as the owner. Any process of that user can type into any pane with `tmux send-keys` and read it with `tmux capture-pane`, including a pane where the owner holds a root shell.
+- **TIOCSTI.** While the sysctl `dev.tty.legacy_tiocsti` is 1, a background process attached to the owner's terminal can push characters into that terminal's input with the `TIOCSTI` ioctl.
+
+Each of these gives root. Each also lets an agent type the `yes` that `install.sh` and `opgate-admin` ask for, or answer an enrolment prompt. Before you install opgate or run any root command for it:
+
+1. Set `dev.tty.legacy_tiocsti = 0`, persistently, in a file under `/etc/sysctl.d/`. With it at 0 only a process with `CAP_SYS_ADMIN` can use `TIOCSTI`.
+2. Do root work from a login that does not descend from the owner's account: the VM console, or SSH as root from another machine with a key that is not forwarded into the host. Don't run `sudo` from the owner's shell for opgate work.
+3. Never keep a root shell open in the owner's tmux server or in an editor's terminal.
 
 This is separate from the `deploy` account that the installer creates. `deploy` may run only `/usr/local/sbin/opgate-admin` as root, and changes there still need an approval on the opgate page.
 
