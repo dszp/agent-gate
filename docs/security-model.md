@@ -2,15 +2,20 @@
 
 This describes what agent-gate actually protects, and what it does not. Read it before you wire an agent to a gate, and before you add a new one.
 
+agent-gate has two parts. The passphrase gates (`unlock`, `lock`, `1p`, `gate-ssh` and the `secret` gates) run inside the owner's Unix account, and most of them are a soft boundary. opgate runs as its own user and is a hard boundary for 1Password and SSH, once the [root prerequisite](#the-root-prerequisite) holds. The sections up to [opgate](#opgate-a-hard-boundary-for-1password-and-ssh) cover the passphrase gates.
+
 ## What a gate is
 
-A gate is a time-boxed grant. The owner creates it by typing a passphrase; after that, the agent can use whatever the gate protects until the grant expires or the owner locks it early.
+A gate is a time-boxed grant. The owner creates it with a step the agent can't perform. After that, the agent can use whatever the gate protects until the grant expires or the owner locks it early. Both parts of agent-gate work this way, but the owner's step differs:
 
-The passphrase step is the point. An agent's calls run non-interactively: nothing is reading a terminal and waiting for input, so it cannot type the passphrase itself and cannot create the grant on its own. It can only use a grant the owner already made.
+- **Passphrase gates:** the owner types a passphrase in a terminal. An agent's calls run non-interactively, with nothing reading a terminal for input, so it can't type the passphrase itself.
+- **opgate:** the owner approves on the opgate page with a passkey, on a device the agent can't reach. The agent can only ask; opgate queues the request for the owner.
 
-## Three kinds, and why they are not equivalent
+Either way, the agent can't create a grant on its own. It can only use one the owner already made.
 
-agent-gate has three gate kinds, and they differ in how hard the boundary is once a grant is active.
+## Three passphrase gate kinds, and why they are not equivalent
+
+The passphrase gates come in three kinds, and they differ in how hard the boundary is once a grant is active.
 
 **`agent`** loads a passphrase-protected SSH key into a dedicated `ssh-agent`. The agent process signs on request but never exposes the key material: there is no call that returns the private key. The gate protects a capability (sign with this key), not a readable secret.
 
@@ -82,7 +87,7 @@ Each of these gives root. Each also lets an agent type the `yes` that `install.s
 
 This is separate from the `deploy` account that the installer creates. `deploy` may run only `/usr/local/sbin/opgate-admin` as root, and only `status`, `install`, `config`, `restart`, `reload` and `enroll-token`. Every one except `status` needs an approval on the opgate page. Agents can reach `deploy`, so the page labels each request made through it "via deploy SSH"; a request without the label was started as root on the host. `enroll-token` over `deploy` lets an agent hand opgate a token it already holds. The approval names the account and set the token goes to.
 
-An approved enrolment (`enroll-token`, `ssh-import`, `ssh-new`) opens the sealed store for that one operation and closes it again, so the owner does not unlock anything first. It creates no unlock and serves nothing. In PRF-only mode it opens the store with the PRF output of the enrolment's own approval.
+An approved enrolment (`enroll-token`, `ssh-import`, `ssh-new`) opens the sealed store for that one operation and closes it again, so the owner does not unlock anything first. It creates no unlock and serves nothing. In PRF-only mode it opens the store with the PRF output of the enrolment's own approval. opgate keeps that PRF output in memory only, and drops it when the enrolment runs or when the request expires, 10 minutes after it was made. While it holds the output, root on the host could read it from opgate's memory, as it could read any open unlock.
 
 ### Known exceptions: the owner's forwarded agents
 
@@ -97,8 +102,13 @@ The same holds for unlocks. Any process that can reach opgate's socket (a member
 - Open access serves the vaults it covers to any caller, with no project needed.
 - The daily arm serves each project ref the owner approved, to any caller that claims that project.
 - A sensitive item serves the projects it lists, to any caller that claims one of them, and only refs the owner approved for that project.
+- An unlocked SSH group signs for any caller that reaches its socket, `/run/opgate/ssh-<group>.sock`, to log in to any host that accepts the group's key. opgate doesn't see which host the signature is for.
 
-Approve and unlock only what you would let every agent on the host use for that time.
+Approve and unlock only what you would let every agent on the host use for that time. For an item or SSH group you won't trust to every agent for a whole unlock, set its `mode` in `items.toml` to `per-use`, which needs an approval for every use, or to `budget` with a number of `uses`.
+
+### What notifications reveal
+
+Notifications carry the names of what was asked for. A Pushover notification includes the project, the request and the reason the agent gave, and passes through Pushover's servers and the phone's push service. The page's own desktop notifications show the project and the request on the device's screen, and stay there until dismissed. Neither carries a secret value. The reason is text the agent wrote, so treat any instruction or link in it as untrusted, and approve only on the opgate page at the hostname you registered.
 
 ### require_prf does not rotate the data key
 
@@ -129,7 +139,7 @@ Run every `opgate-admin` command below as root on a terminal. Each enrolment com
    As a cross-check, the audit log, `/var/log/opgate/audit.jsonl`, has a `prf-wrap-add` entry with a passkey's ID each time that passkey gets a new wrap, including passkeys kept from before the reset. Each kept passkey should have an entry newer than step 4; older entries don't count, because the log survives the reset.
 10. While a PRF unlock is still active, copy `/etc/opgate/opgate.toml`, set `require_prf = true` in the copy, and apply the complete file with `opgate-admin config opgate < /root/opgate.toml`. Approve the change on the page.
 
-### How `1p` changes when opgate runs
+### How `1p` and `gate-ssh` change when opgate runs
 
 `1p` and `unlock` look for opgate once per command. They use opgate only if `GATE_1P_OPGATE` is not `off` in the user's config and `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and this user can write. `OPGATE_SOCKET` can point them at another socket, given as an absolute path, that passes the same check; it cannot hide the production one. The ownership check uses `/usr/bin/stat` by absolute path, so a command shadowed on `PATH` cannot change the decision. They run the installed client, `/usr/local/bin/opgate`, not whatever `opgate` is first on `PATH`. The client then makes its own `SO_PEERCRED` check.
 
@@ -139,4 +149,6 @@ With `GATE_1P_OPGATE=off`, `1p`, `unlock 1p` and `lock 1p` use the old gate even
 
 When `/run/opgate` exists but no usable socket is found, `1p` prints one warning and uses the old gate. The usual cause is a login session started before the owner was added to `opgate-clients`; logging out and back in fixes it. When opgate stops, systemd removes `/run/opgate`, and `1p` uses the old gate without a warning.
 
-The old gate keeps its soft boundary during migration: its encrypted profiles stay in the owner's account, and an unlocked `1p` profile puts its token where agents can read it. After opgate has proven itself, delete the old `1p` profiles and rotate the tokens they held.
+`gate-ssh` uses an opgate SSH group only when `GATE_SSH_OPGATE_GROUP` is set in the user's config, the fixed `/run/opgate/opgate.sock` passes the same check (an `OPGATE_SOCKET` override doesn't count), and `/run/opgate/ssh-<group>.sock` is a socket that the `opgate` user owns. An agent can change the setting in the config or set it in its environment. That only moves its SSH requests between opgate and the old `ssh` gate, and each still signs nothing until the owner unlocks it.
+
+The old gates keep their soft boundary during migration: the encrypted `1p` profiles stay in the owner's account, an unlocked `1p` profile puts its token where agents can read it, and the old `ssh` gate's key file stays in `~/.ssh`. After opgate has proven itself, delete the old `1p` profiles and rotate the tokens they held, and retire the old SSH key from the hosts that accept it.
