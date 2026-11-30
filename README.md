@@ -112,7 +112,7 @@ The page shows what is unlocked, the pending requests, the unlocks, the approved
 - A sticky bar at the bottom shows a summary, built by opgate, of exactly what the passkey will sign. **Approve** (or Return when no field has focus) approves everything ticked with one passkey assertion.
 - When a request arrives after the page has loaded, the bar holds **Approve** and Return off for a short wait (2 seconds by default), marks the new lines "New" and opens the summary. The initial page load and your own ticks never start the wait.
 - **Deny selected** denies the ticked requests after a confirmation. Deny needs no passkey. A denied ref can't be requested again for 5 minutes.
-- The page updates itself when requests arrive. In a browser that supports notifications, **Notify me** shows a notification for each new request while the page is open in a background tab. It does nothing once the page is closed.
+- The page updates itself when requests arrive. In a browser that supports notifications, **Notify me** shows a notification for each new request while the page is open in a background tab. The notification stays until you click it, and closes by itself once the request is no longer pending. It does nothing once the page is closed.
 - With a Pushover application enrolled, opgate also sends a push notification for new requests, linking to that request on the page.
 - Requests from `opgate-admin` (installs, config changes, token enrolment) show their operation instead of a reason. Those started through the `deploy` SSH account are labelled "via deploy SSH".
 
