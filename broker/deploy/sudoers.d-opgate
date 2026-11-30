@@ -1,0 +1,5 @@
+# /etc/sudoers.d/opgate (root 0440), installed by install.sh after visudo -cf.
+# deploy may run opgate-admin as root and nothing else. opgate-admin applies the
+# SSH allowlist again when SUDO_USER is deploy. sudo's default env_reset strips
+# the caller's environment, so OPGATE_TEST and OPGATE_ROOT never reach root.
+deploy ALL=(root) NOPASSWD: /usr/local/sbin/opgate-admin

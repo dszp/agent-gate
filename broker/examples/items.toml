@@ -1,0 +1,35 @@
+# items.toml: sensitive items and presets. Reloaded on SIGHUP.
+# arm, open and all are reserved names.
+
+[item.ssh-example]
+kind = "ssh-group"
+label = "SSH: example fleet"
+default = "4h"
+max = "12h"
+storage = "sealed"
+
+# Vault-backed SSH groups use storage = "vault", an ID-only ref in the sensitive
+# set and public_key set to the corresponding OpenSSH public key.
+
+# Enroll the sensitive service account before enabling these examples.
+# [item.ansible-vault]
+# kind = "op-ref"
+# label = "Example vault password"
+# ref = "op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password"
+# default = "4h"
+# max = "12h"
+# projects = ["/home/<owner>/workspace/<playbooks-repo>"]
+
+# [item.example-api-token]
+# kind = "op-ref"
+# label = "Example API token"
+# ref = "op://aaaaaaaaaaaaaaaaaaaaaaaaaa/cccccccccccccccccccccccccc/credential"
+# mode = "budget"
+# uses = 3
+# default = "1h"
+# max = "4h"
+# projects = ["*"]
+
+# [preset.deploy]
+# label = "Deploy (example SSH + vault password)"
+# items = ["ssh-example", "ansible-vault"]

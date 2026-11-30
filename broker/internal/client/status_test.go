@@ -1,0 +1,27 @@
+package client
+
+import (
+	"testing"
+	"time"
+
+	"github.com/dszp/agent-gate/broker/internal/grants"
+)
+
+func TestFormatStatusPlainLines(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.Local)
+	if got, want := FormatStatus(grants.Status{}, nil, now), "Daily arm: off\nOpen access: off\nItems: off\nSSH groups: off\n"; got != want {
+		t.Fatalf("all off:\n%s\nwant\n%s", got, want)
+	}
+	st := grants.Status{
+		Arm: now.Add(11*time.Hour + 11*time.Minute), Open: now.Add(3*time.Hour + 20*time.Minute), OpenSets: []string{"shared", "project"},
+		Items:   map[string]time.Time{"ansible-vault": now.Add(3*time.Hour + 40*time.Minute), "deploy": now.Add(14 * time.Hour), "api": now.Add(time.Hour)},
+		Budgets: map[string]int{"api": 2},
+	}
+	want := "Daily arm: on until 23:11\n" +
+		"Open access: project, shared until 15:20\n" +
+		"Items: ansible-vault until 15:40, api until 13:00 (2 uses left)\n" +
+		"SSH groups: deploy until " + now.Add(14*time.Hour).Format("Mon 15:04") + "\n"
+	if got := FormatStatus(st, map[string]string{"deploy": "ssh-group", "ansible-vault": "op-ref", "api": "op-ref"}, now); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}

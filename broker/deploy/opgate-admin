@@ -1,0 +1,823 @@
+#!/bin/bash -p
+# opgate-admin: the only root path into opgate. Installed root:root 0755 at
+# /usr/local/sbin/opgate-admin by install.sh.
+#
+#   opgate-admin --ssh                    forced command for the deploy user (reads $SSH_ORIGINAL_COMMAND)
+#   opgate-admin status [--json]          plain lines; --json prints the daemon's raw answer
+#   opgate-admin install <commit>         fetch, build in isolation, approve, install, restart
+#   opgate-admin config opgate|items      new file on stdin; approve the diff, install, reload
+#   opgate-admin restart | reload
+#   opgate-admin enroll-code | enroll-token <account> <set> | enroll-pushover
+#                                         (enroll-token also over --ssh, token on stdin)
+#   opgate-admin ssh-import <group> | ssh-new <group>        (owner as root on a terminal only)
+#
+# Once opgate runs, every verb except status needs a one-time approval on the
+# opgate page. Before it runs (bootstrap), the owner types "yes" on the terminal.
+# See broker/deploy/README.md for the admin socket protocol.
+set -euo pipefail
+set +x
+TEST_PATH="$PATH"
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+IFS=$' \t\n'
+export LC_ALL=C
+umask 077
+
+die()  { printf 'opgate-admin: %s\n' "$*" >&2; exit 1; }
+deny() { printf 'opgate-admin: refused: %s\n' "$*" >&2; exit 2; }
+say()  { printf '%s\n' "$*"; }
+
+# Test mode (OPGATE_TEST=1) prefixes every path with OPGATE_ROOT and keeps the
+# caller's PATH so stubs answer for builder tools, git, systemctl and sudo. It never runs
+# as root. In production both variables are ignored and PATH is fixed.
+R=""
+TEST=0
+if [[ "${OPGATE_TEST:-}" == 1 ]]; then
+    TEST=1
+    [[ $EUID -ne 0 ]] || deny "test mode never runs as root"
+    export PATH="$TEST_PATH"
+    R="${OPGATE_ROOT:-}"
+    [[ "$R" == /* ]] || deny "test mode needs an absolute OPGATE_ROOT"
+fi
+
+SUDO_PATH=/usr/local/sbin/opgate-admin          # the one path the sudoers line allows
+OPGATE="$R/usr/local/libexec/opgate/opgate"
+CONF="$R/etc/opgate"
+B="$R/var/lib/opgate-build"
+CLONE="$B/agent-gate"
+GO="$R/usr/local/go/bin/go"
+MAX_STDIN=65536
+POLL_EVERY=3
+APPROVAL_SECONDS=600
+UPLOAD_SECONDS=30
+WORK="" PROMOTION="" REQUEST_ID="" REQUEST_REPLY="" ADMIN_PID="" CONFIG_ROLLBACK=""
+CONFIG_TRANSITION=0 CONFIG_PRF_PRESENT=0 CONFIG_PRF_RETRIED=0
+CONFIG_RELOAD_STARTED=0 CONFIG_RELOAD_RC=71 CONFIG_SHA=""
+ENROL_CREDENTIAL=()
+RESPONSE_FORMAT='^([A-Za-z0-9_-]{1,64}) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$'
+
+[[ $# -ge 1 ]] || deny "usage: opgate-admin status|install|config|restart|reload|enroll-code|enroll-token|enroll-pushover|ssh-import|ssh-new|--ssh"
+if [[ "$1" == --ssh ]]; then
+    [[ $EUID -ne 0 && "${SUDO_USER:-}" == "" ]] || deny "--ssh requires an unprivileged deploy login"
+    if [[ $TEST -eq 0 ]]; then
+        deploy_uid="$(/usr/bin/id -u deploy)" || deny "deploy account is missing"
+        [[ "$EUID" == "$deploy_uid" ]] || deny "--ssh requires the deploy account"
+    fi
+else
+    [[ $TEST -eq 1 || $EUID -eq 0 ]] || deny "must run as root"
+fi
+
+TIMEOUT=/usr/bin/timeout
+if [[ $TEST -eq 1 ]]; then TIMEOUT="$(command -v timeout)"; fi
+
+# Verify the installed library before sourcing it. In tests use the repository
+# copy so the unprivileged fixture can also exercise a fresh install.
+if [[ $TEST -eq 1 ]]; then
+    common="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)/opgate-deploy-common"
+else
+    common=/usr/local/libexec/opgate/opgate-deploy-common
+    /usr/bin/namei -ln -- "$common" | /usr/bin/awk '
+        NR == 1 { next }
+        $2 != "root" || substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w" { exit 1 }
+        NR > 2 && previous != "d" { exit 1 }
+        { previous = substr($1, 1, 1) }
+        END { if (previous != "-") exit 1 }
+    ' || deny "unsafe deployment helper path: $common"
+fi
+# shellcheck source=broker/deploy/opgate-deploy-common
+source "$common"
+trusted_path "$common" file
+
+# ---- the SSH allowlist ------------------------------------------------------
+# Shared by --ssh (before sudo) and by root mode when sudo was invoked by deploy,
+# so a deploy session that somehow ran sudo directly gets the same set.
+ssh_allowed() { # words...
+    case "$#:${1:-}" in
+        1:status|1:restart|1:reload) return 0;;
+        2:install) [[ "$2" =~ ^[0-9a-f]{40}$ ]];;
+        2:config)  [[ "$2" == opgate || "$2" == items ]];;
+        # The token arrives on stdin; the daemon still requires a page
+        # approval. The SSH filter in ssh_mode admits only lowercase letters,
+        # digits and inner hyphens, so account names with other characters
+        # are not reachable this way.
+        3:enroll-token) valid_name "$2" && [[ "$3" == project || "$3" == sensitive || "$3" == shared ]];;
+        *) return 1;;
+    esac
+}
+
+ssh_mode() {
+    [[ $# -eq 0 ]] || deny "--ssh takes no arguments"
+    local cmd="${SSH_ORIGINAL_COMMAND:-}" words
+    # Only lowercase letters, digits, single spaces and inner hyphens (for
+    # enroll-token): no shell metacharacters, no newlines, nothing a later
+    # word-split could reinterpret, and no word that starts like an option.
+    [[ -n "$cmd" && ${#cmd} -le 128 && "$cmd" =~ ^[a-z0-9][a-z0-9-]*( [a-z0-9][a-z0-9-]*)*$ ]] \
+        || deny "command not allowed"
+    read -r -a words <<<"$cmd"
+    ssh_allowed "${words[@]}" || deny "command not allowed: ${words[0]}"
+    local sudo_bin=/usr/bin/sudo
+    if [[ $TEST -eq 1 ]]; then
+        sudo_bin="$(command -v sudo)"
+    else
+        trusted_path "$SUDO_PATH" file
+    fi
+    # Arguments go to sudo as separate argv. Only config and enroll-token
+    # read stdin.
+    if [[ "${words[0]}" == config || "${words[0]}" == enroll-token ]]; then
+        exec "$sudo_bin" -n "$SUDO_PATH" "${words[@]}"
+    fi
+    exec "$sudo_bin" -n "$SUDO_PATH" "${words[@]}" </dev/null
+}
+
+# ---- helpers ----------------------------------------------------------------
+have_tty() { ( : </dev/tty ) 2>/dev/null; }
+
+# Print agent-influenced text without terminal control sequences.
+clean() { /usr/bin/tr -d '\000-\010\013-\037\177'; }
+
+check_build_dir() {
+    trusted_path "$B" dir
+    check_mode "$B" 710
+    if [[ $TEST -eq 0 ]]; then
+        [[ "$(/usr/bin/stat -c '%G' -- "$B")" == opgate-build ]] || deny "$B must belong to group opgate-build"
+    fi
+}
+
+private_dir() {
+    trusted_path "$1" dir optional
+    /usr/bin/mkdir -p -- "$1"
+    check_mode "$1" 700
+}
+
+own_root() { # mode path
+    /usr/bin/chmod "$1" "$2" || return
+    [[ $TEST -eq 1 ]] || /usr/bin/chown root:root -- "$2"
+}
+
+lock_build() {
+    exec 9<"$B"
+    /usr/bin/flock -n 9 || die "another opgate-admin is running"
+}
+
+# promote bumps $B/generation after every file it replaces (install,
+# config and their rollbacks), so an install that released the lock while
+# it waited can tell whether anything changed meanwhile. A run that only
+# takes the lock changes nothing and leaves it alone. Caller holds the lock.
+bump_generation() {
+    local n=0 tmp
+    trusted_path "$B/generation" file optional
+    if [[ -f "$B/generation" ]]; then n="$(/usr/bin/cat -- "$B/generation")"; fi
+    [[ "$n" =~ ^[0-9]{1,18}$ ]] || die "invalid $B/generation"
+    tmp="$(/usr/bin/mktemp -- "$B/.generation.XXXXXXXX")"
+    printf '%s\n' "$((n + 1))" >"$tmp"
+    own_root 0600 "$tmp"
+    /usr/bin/mv -T -- "$tmp" "$B/generation"
+}
+
+# install_state prints what an install approval was based on: the lock
+# generation, the recorded installed commit and the replaced binary's hash.
+install_state() { # destination
+    local f
+    for f in "$B/generation" "$B/installed-commit"; do
+        trusted_path "$f" file optional
+        if [[ -f "$f" ]]; then /usr/bin/cat -- "$f"; else printf 'none\n'; fi
+    done
+    trusted_path "$1" file optional
+    if [[ -f "$1" ]]; then sha256_of "$1"; else printf 'none'; fi
+}
+
+daemon_active() { helper /usr/bin/systemctl is-active --quiet opgate; }
+
+check_service_units() {
+    trusted_path "$R/etc/systemd/system/opgate.service" file
+    trusted_path "$R/etc/systemd/system/opgate-admin.socket" file
+}
+
+approval_online() {
+    daemon_active && return 0
+    [[ "${SUDO_USER:-}" != deploy ]] || deny "opgate is not running; deploy requires the running daemon"
+    return 1
+}
+
+check_admin() {
+    trusted_path "$OPGATE" file
+    if [[ $TEST -eq 0 && "${1:-}" != validate-config ]]; then
+        trusted_path /run/opgate-admin/admin.sock socket
+        check_mode /run/opgate-admin 700
+        check_mode /run/opgate-admin/admin.sock 600
+    fi
+}
+
+admin() { check_admin "$1"; "$OPGATE" admin "$@"; }
+
+timed_admin() {
+    local budget="$1"; shift
+    check_admin "$1"
+    "$TIMEOUT" --signal=KILL "$budget" "$OPGATE" admin "$@"
+}
+
+cleanup() {
+    local rc=$? reply
+    if [[ -n "$ADMIN_PID" ]]; then
+        # timeout runs its command in a separate process group.
+        kill -KILL -- "-$ADMIN_PID" 2>/dev/null || kill -KILL "$ADMIN_PID" 2>/dev/null || true
+        wait "$ADMIN_PID" 2>/dev/null || true
+    fi
+    if [[ -z "$REQUEST_ID" && -n "$REQUEST_REPLY" ]]; then
+        reply="$(<"$REQUEST_REPLY")"
+        if [[ "$reply" =~ $RESPONSE_FORMAT ]]; then REQUEST_ID="${BASH_REMATCH[1]}"; fi
+    fi
+    if [[ -n "$REQUEST_ID" ]]; then
+        ( timed_admin 3 cancel "$REQUEST_ID" </dev/null ) >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$PROMOTION" ]]; then /usr/bin/rm -f -- "$PROMOTION"; fi
+    if [[ -n "$CONFIG_ROLLBACK" ]]; then
+        if ! (restore_config "$CONFIG_ROLLBACK"); then
+            printf 'opgate-admin: retained recovery files in %s\n' "$WORK" >&2
+            return 1
+        fi
+    fi
+    if [[ -n "$WORK" ]]; then /usr/bin/rm -rf -- "$WORK"; fi
+    return "$rc"
+}
+
+sha256_of() { local s; s="$(/usr/bin/sha256sum <"$1")" || return; printf '%s' "${s%% *}"; }
+
+# Bootstrap confirmation: the owner types yes on a terminal (never stdin). The
+# agent drives the deploy SSH client, so a terminal there proves nothing: a
+# deploy session can never confirm, even if its key is given a pty.
+confirm_tty() {
+    [[ "${SUDO_USER:-}" != deploy ]] || deny "opgate is not running; bootstrap needs the owner as root on a terminal"
+    have_tty || deny "opgate is not running and there is no terminal to confirm on; run this as root on a terminal"
+    local answer=""
+    printf 'Type yes to continue: ' >/dev/tty
+    IFS= read -r answer </dev/tty || true
+    [[ "$answer" == yes ]] || deny "not confirmed"
+}
+
+# /proc/uptime supplies elapsed time independent of wall-clock adjustments.
+monotonic_clock() {
+    local uptime
+    read -r uptime _ </proc/uptime || die "cannot read elapsed time"
+    CLOCK=$((10#${uptime%.*} * 100 + 10#${uptime#*.}))
+}
+
+await_grant() { # deadline in centiseconds, token file
+    local deadline="$1" token_file="$2" operation="$3" left budget rc
+    while :; do
+        monotonic_clock
+        left=$((deadline - CLOCK))
+        (( left > 0 )) || break
+        printf -v budget '%d.%02d' "$((left / 100))" "$((left % 100))"
+        rc=0
+        check_admin "$operation"
+        "$TIMEOUT" --signal=KILL "$budget" "$OPGATE" admin "$operation" "$REQUEST_ID" --token-file "$token_file" \
+            </dev/null >/dev/null 2>&1 &
+        ADMIN_PID=$!
+        wait "$ADMIN_PID" || rc=$?
+        ADMIN_PID=""
+        case "$rc" in
+            0) return 0;;
+            77) ;;
+            124|137) break;;
+            *) printf 'opgate-admin: request %s failed (exit %s)\n' "$REQUEST_ID" "$rc" >&2; exit "$rc";;
+        esac
+        monotonic_clock
+        left=$((deadline - CLOCK))
+        (( left > 0 )) || break
+        if (( left > POLL_EVERY * 100 )); then left=$((POLL_EVERY * 100)); fi
+        printf -v budget '%d.%02d' "$((left / 100))" "$((left % 100))"
+        helper /usr/bin/sleep "$budget"
+    done
+    printf 'opgate-admin: request %s was not approved within 10 minutes\n' "$REQUEST_ID" >&2
+    exit 77
+}
+
+request_grant() { # allow-not-required, poll operation, approval kind, request arguments
+    local allow_skip="$1" poll="$2" reply token token_file deadline request_err rc=0; shift 2
+    # A request made through the deploy SSH forced command (an agent can
+    # drive it) is labelled as such on the page and in the signed payload.
+    if [[ "${SUDO_USER:-}" == deploy ]]; then set -- "$1" --via deploy-ssh "${@:2}"; fi
+    check_build_dir
+    if [[ -z "$WORK" ]]; then WORK="$(/usr/bin/mktemp -d -- "$B/request.XXXXXXXX")"; fi
+    REQUEST_REPLY="$(/usr/bin/mktemp -- "$WORK/reply.XXXXXXXX")"
+    request_err="$(/usr/bin/mktemp -- "$WORK/error.XXXXXXXX")"
+    monotonic_clock
+    deadline=$((CLOCK + APPROVAL_SECONDS * 100))
+    check_admin request
+    "$TIMEOUT" --signal=KILL "$APPROVAL_SECONDS" "$OPGATE" admin request "$@" \
+        </dev/null >"$REQUEST_REPLY" 2>"$request_err" &
+    ADMIN_PID=$!
+    wait "$ADMIN_PID" || rc=$?
+    ADMIN_PID=""
+    case "$rc" in
+        0) ;;
+        124|137) die "admin request timed out";;
+        # The daemon's refusal (for example: no passkey can open the seal
+        # for this enrolment) says why; show its first line.
+        *) die "admin request failed (exit $rc)$(/usr/bin/head -c 512 -- "$request_err" | /usr/bin/head -n 1 | clean | /usr/bin/sed 's/^opgate: /: /')";;
+    esac
+    /usr/bin/rm -f -- "$request_err"
+    reply="$(<"$REQUEST_REPLY")"
+    if [[ "$reply" == not-required && "$allow_skip" == 1 ]]; then return 0; fi
+    if [[ "$reply" =~ $RESPONSE_FORMAT ]]; then
+        REQUEST_ID="${BASH_REMATCH[1]}"
+        token="${BASH_REMATCH[2]}"
+    else
+        die "daemon returned a malformed request response"
+    fi
+    unset reply BASH_REMATCH
+    /usr/bin/rm -f -- "$REQUEST_REPLY"
+    REQUEST_REPLY=""
+    token_file="$(/usr/bin/mktemp -- "$WORK/redeem.XXXXXXXX")"
+    printf '%s\n' "$token" >"$token_file"
+    unset token
+    say "Request $REQUEST_ID: approve on the opgate page."
+    await_grant "$deadline" "$token_file" "$poll"
+    if [[ "$poll" == consume ]]; then
+        REQUEST_ID=""
+        /usr/bin/rm -f -- "$token_file"
+    else
+        ENROL_CREDENTIAL=(--request "$REQUEST_ID" --token-file "$token_file")
+    fi
+}
+
+# The daemon independently limits not-required to enrolment of the first passkey.
+admin_grant() {
+    request_grant 0 consume admin --op "$1"
+}
+
+need_terminal_owner() {
+    [[ "${SUDO_USER:-}" != deploy ]] || deny "not available to deploy"
+    have_tty || deny "enrolment runs only as root on a terminal"
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]]; }
+
+# Read stdin before the shared lock. Close the upload if it stalls or exceeds
+# the cap, including a sender who stops just short of EOF.
+read_capped() {
+    local rc=0
+    ( "$TIMEOUT" --foreground --signal=KILL "$UPLOAD_SECONDS" /usr/bin/head -c "$((MAX_STDIN + 1))" ) >"$1" || rc=$?
+    case "$rc" in
+        0) ;;
+        124|137) deny "config input timed out";;
+        *) die "cannot read config input";;
+    esac
+    (( $(/usr/bin/stat -c '%s' -- "$1") <= MAX_STDIN )) || deny "input larger than $MAX_STDIN bytes"
+}
+
+build_source() {
+    local f="$CONF/opgate.toml" lines v
+    local assignment='^[[:space:]]*build_source[[:space:]]*=[[:space:]]*"([^"\\]*)"[[:space:]]*$'
+    check_config_file "$f"
+    lines="$(/usr/bin/grep -E '^[[:space:]]*build_source[[:space:]]*=' "$f" || true)"
+    [[ -n "$lines" ]] || deny "build_source is not set in $f"
+    [[ "$lines" != *$'\n'* ]] || deny "build_source is set more than once in $f"
+    [[ "$lines" =~ $assignment ]] \
+        || deny "build_source must be a plain quoted string"
+    v="${BASH_REMATCH[1]}"
+    local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    local char='([A-Za-z0-9._~@+-]|%[0-9A-Fa-f]{2})'
+    local url="^https://($label(\\.$label)*)(:([0-9]{1,5}))?/$char+(/$char+)*/?$"
+    [[ "$v" =~ $url ]] \
+        || deny "build_source must be an https URL with a host and repository path"
+    local port="${BASH_REMATCH[6]:-}"
+    if [[ -n "$port" ]]; then
+        (( 10#$port >= 1 && 10#$port <= 65535 )) || deny "build_source has an invalid HTTPS port"
+    fi
+    printf '%s' "$v"
+}
+
+# Start Git with a clean environment and only HTTPS transport enabled.
+rgit() {
+    local git=/usr/bin/git
+    if [[ $TEST -eq 1 ]]; then git="$(command -v git)"; fi
+    /usr/bin/env -i PATH="$PATH" HOME="$B" GIT_TERMINAL_PROMPT=0 \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+        "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+        -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+        -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false \
+        "$@"
+}
+
+check_tree() { # path [allow tracked symlinks]
+    local path="$1" owner=0 unsafe
+    local types=(-type f -o -type d)
+    if [[ $TEST -eq 1 ]]; then owner="$EUID"; fi
+    if [[ "${2:-}" == checkout ]]; then
+        types+=(-o -type l)
+    fi
+    unsafe="$(/usr/bin/find "$path" \( ! -uid "$owner" -o \
+        ! \( "${types[@]}" \) -o \( ! -type l -a -perm /022 \) \) -print -quit)"
+    [[ -z "$unsafe" ]] || deny "unsafe filesystem entry: $unsafe"
+}
+
+check_checkout() {
+    local broker link resolved target
+    broker="$(/usr/bin/realpath -e -- "$CLONE/broker")" || deny "broker directory is missing"
+    [[ -d "$broker" && "$broker" == "$CLONE/"* && "$broker" != "$CLONE/.git" && "$broker" != "$CLONE/.git/"* ]] \
+        || deny "broker directory must resolve inside the checkout"
+    /usr/bin/find "$CLONE" -path "$CLONE/.git" -prune -o -type l -print0 >"$WORK/symlinks"
+    while IFS= read -r -d '' link; do
+        target="$(/usr/bin/readlink -- "$link")"
+        [[ "$target" != /* ]] || deny "absolute checkout symlink: $link"
+        resolved="$(/usr/bin/realpath -e -- "$link")" || deny "unresolved checkout symlink: $link"
+        [[ "$resolved" == "$CLONE/"* && "$resolved" != "$CLONE/.git" && "$resolved" != "$CLONE/.git/"* ]] \
+            || deny "symlink escapes reviewed checkout: $link"
+    done <"$WORK/symlinks"
+    [[ -f "$broker/go.mod" ]] || deny "broker/go.mod is missing"
+}
+
+run_go() {
+    build_sandbox "$R/usr/local/go" "$B/modcache" "$CLONE" \
+        "$WORK/cache" "$WORK/tmp" "$WORK/output" /go/bin/go "$@" 9<&-
+}
+
+promote() { # source target mode [approved SHA-256]
+    local src="$1" dst="$2" expected="${4:-}" actual
+    trusted_path "$src" file || return
+    trusted_path "${dst%/*}" dir || return
+    trusted_path "$dst" file optional || return
+    PROMOTION="$(/usr/bin/mktemp -- "${dst%/*}/.opgate-new.XXXXXXXX")" || return
+    if helper /usr/bin/cp -- "$src" "$PROMOTION" && own_root "$3" "$PROMOTION"; then
+        if [[ -n "$expected" ]] &&
+           { ! actual="$(sha256_of "$PROMOTION")" || [[ "$actual" != "$expected" ]]; }; then
+            printf 'opgate-admin: copy does not match approval\n' >&2
+        elif helper /usr/bin/mv -T -- "$PROMOTION" "$dst"; then
+            PROMOTION=""
+            bump_generation
+            return 0
+        fi
+    fi
+    /usr/bin/rm -f -- "$PROMOTION"
+    PROMOTION=""
+    return 1
+}
+
+# ---- verbs ------------------------------------------------------------------
+cmd_status() {
+    [[ $# -eq 0 || ( $# -eq 1 && "$1" == --json ) ]] || deny "usage: status [--json]"
+    local state installed="none"
+    state="$(helper /usr/bin/systemctl is-active opgate || true)"
+    trusted_path "$B/installed-commit" file optional
+    if [[ -f "$B/installed-commit" ]]; then installed="$(clean <"$B/installed-commit")"; fi
+    say "opgate.service: ${state:-unknown}"
+    say "installed commit: $installed"
+    if daemon_active; then admin status "$@"; fi
+}
+
+cmd_install() {
+    [[ $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || deny "usage: install <40-hex commit>"
+    local commit="$1" src head prev="" subject ds sha new dst="$OPGATE"
+    approval_online || true
+    check_build_dir
+    lock_build
+    src="$(build_source)"
+    check_service_units
+    trusted_path "$dst" file optional
+    trusted_path "${dst%/*}" dir
+    check_builder_tools
+    trusted_path "$GO" file
+    trusted_path "$B/modcache" dir
+    trusted_path "$CLONE" dir optional
+    check_builder_mounts "$R/usr/local/go" "$B/modcache" "$CLONE"
+    check_tree "$R/usr/local/go"
+    check_tree "$B/modcache"
+    WORK="$(/usr/bin/mktemp -d -- "$B/install.XXXXXXXX")"
+    new="$WORK/opgate"
+
+    /usr/bin/mkdir -p -- "$CLONE"
+    check_tree "$CLONE" checkout
+    trusted_path "$CLONE/.git" dir optional
+    if [[ ! -d "$CLONE/.git" ]]; then rgit init -q --template= "$CLONE"; fi
+    check_tree "$CLONE/.git"
+    rgit -C "$CLONE" fetch --no-tags --quiet "$src" "$commit"
+    rgit -C "$CLONE" -c advice.detachedHead=false checkout --quiet --force --detach "$commit"
+    rgit -C "$CLONE" clean -ffdxq
+    head="$(rgit -C "$CLONE" rev-parse HEAD)"
+    [[ "$head" == "$commit" ]] || die "checked-out HEAD $head is not $commit"
+    check_checkout
+
+    subject="$(rgit -C "$CLONE" log -1 --format=%s "$commit" | clean)"
+    printf '%s\n' "${subject:0:300}" >"$WORK/subject"
+    trusted_path "$B/installed-commit" file optional
+    if [[ -f "$B/installed-commit" ]]; then prev="$(/usr/bin/cat -- "$B/installed-commit")"; fi
+    if [[ "$prev" =~ ^[0-9a-f]{40}$ ]]; then
+        rgit -C "$CLONE" diff --no-ext-diff --no-textconv --stat "$prev..$commit" >"$WORK/diffstat.full" \
+            || printf 'diff unavailable from %s\n' "$prev" >"$WORK/diffstat.full"
+    else
+        printf 'initial install\n' >"$WORK/diffstat.full"
+    fi
+    ds="$(clean <"$WORK/diffstat.full")"
+    printf '%s\n' "${ds:0:16384}" >"$WORK/diffstat"
+
+    # Give the build group traversal without listing the root-owned parent.
+    # Approval files stay root-only. Scratch paths are writable only by the builder.
+    /usr/bin/find "$CLONE" -path "$CLONE/.git" -prune -o \
+        \( -type d -o -type f \) -exec /usr/bin/chmod a+rX -- {} +
+    /usr/bin/chmod -R a+rX -- "$B/modcache"
+    /usr/bin/mkdir -m 0700 -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
+    /usr/bin/install -d -m 0755 -- "$WORK/tmp/.config/go/telemetry"
+    printf 'off\n' >"$WORK/tmp/.config/go/telemetry/mode"
+    /usr/bin/chmod 0644 -- "$WORK/tmp/.config/go/telemetry/mode"
+    if [[ $TEST -eq 0 ]]; then
+        /usr/bin/chgrp opgate-build -- "$WORK"
+        /usr/bin/chown opgate-build:opgate-build -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
+    fi
+    /usr/bin/chmod 0710 -- "$WORK"
+
+    # Let the pinned Go parser handle quoted directives, comments, and blocks.
+    # A replacement with no New.Version is a filesystem path.
+    run_go mod edit -json | /usr/bin/awk '
+        /^[[:space:]]*"New": \{/ { replacement = 1 }
+        replacement && /^[[:space:]]*"Version": ""/ { exit 1 }
+        replacement && /^[[:space:]]*}/ { replacement = 0 }
+    ' || deny "invalid go.mod or local module replacement"
+    run_go build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate
+    # Bubblewrap has exited. Revoke traversal before reading a regular artifact
+    # into root's staging area so approval and promotion use the same snapshot.
+    /usr/bin/chmod 0700 -- "$WORK"
+    own_root 0700 "$WORK/output"
+    [[ -f "$WORK/output/opgate" && ! -L "$WORK/output/opgate" ]] || die "missing regular build artifact"
+    /usr/bin/cat -- "$WORK/output/opgate" >"$new"
+    sha="$(sha256_of "$new")"
+
+    if approval_online; then
+        # The approval can take 10 minutes. The artifact is already in root's
+        # private $WORK, so release the shared build lock for the wait and
+        # take it back before promotion: a pending install must not block
+        # the owner's own install or config.
+        # The approval covers the diff against the recorded commit, so the
+        # install proceeds only if nothing else held the lock meanwhile.
+        local before
+        before="$(install_state "$dst")"
+        /usr/bin/flock -u 9
+        request_grant 0 consume install --commit "$commit" --subject-file "$WORK/subject" \
+            --diffstat-file "$WORK/diffstat" --sha256 "$sha"
+        /usr/bin/flock -n 9 || die "another opgate-admin is running; nothing was installed"
+        # The grant is already consumed; it cannot be reused.
+        [[ "$(install_state "$dst")" == "$before" ]] || die "state changed while waiting for approval; nothing was installed"
+    else
+        say "opgate is not running: bootstrap install."
+        say "  commit:  $commit"
+        say "  subject: ${subject:0:300}"
+        say "  SHA-256: $sha"
+        say "  changes:"
+        /usr/bin/sed 's/^/    /' "$WORK/diffstat"
+        confirm_tty
+    fi
+
+    printf '%s\n' "$commit" >"$WORK/installed-commit"
+    promote "$new" "$dst" 0755 "$sha" || die "could not install approved binary"
+    promote "$WORK/installed-commit" "$B/installed-commit" 0600 || die "could not write installed commit"
+    helper /usr/bin/systemctl restart opgate
+    say "Installed $commit ($sha) and restarted opgate."
+}
+
+prf_activation_uncertain() {
+    [[ $CONFIG_RELOAD_STARTED -eq 1 && $CONFIG_PRF_PRESENT -eq 0 ]] &&
+        { [[ -e "$R/var/lib/opgate/sealed/require-prf" ]] ||
+          [[ $CONFIG_TRANSITION -eq 1 && $CONFIG_RELOAD_RC -ne 78 ]]; }
+}
+
+confirm_config_digest() {
+    local applied
+    applied="$(admin reload --kind "$1" --sha256 "$2" </dev/null)" && [[ "$applied" == "$2" ]]
+}
+
+# Once the PRF-only marker exists, success also needs both machine recovery
+# files gone from disk. The daemon verifies this before it confirms a reload;
+# this is root's independent check of the same fact.
+machine_recovery_gone() {
+    [[ ! -e "$R/var/lib/opgate/sealed/require-prf" ]] && return 0
+    [[ ! -e "$R/var/lib/opgate/sealed/machine.key" && ! -e "$R/var/lib/opgate/sealed/wraps/machine.bin" ]]
+}
+
+restore_config() {
+    local target="$1" kind="${1##*/}" digest
+    kind="${kind%.toml}"
+    if prf_activation_uncertain; then
+        # A missing reply can outlive the caller; machine-wrap removal is irreversible.
+        if [[ $CONFIG_PRF_RETRIED -eq 0 ]] && confirm_config_digest "$kind" "$CONFIG_SHA" && machine_recovery_gone; then
+            printf 'opgate-admin: confirmed PRF-only activation of %s after retry\n' "$target" >&2
+            return 0
+        fi
+        printf 'opgate-admin: PRF-only activation unconfirmed; kept approved %s on disk\n' "$target" >&2
+        return 1
+    fi
+    if [[ -f "$WORK/prior.toml" ]]; then
+        digest="$(sha256_of "$WORK/prior.toml")" || return 1
+        if ! promote "$WORK/prior.toml" "$target" 0644 "$digest"; then
+            printf 'opgate-admin: could not restore previous file %s\n' "$target" >&2
+            return 1
+        fi
+        printf 'opgate-admin: restored previous file %s\n' "$target" >&2
+        if ! confirm_config_digest "$kind" "$digest"; then
+            printf 'opgate-admin: daemon reactivation of %s unconfirmed\n' "$target" >&2
+            return 1
+        fi
+    else
+        if ! /usr/bin/rm -f -- "$target"; then
+            printf 'opgate-admin: could not remove %s\n' "$target" >&2
+            return 1
+        fi
+        printf 'opgate-admin: restored prior absence of %s\n' "$target" >&2
+        if ! admin reload </dev/null >/dev/null; then
+            printf 'opgate-admin: daemon reactivation unconfirmed\n' >&2
+            return 1
+        fi
+    fi
+    printf 'opgate-admin: confirmed daemon reactivation\n' >&2
+}
+
+cmd_config() {
+    [[ $# -eq 1 && ( "$1" == opgate || "$1" == items ) ]] || deny "usage: config opgate|items (new file on stdin)"
+    local kind="$1" staged diff prior sha target="$CONF/$1.toml" rc=0 applied validation
+    local -a live=()
+    approval_online || true
+    check_build_dir
+    private_dir "$B/staged"
+    WORK="$(/usr/bin/mktemp -d -- "$B/staged/config.XXXXXXXX")"
+    staged="$WORK/$kind.toml"
+    diff="$WORK/$kind.diff"
+    read_capped "$staged"
+    lock_build
+    approval_online || true
+    check_service_units
+    trusted_path "$CONF" dir
+    check_config_file "$target" optional
+    if daemon_active; then live=(--live); fi
+    admin validate-config --file "$staged" --kind "$kind" "${live[@]}" </dev/null >/dev/null || die "$kind.toml does not validate"
+    prior=/dev/null
+    if [[ -f "$target" ]]; then prior="$target"; fi
+    /usr/bin/diff -u --label "$kind.toml (installed)" --label "$kind.toml (new)" "$prior" "$staged" >"$diff" || rc=$?
+    case "$rc" in 0) say "No change to $kind.toml."; return 0;; 1) ;; *) die "diff failed";; esac
+    sha="$(sha256_of "$staged")"
+
+    if approval_online; then
+        request_grant 0 consume config --file "$kind" --diff-file "$diff" --sha256 "$sha"
+    else
+        say "opgate is not running. Proposed change to $kind.toml:"
+        clean <"$diff"
+        confirm_tty
+    fi
+
+    check_config_file "$target" optional
+    if [[ -f "$target" ]]; then
+        /usr/bin/cp --preserve=mode -- "$target" "$WORK/prior.toml"
+    fi
+    if [[ ${#live[@]} -gt 0 ]] || daemon_active; then
+        live=(--live)
+        if [[ -e "$R/var/lib/opgate/sealed/require-prf" ]]; then CONFIG_PRF_PRESENT=1; fi
+        validation="$(admin validate-config --file "$staged" --kind "$kind" --live </dev/null)" || die "$kind.toml does not validate"
+        if [[ "$validation" == require-prf-transition ]]; then CONFIG_TRANSITION=1; fi
+        CONFIG_SHA="$sha"
+        CONFIG_ROLLBACK="$target"
+    fi
+    promote "$staged" "$target" 0644 "$sha" || die "could not install approved $kind.toml"
+    if [[ ${#live[@]} -gt 0 ]]; then
+        CONFIG_RELOAD_STARTED=1
+        CONFIG_RELOAD_RC=0
+        applied="$(admin reload --kind "$kind" --sha256 "$sha" </dev/null)" || CONFIG_RELOAD_RC=$?
+        if [[ $CONFIG_RELOAD_RC -ne 0 || "$applied" != "$sha" ]]; then
+            prf_activation_uncertain || die "daemon could not confirm reload of $kind.toml"
+            CONFIG_PRF_RETRIED=1
+            confirm_config_digest "$kind" "$sha" || die "daemon could not confirm reload of $kind.toml"
+        fi
+        if ! machine_recovery_gone; then
+            CONFIG_PRF_RETRIED=1
+            die "PRF-only activation left machine recovery files on disk"
+        fi
+        CONFIG_ROLLBACK=""
+        say "Installed $kind.toml and reloaded opgate."
+    else
+        say "Installed $kind.toml; opgate is not running, nothing to reload."
+    fi
+}
+
+cmd_service() { # restart|reload
+    local op="$1"; shift
+    [[ $# -eq 0 ]] || deny "$op takes no arguments"
+    check_service_units
+    if approval_online; then
+        admin_grant "$op"
+    else
+        [[ "$op" == restart ]] || deny "opgate is not running; nothing to reload"
+        say "opgate is not running; this starts it."
+        confirm_tty
+    fi
+    if [[ "$op" == reload ]]; then
+        admin reload </dev/null
+    else
+        helper /usr/bin/systemctl restart opgate
+    fi
+    say "opgate: $op done."
+}
+
+# Enrolment talks to the running daemon, which enforces its own approval rules.
+enrol_prepare() { # op
+    need_terminal_owner
+    daemon_active || die "opgate is not running"
+    local allow_skip=0
+    if [[ "$1" == enroll-code ]]; then allow_skip=1; fi
+    request_grant "$allow_skip" approval-status admin --op "$@"
+}
+
+# A secret typed at the terminal is read without echo; a piped one passes through.
+pipe_secret() { # admin args...
+    if [[ -t 0 ]]; then
+        local s=""
+        printf 'Paste the value (not echoed): ' >/dev/tty
+        IFS= read -rs s </dev/tty || true
+        printf '\n' >/dev/tty
+        printf '%s\n' "$s" | admin "$@"
+    else
+        admin "$@"
+    fi
+}
+
+cmd_enroll_code() {
+    [[ $# -eq 0 ]] || deny "enroll-code takes no arguments"
+    enrol_prepare enroll-code
+    admin enroll-code "${ENROL_CREDENTIAL[@]}" </dev/null
+}
+
+cmd_enroll_token() {
+    if [[ $# -ne 2 ]] || ! valid_name "$1" || ! valid_name "$2"; then
+        deny "usage: enroll-token <account> <set> (token on stdin)"
+    fi
+    if [[ "${SUDO_USER:-}" != deploy ]]; then
+        enrol_prepare enroll-token "$1" "$2"
+        pipe_secret enroll-token "$1" "$2" "${ENROL_CREDENTIAL[@]}"
+        return
+    fi
+    # Over deploy SSH (ssh_allowed checked the arguments): read the token
+    # from stdin before the approval wait, into memory only, then pass it to
+    # the daemon after the owner approves on the page.
+    local tok
+    tok="$("$TIMEOUT" --foreground --signal=KILL "$UPLOAD_SECONDS" /usr/bin/head -c "$((MAX_STDIN + 1))")" \
+        || deny "token upload stalled or failed"
+    (( ${#tok} <= MAX_STDIN )) || deny "input larger than $MAX_STDIN bytes"
+    [[ -n "${tok//[[:space:]]/}" ]] || deny "pipe the token on stdin"
+    daemon_active || die "opgate is not running"
+    request_grant 0 approval-status admin --op enroll-token "$1" "$2"
+    printf '%s\n' "$tok" | admin enroll-token "$1" "$2" "${ENROL_CREDENTIAL[@]}"
+}
+
+cmd_enroll_pushover() {
+    [[ $# -eq 0 ]] || deny "usage: enroll-pushover (token on stdin)"
+    enrol_prepare enroll-pushover
+    pipe_secret enroll-pushover "${ENROL_CREDENTIAL[@]}"
+}
+
+cmd_ssh_import() {
+    if [[ $# -ne 1 ]] || ! valid_name "$1"; then
+        deny "usage: ssh-import <group> (private key on stdin; no path argument)"
+    fi
+    local group="$1" pem pass=""
+    need_terminal_owner
+    [[ ! -t 0 ]] || deny "pipe the private key on stdin"
+    pem="$(/usr/bin/head -c $((MAX_STDIN + 1)))"
+    (( ${#pem} <= MAX_STDIN )) || deny "key larger than $MAX_STDIN bytes"
+    [[ "$pem" == -----BEGIN* ]] || deny "stdin is not a PEM private key"
+    printf 'Key passphrase (empty if none, not echoed): ' >/dev/tty
+    IFS= read -rs pass </dev/tty || true
+    printf '\n' >/dev/tty
+    enrol_prepare ssh-import "$group"
+    printf '%s\n%s\n' "$pem" "$pass" | admin ssh-import "$group" "${ENROL_CREDENTIAL[@]}"
+}
+
+cmd_ssh_new() {
+    if [[ $# -ne 1 ]] || ! valid_name "$1"; then deny "usage: ssh-new <group>"; fi
+    enrol_prepare ssh-new "$1"
+    admin ssh-new "$1" "${ENROL_CREDENTIAL[@]}" </dev/null
+}
+
+# ---- main -------------------------------------------------------------------
+if [[ "$1" == --ssh ]]; then
+    shift
+    ssh_mode "$@"
+fi
+
+if [[ "${SUDO_USER:-}" == deploy ]]; then
+    ssh_allowed "$@" || deny "not available to deploy: $1"
+fi
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+verb="$1"; shift
+case "$verb" in
+    status)          cmd_status "$@";;
+    install)         cmd_install "$@";;
+    config)          cmd_config "$@";;
+    restart|reload)  cmd_service "$verb" "$@";;
+    enroll-code)     cmd_enroll_code "$@";;
+    enroll-token)    cmd_enroll_token "$@";;
+    enroll-pushover) cmd_enroll_pushover "$@";;
+    ssh-import)      cmd_ssh_import "$@";;
+    ssh-new)         cmd_ssh_new "$@";;
+    *)               deny "unknown command: $verb";;
+esac

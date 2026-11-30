@@ -51,6 +51,8 @@ gate_conf_load() {
     GATE_PASSPHRASE="$(gate_legacy_env GATE_PASSPHRASE CLAUDE_1P_PASSPHRASE)" || true
     : "${GATE_SSH_KEY:=$HOME/.ssh/agent-gate}"
     : "${GATE_SSH_SOCK:=$HOME/.ssh/agent-gate.sock}"
+    : "${GATE_SSH_OPGATE_GROUP:=}"
+    : "${GATE_1P_OPGATE:=on}"
     : "${GATE_OP_BIN:=op}"
     : "${GATE_DEFAULT_TIMEOUT:=30m}"
     : "${GATE_OP_READ_TIMEOUT:=45s}"
@@ -68,6 +70,135 @@ gate_conf_load() {
         export GATE_PASSPHRASE GATE_1P_PASSPHRASE
     fi
     return 0
+}
+
+# ---- opgate -------------------------------------------------------------------
+# When the opgate broker runs on this host it holds the 1Password tokens, so the
+# sa gate (bin/1p) hands off to its client. This is a cheap mirror of the client's
+# own check: the Go client is authoritative and refuses any listener whose
+# SO_PEERCRED uid is not the opgate user's, whatever socket it is given.
+#
+# A socket counts only if it is a socket this user can write and the opgate user
+# owns it. The production locations are fixed here, not read from the
+# environment. OPGATE_SOCKET (an absolute path only) can only narrow the choice
+# to another socket that passes the same check; it cannot hide the production
+# broker.
+#
+# gate_opgate_classify decides once per process and caches the answer:
+#   GATE_OPGATE        present | unreachable | absent
+#   GATE_OPGATE_SOCK   the socket to hand the client
+#   GATE_OPGATE_CLIENT the installed client to exec (never a PATH lookup)
+#   GATE_OPGATE_CONF   opgate's config file, read only for the page URL
+# "unreachable": opgate is installed (its runtime directory exists, which systemd
+# removes when opgate stops), but no usable socket was found.
+_GATE_OPGATE_DONE=""
+# Only bash builtins and /usr/bin/stat by absolute path take part, so a command
+# shadowed on PATH cannot change the routing decision.
+_gate_opgate_ok() { # <socket> <owner>
+    [[ -S "$1" && -w "$1" && "$(/usr/bin/stat -c %U -- "$1" 2>/dev/null)" == "$2" ]]
+}
+gate_opgate_classify() {
+    [[ -n "$_GATE_OPGATE_DONE" ]] && return 0
+    local dir=/run/opgate owner=opgate client=/usr/local/bin/opgate conf=/etc/opgate/opgate.toml # production; tests rewrite this line
+    local prod="$dir/opgate.sock" want="${OPGATE_SOCKET:-}"
+    _GATE_OPGATE_DIR="$dir"; _GATE_OPGATE_OWNER="$owner"; GATE_OPGATE_CONF="$conf"
+    # Only an absolute filesystem path: the Go client reads "@name" as an
+    # abstract socket, and a relative path depends on the working directory.
+    [[ "$want" == /* ]] || want=""
+    # shellcheck disable=SC2034 # read by bin/1p
+    GATE_OPGATE_CLIENT="$client"
+    if [[ -n "$want" ]] && _gate_opgate_ok "$want" "$owner"; then
+        GATE_OPGATE=present; GATE_OPGATE_SOCK="$want"
+    elif _gate_opgate_ok "$prod" "$owner"; then
+        GATE_OPGATE=present; GATE_OPGATE_SOCK="$prod"
+    elif [[ -d "$dir" || -e "$prod" || ( -n "$want" && -e "$want" ) ]]; then
+        GATE_OPGATE=unreachable; GATE_OPGATE_SOCK="$prod"
+        [[ -n "$want" && -e "$want" ]] && GATE_OPGATE_SOCK="$want"
+    else
+        GATE_OPGATE=absent; GATE_OPGATE_SOCK="$prod"
+    fi
+    _GATE_OPGATE_DONE=1
+}
+gate_opgate_present() { gate_opgate_classify; [[ "$GATE_OPGATE" == present ]]; }
+# GATE_1P_OPGATE=off (config) keeps the 1Password gate (1p, unlock/lock 1p) on the
+# old passphrase path while opgate runs, for vaults opgate does not serve yet.
+# SSH routing is unaffected: gate-ssh checks its own group socket.
+gate_1p_opgate() { [[ "${GATE_1P_OPGATE:-on}" != off ]] && gate_opgate_present; }
+
+# The opgate page origin: the first `origin = "https://..."` line of opgate's
+# config (world-readable) whose value passes the filter below; an invalid
+# candidate is skipped, not fatal. It ends up in messages the owner may click,
+# so anything beyond scheme, host and optional port is refused. Bash builtins
+# only. The body is a subshell so LC_ALL=C (byte ranges, so [A-Za-z] cannot
+# match an accented letter) and case-sensitive matching stay scoped to it and
+# never leak into, or inherit from, the caller.
+gate_opgate_page_url() (
+    LC_ALL=C
+    shopt -u nocasematch nocaseglob
+    gate_opgate_classify
+    local all line url re='^[[:space:]]*origin[[:space:]]*=[[:space:]]*"(https://[^"]*)"[[:space:]]*(#.*)?$'
+    [[ -r "$GATE_OPGATE_CONF" ]] || return 0
+    # One read up to a NUL: rc 0 means it found one, and `read` would silently
+    # drop it from a line, so a file with a NUL yields no URL at all.
+    IFS= read -r -d '' all < "$GATE_OPGATE_CONF" && return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ $re ]] || continue
+        url="${BASH_REMATCH[1]}"
+        [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && { printf '%s' "$url"; return 0; }
+    done <<< "$all"
+    return 0
+)
+gate_opgate_page_suffix() { # -> " Page: <url>", or nothing when the URL is unknown
+    local url; url="$(gate_opgate_page_url)"
+    [[ -n "$url" ]] && printf ' Page: %s' "$url"
+    return 0
+}
+
+# An opgate SSH group's agent socket. It must pass the same owner check as the
+# broker socket, and the fixed broker socket itself must pass it too: unlike
+# 1p, the SSH route ignores an OPGATE_SOCKET override. Prints the path either way.
+gate_opgate_ssh_sock() { # <group> -> socket path; rc 0 usable | 1 not
+    gate_opgate_classify
+    local sock="$_GATE_OPGATE_DIR/ssh-$1.sock"
+    printf '%s' "$sock"
+    _gate_opgate_ok "$_GATE_OPGATE_DIR/opgate.sock" "$_GATE_OPGATE_OWNER" \
+        && _gate_opgate_ok "$sock" "$_GATE_OPGATE_OWNER"
+}
+# The SSH group gate-ssh routes to, when GATE_SSH_OPGATE_GROUP is a valid
+# group name; rc 1 (nothing printed) otherwise.
+gate_ssh_opgate_group() {
+    local group="${GATE_SSH_OPGATE_GROUP:-}"
+    [[ -n "$group" && "$group" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || return 1
+    printf '%s' "$group"
+}
+# One status detail for an opgate SSH group: "<group> unlocked until HH:MM",
+# "<group> locked", or just "<group>" when the client cannot answer. It
+# reads the "SSH groups:" line of plain `opgate status`; group names hold no
+# spaces or commas, so a match on "<group> until" is exact. Like the SSH
+# route, it asks the fixed broker socket and ignores an OPGATE_SOCKET override.
+gate_opgate_ssh_detail() { # <group>
+    local line out entry
+    local -a entries
+    gate_opgate_classify
+    if [[ -x "$GATE_OPGATE_CLIENT" ]] \
+        && out="$(OPGATE_SOCKET="$_GATE_OPGATE_DIR/opgate.sock" timeout 5 "$GATE_OPGATE_CLIENT" status 2>/dev/null </dev/null)"; then
+        while IFS= read -r line; do
+            [[ "$line" == "SSH groups: "* ]] || continue
+            line="${line#SSH groups: }"
+            IFS=',' read -ra entries <<<"$line"
+            for entry in "${entries[@]}"; do
+                entry="${entry# }"
+                if [[ "$entry" == "$1 until "* ]]; then printf '%s unlocked %s' "$1" "${entry#"$1" }"; return 0; fi
+            done
+            printf '%s locked' "$1"; return 0
+        done <<<"$out"
+    fi
+    printf '%s' "$1"
+}
+gate_opgate_warn() { # one stderr line before falling back to the old gate
+    gate_opgate_classify
+    [[ "$GATE_OPGATE" == unreachable ]] || return 0
+    echo "1p: opgate is installed, but no usable opgate socket was found at $GATE_OPGATE_SOCK; using the old gate. If you were just added to the opgate-clients group, log out and back in." >&2
 }
 
 # ---- registry -----------------------------------------------------------------
@@ -298,5 +429,19 @@ agent_lock() { # <name>
 # 1p owns multi-profile state; the dispatcher delegates rather than duplicating it.
 sa_bin()    { printf '%s' "$GATE_ROOT/bin/1p"; }
 sa_status() { "$(sa_bin)" status 2>/dev/null; }
-sa_unlock() { shift; "$(sa_bin)" unlock "$@"; }   # <name> [profile] [timeout]
-sa_lock()   { "$(sa_bin)" lock; }
+# Under opgate, unlocking happens on its page; this is not a failure of the gate.
+sa_unlock() { # <name> [profile] [timeout]
+    if gate_1p_opgate; then
+        echo "$1: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token.$(gate_opgate_page_suffix)"
+        return 0
+    fi
+    shift; "$(sa_bin)" unlock "$@"
+}
+# Still scrub any old-gate token left in tmpfs, then point to where opgate locks.
+sa_lock() { # <name>
+    "$(sa_bin)" lock
+    # The command ends the sentence, so a page URL needs its own full stop first.
+    local sfx; gate_1p_opgate && sfx="$(gate_opgate_page_suffix)" \
+        && echo "$1: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock${sfx:+.$sfx}"
+    return 0
+}

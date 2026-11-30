@@ -1,0 +1,1087 @@
+// opgate approval page. Every piece of text that came from an agent (project,
+// ref, reason) or from the server is rendered with textContent via el(); the
+// page never assigns innerHTML. What gets approved is the server's payload:
+// the sticky bar lists the server's summary lines for it, and the passkey
+// signs the server's challenge over it.
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+
+// Characters that render invisibly or reorder text are shown as ⟦U+XXXX⟧.
+// The server already does this; doing it again here keeps the page safe if
+// a field is ever missed there.
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{Variation_Selector}�]|(?! )\p{Zs}/gu;
+const SHOW_MAX = 400;
+function show(s) {
+  const t = String(s ?? '').replace(HIDDEN, (c) => `⟦U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}⟧`);
+  const cps = [...t];
+  return cps.length > SHOW_MAX ? cps.slice(0, SHOW_MAX).join('') + '…' : t;
+}
+
+// el builds an element. Strings become text nodes; nothing is parsed as HTML.
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') n.className = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) {
+    if (k === null || k === undefined || k === false) continue;
+    n.append(k instanceof Node ? k : document.createTextNode(show(k)));
+  }
+  return n;
+}
+
+// The server has already escaped and bounded these fields independently.
+function field(tag, className, text) {
+  if (!text) return null;
+  const n = el(tag, { class: className });
+  n.textContent = text;
+  return n;
+}
+
+async function api(path, body, signal) {
+  const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+  const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin', signal });
+  let j = {};
+  try { j = await r.json(); } catch { /* non-JSON error */ }
+  if (signal?.aborted) throw signal.reason;
+  if (!r.ok) {
+    const error = new Error(j.error || `HTTP ${r.status}`);
+    error.status = r.status;
+    error.failedRequestIds = j.failedRequestIds;
+    error.uncheckedRequestIds = j.uncheckedRequestIds;
+    error.noncanonicalRequestIds = j.noncanonicalRequestIds;
+    throw error;
+  }
+  return j;
+}
+
+function notice(cls, text) {
+  const n = $('notice');
+  n.hidden = !text;
+  n.className = 'notice ' + (cls || '');
+  n.textContent = show(text || '');
+}
+
+function showError(e) {
+  const msg = e?.name === 'NotAllowedError' ? 'The passkey prompt was cancelled or timed out; nothing was approved.' : (e?.message || String(e));
+  notice('bad', msg);
+  for (const [label, list] of [['Not found', e?.failedRequestIds], ['Not checked', e?.uncheckedRequestIds], ['Request again', e?.noncanonicalRequestIds]]) {
+    if (!list?.length) continue;
+    $('notice').append(el('div', {}, label + ':'), el('ul', {}, list.map((id) =>
+      el('li', {}, el('a', { href: '#p-' + id }, id)))));
+  }
+}
+
+// --- time formatting ---
+function until(iso) {
+  if (!iso) return '';
+  const t = new Date(iso), mins = Math.max(0, Math.round((t - Date.now()) / 60000));
+  const left = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+  return `until ${t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (${left} left)`;
+}
+function ago(iso) {
+  if (!iso) return '';
+  const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m}m ago`;
+  if (m < 1440) return `${Math.floor(m / 60)}h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+const when = (iso) => (iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+
+// --- selection model (survives refreshes) ---
+// Every pending request is ticked unless the owner unticked it in this page
+// session; unlocks are never ticked for the owner. An admin request is
+// approved on its own, so while one is pending only the newest admin request
+// is ticked and agent requests wait unticked until no admin request is left.
+const linkID = location.pathname.startsWith('/r/') ? decodeURIComponent(location.pathname.slice(3)) : '';
+const historyView = location.pathname === '/activity';
+let S = null;          // last /api/state
+const unticked = new Set(); // pending IDs the owner unticked
+const autoTicked = new Set(); // pending IDs the page ticked (not the owner)
+const sel = {
+  approve: new Set(),
+  arm: { on: false, dur: null },
+  open: { on: false, dur: null, sets: ['shared', 'project'] },
+  items: {},   // name -> { on, dur }
+  presets: {}, // name -> { on, dur }
+};
+
+const approvable = () => (S ? S.pending.filter((p) => !p.truncated) : []);
+
+// autoTick is what the page ticks by itself: the newest admin request while
+// any is pending, otherwise every request.
+function autoTick() {
+  const rows = approvable();
+  const admins = rows.filter((p) => p.admin);
+  if (!admins.length) return new Set(rows.map((p) => p.id));
+  const newest = admins.reduce((a, b) => (b.first > a.first ? b : a));
+  return new Set([newest.id]);
+}
+
+// syncPending ticks new requests, drops page ticks the admin rule no longer
+// allows, and forgets requests that are gone. The owner's own ticks and
+// unticks stand.
+function syncPending() {
+  const live = new Set(approvable().map((p) => p.id));
+  for (const set of [sel.approve, unticked, autoTicked]) for (const id of set) if (!live.has(id)) set.delete(id);
+  const want = autoTick();
+  for (const id of autoTicked) {
+    if (!want.has(id)) { autoTicked.delete(id); sel.approve.delete(id); }
+  }
+  const added = [];
+  for (const id of want) {
+    if (unticked.has(id) || sel.approve.has(id)) continue;
+    sel.approve.add(id);
+    autoTicked.add(id);
+    added.push(id);
+  }
+  return added;
+}
+
+// tick records the owner's own choice for one request.
+function tick(id, on) {
+  autoTicked.delete(id);
+  arrived.delete(id); // the owner has seen it; a later own tick is not an arrival
+  if (on) { unticked.delete(id); sel.approve.add(id); } else { unticked.add(id); sel.approve.delete(id); }
+}
+
+function defaultChip(chips) {
+  const d = (chips || []).find((c) => c.default);
+  return d ? d.value : chips && chips.length ? chips[0].value : '';
+}
+
+// --- duration chips ---
+function chipRow(chips, cur, onPick) {
+  const wrap = el('div', { class: 'chips' });
+  const isPreset = chips.some((c) => c.value === cur);
+  const custom = el('input', { type: 'text', inputmode: 'decimal', placeholder: 'e.g. 90m', 'aria-label': 'Custom duration', hidden: isPreset });
+  if (!isPreset) custom.value = cur;
+  custom.addEventListener('input', () => onPick(custom.value.trim(), false));
+  for (const c of chips) {
+    wrap.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.value === cur), onclick: () => onPick(c.value, true) }, c.label));
+  }
+  wrap.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(!isPreset), onclick: () => { custom.hidden = false; custom.focus(); onPick(custom.value.trim(), false); } }, 'Custom'));
+  wrap.append(custom);
+  return wrap;
+}
+
+// --- rendering ---
+function render() {
+  $('enroll').hidden = !S.enroll;
+  renderStatus();
+  renderPending();
+  renderUnlock();
+  renderApproved();
+  renderActivity();
+  renderPasskeys();
+  selectionChanged();
+}
+
+function section(id) {
+  const b = $(id).querySelector('.body');
+  b.replaceChildren();
+  return b;
+}
+
+function renderStatus() {
+  const b = section('status');
+  const st = S.status;
+  const rows = [];
+  if (st.arm) rows.push(['Daily arm', until(st.arm), 'tier', 'arm']);
+  if (st.open) rows.push([`Open access (${(st.openSets || []).join(' and ')})`, until(st.open), 'tier', 'open']);
+  for (const it of st.items) {
+    rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), 'item', it.name]);
+  }
+  if (!rows.length) {
+    b.append(el('p', { class: 'empty' }, 'Everything is locked.'));
+    return;
+  }
+  for (const [name, text, kind, what] of rows) {
+    b.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, name), el('div', { class: 'meta' }, text)),
+      el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
+  }
+  b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
+}
+
+const rowName = (p) => p.title || p.project || 'an unnamed request';
+
+function renderPending() {
+  const b = section('pending');
+  if (!S.pending.length) {
+    b.append(el('p', { class: 'empty' }, 'No pending requests.'));
+    return;
+  }
+  const ids = approvable().map((p) => p.id);
+  const controls = el('div', { class: 'row' });
+  if (ids.some((id) => sel.approve.has(id))) {
+    controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) tick(id, false); render(); } }, 'Untick all'));
+  }
+  // Tick all returns the listed requests to the page's own rule (which,
+  // while an admin request is pending, ticks only the newest admin request).
+  if (ids.some((id) => unticked.has(id))) {
+    controls.append(el('button', { type: 'button', onclick: () => {
+      for (const id of ids) unticked.delete(id);
+      syncPending(); // the owner's own action: nothing counts as arrived
+      render();
+    } }, 'Tick all'));
+  }
+  // One "Deny all" per project with more than one row.
+  const byProject = new Map();
+  for (const p of S.pending) {
+    if (!p.project) continue; // admin and SSH rows have no project
+    byProject.set(p.project, [...(byProject.get(p.project) || []), p]);
+  }
+  for (const [project, rows] of byProject) {
+    if (rows.length < 2) continue;
+    controls.append(el('button', { type: 'button', class: 'danger', onclick: () => deny(rows) },
+      `Deny all ${rows.length} from `, field('span', null, project)));
+  }
+  if (controls.childElementCount) b.append(controls);
+  for (const p of S.pending) {
+    const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
+    box.disabled = !!p.truncated;
+    box.checked = sel.approve.has(p.id);
+    box.addEventListener('change', () => { tick(p.id, box.checked); renderPending(); selectionChanged(); });
+    const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}` : 'Ref access';
+    const meta = [kind, `asked ${ago(p.first)}`];
+    if (p.unverified) meta.push('not yet verified');
+    if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
+    if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);
+    if (p.waiting > 0) meta.push(p.waiting === 1 ? 'an agent is waiting' : `${p.waiting} agents waiting`);
+    b.append(el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
+      el('label', { class: 'pick' }, box,
+        el('div', { class: 'grow' },
+          el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, field('span', null, p.title || p.project)),
+          field('div', 'display', p.display),
+          field('code', 'ref', p.ref),
+          p.admin ? null : el('div', { class: 'reason' }, p.reason || '(no reason given)'),
+          el('div', { class: 'meta' }, meta.join(' · '))))));
+  }
+}
+
+function unlockRow(title, sub, state, chips, extra) {
+  if (!state.dur) state.dur = defaultChip(chips);
+  const box = el('input', { type: 'checkbox', 'aria-label': title });
+  box.checked = state.on;
+  box.addEventListener('change', () => { state.on = box.checked; selectionChanged(); });
+  const holder = el('div', {});
+  const draw = () => holder.replaceChildren(chipRow(chips, state.dur, (v, redraw) => {
+    state.dur = v;
+    state.on = true;
+    box.checked = true;
+    if (redraw) draw();
+    selectionChanged();
+  }));
+  draw();
+  return el('div', { class: 'card' },
+    el('label', { class: 'pick' }, box, el('div', { class: 'grow' }, el('div', { class: 'title' }, title), sub ? el('div', { class: 'meta' }, sub) : null)),
+    extra || null, holder);
+}
+
+function renderUnlock() {
+  const b = section('unlock');
+  const u = S.unlock;
+  b.append(unlockRow('Daily arm', `Project refs and shared vaults; up to ${u.arm.max}`, sel.arm, u.arm.chips));
+  const sets = el('div', { class: 'sets', role: 'group', 'aria-label': 'Open access scope' });
+  const drawSets = () => {
+    sets.replaceChildren();
+    for (const [label, val] of [['Shared', ['shared']], ['Project', ['project']], ['Both', ['shared', 'project']]]) {
+      const on = sel.open.sets.length === val.length && val.every((v) => sel.open.sets.includes(v));
+      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { sel.open.sets = val; drawSets(); selectionChanged(); } }, label));
+    }
+  };
+  drawSets();
+  b.append(unlockRow('Open access', `Any agent, without a project; up to ${u.open.max}`, sel.open, u.open.chips, sets));
+  if (u.items.length) b.append(el('h3', {}, 'Sensitive items'));
+  for (const it of u.items) {
+    sel.items[it.name] ||= { on: false, dur: null };
+    const mode = it.mode === 'budget' ? `, ${it.uses} uses` : '';
+    b.append(unlockRow(it.label, `${it.name} (${it.kind}${mode}); up to ${it.max}`, sel.items[it.name], it.chips));
+  }
+  if (u.presets.length) b.append(el('h3', {}, 'Presets'));
+  for (const p of u.presets) {
+    sel.presets[p.name] ||= { on: false, dur: null };
+    b.append(unlockRow(p.label || p.name, p.items.join(', '), sel.presets[p.name], p.chips));
+  }
+}
+
+// serveText is the server's served-now state for one approved ref, with
+// times in local time like the rest of the page.
+function serveText(v) {
+  const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  if (!v.served) return `Not served · ${v.locked}`;
+  return ['Served now', ...v.holds.map((h) => `${h.what} until ${hhmm(h.until)}` + (h.usesLeft ? ` (${h.usesLeft} uses left)` : ''))].join(' · ');
+}
+
+function renderApproved() {
+  const b = section('approved');
+  if (!S.approved.length) {
+    b.append(el('p', { class: 'empty' }, 'No standing approvals.'));
+    return;
+  }
+  for (const proj of S.approved) {
+    const card = el('div', { class: 'card' }, el('div', { class: 'title' }, proj.project));
+    for (const r of proj.refs) {
+      card.append(el('div', { class: 'spread row' },
+        el('div', {}, el('div', {}, r.display), el('code', {}, r.ref), el('div', { class: 'meta' }, `approved ${when(r.approvedAt)}`),
+          el('div', { class: 'serve ' + (r.serve.served ? 'on' : 'off') }, serveText(r.serve))),
+        el('button', { type: 'button', class: 'danger', onclick: () => runAction({ revoke: [r.id] }, 'Revoked.') }, 'Revoke')));
+    }
+    b.append(card);
+  }
+}
+
+function eventItem(e) {
+  const parts = [e.type, e.result || e.word, e.project, e.account, e.ref || e.item || e.tier, e.duration, e.reason, e.detail].filter(Boolean);
+  return el('li', {}, el('span', { class: 'meta' }, when(e.time) + '  '), parts.join(' · '));
+}
+
+function renderActivity() {
+  const b = section('activity');
+  const n = S.activityCount || 0;
+  $('activity-summary').textContent = `Activity — ${n} in the last 3 days`;
+  if (!S.activity.length) {
+    b.append(el('p', { class: 'empty' }, 'No activity in the last 3 days.'));
+    return;
+  }
+  if (n > S.activity.length) b.append(el('p', { class: 'hint' }, `Showing the newest ${S.activity.length}.`));
+  b.append(el('ul', { class: 'events' }, S.activity.map(eventItem)));
+}
+
+function prfText(p) {
+  const word = (v) => (v === true ? 'works' : v === false ? 'failed' : 'untested');
+  return `PRF: iPhone/iPad ${word(p.prf.ios)}, Mac ${word(p.prf.macos)} · PRF wrap: ${p.wrap || 'none'}`;
+}
+
+function renderPasskeys() {
+  const b = section('passkeys');
+  for (const p of S.passkeys) {
+    b.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, p.label), el('div', { class: 'meta' }, `${p.authenticator} · added ${when(p.created)}` + (p.lastUsed ? ` · used ${ago(p.lastUsed)}` : '')),
+        el('div', { class: 'meta' }, prfText(p))),
+      el('button', { type: 'button', class: 'danger', disabled: S.passkeys.length < 2, onclick: () => runAction({ removePasskey: p.id }, 'Passkey removed.') }, 'Remove')));
+  }
+  if (S.enroll) return;
+  const name = el('input', { maxlength: '64', placeholder: 'Mac' });
+  b.append(el('div', { class: 'card' },
+    el('label', { class: 'field' }, 'New passkey name', name),
+    el('p', { class: 'hint' }, 'Create the passkey on this device, then approve adding it with an existing passkey.'),
+    el('button', { type: 'button', onclick: () => addPasskey(name.value) }, 'Add passkey')));
+  if (!S.prfEvidence.ios && !S.prfEvidence.macos) {
+    b.append(el('p', { class: 'hint' }, 'No passkey has unlocked with PRF yet.'));
+  }
+}
+
+// --- selection to request ---
+function selection() {
+  const out = {};
+  if (sel.approve.size) out.approve = [...sel.approve].sort();
+  if (sel.arm.on) out.arm = sel.arm.dur;
+  if (sel.open.on) out.open = { duration: sel.open.dur, sets: sel.open.sets };
+  const items = {};
+  for (const [n, v] of Object.entries(sel.items)) if (v.on) items[n] = v.dur;
+  if (Object.keys(items).length) out.items = items;
+  const presets = Object.entries(sel.presets).filter(([, v]) => v.on);
+  if (presets.length > 1) throw new Error('Choose one preset at a time.');
+  if (presets.length) out.preset = { name: presets[0][0], duration: presets[0][1].dur };
+  return out;
+}
+
+function selectionKey() {
+  try { return JSON.stringify(selection()); } catch (e) { return 'error: ' + e.message; }
+}
+
+function clearUnlocks() {
+  sel.arm.on = false;
+  sel.open.on = false;
+  for (const v of Object.values(sel.items)) v.on = false;
+  for (const v of Object.values(sel.presets)) v.on = false;
+}
+
+// --- prefetched approval ---
+// Whenever the selection changes, the page asks the server for a challenge
+// over it (/api/begin; not an approval) and shows the server's summary in
+// the sticky bar. Approve or Return then calls the passkey prompt directly,
+// so Safari still sees the user's gesture.
+const BEGIN_DEBOUNCE = 300, RENEW_EARLY = 20000, RETRY = 15000;
+let prepared = null;       // { key, begin }: the latest begin for the current selection
+let preparing = null;      // AbortController of the begin in flight
+let preparingKey = '';
+let beginTimer = null, renewTimer = null, retryTimer = null;
+let renewDue = false;
+let barMsg = '';
+let barAction = null;      // { begin, okText }: a one-off approval (revoke, passkeys)
+let barShownKey = '';
+let passkeyOperations = 0;
+
+// Settle guard: Approve and Return wait settleMs() whenever a pending
+// request arrives after the initial load: pushed in and ticked by the page,
+// or a ticked request whose displayed fields change. This holds whether or
+// not the owner has touched the selection yet, so a request pre-ticked while
+// the owner is idle cannot be signed by an immediate Return. The initial
+// load and the owner's own ticks, unticks and duration choices never start
+// it, so ticking an unlock alone gives a live Approve at once.
+// While a wait runs, time behind a passkey prompt, a confirm dialog or a
+// hidden tab does not count: the full wait starts again when the bar is
+// back in view and usable. The arrived lines are marked New.
+// approve_settle in opgate.toml (1-5 s); 2 s until the state has loaded.
+const settleMs = () => S?.approveSettleMs || 2000;
+let loaded = false;            // the initial state has been applied
+const arrived = new Set();     // requests ticked by a refresh after that
+let shownLineKeys = [];        // line keys (a multiset) of the selection last shown
+let shownRows = new Map();     // ticked request id -> displayed fields, as last shown
+let newLineKeys = new Set();
+let waitOn = false;            // a wait is running
+let shownSince = 0;
+let settleTimer = null;
+let settleNote = '';
+// resumeOnShow: the summary left the screen (a prompt, a reload); a wait
+// still running starts again in full at its next display.
+let resumeOnShow = false;
+
+// Every field of a line, so any change to what is displayed counts.
+const lineKey = (l) => JSON.stringify(l);
+const usable = () => !document.hidden && !passkeyOperations;
+function settled() {
+  if (!usable()) return false;
+  // A revoke or passkey action carries no requests, so it is never held;
+  // a selection wait is not used up behind it and restarts in full when
+  // the selection returns (Cancel, the action's prompt, its expiry).
+  if (barAction) return true;
+  if (waitOn && Date.now() - shownSince < settleMs()) return false;
+  waitOn = false;
+  return true;
+}
+
+// forgetSelection drops the wait and marks of a selection that was
+// approved or emptied. Requests that arrive later still start a wait.
+function forgetSelection() {
+  waitOn = false;
+  newLineKeys = new Set();
+  settleNote = '';
+}
+
+// startWait starts the full wait now.
+function startWait() {
+  waitOn = true;
+  shownSince = Date.now();
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(renderBar, settleMs() + 50);
+}
+
+// resumeWait restarts a running wait after the bar was out of view.
+function resumeWait() { if (waitOn) startWait(); }
+
+// added lists keys in next beyond their count in prev (multisets).
+function addedKeys(prev, next) {
+  const count = new Map();
+  for (const k of prev) count.set(k, (count.get(k) || 0) + 1);
+  return next.filter((k) => {
+    const n = count.get(k) || 0;
+    if (n) count.set(k, n - 1);
+    return !n;
+  });
+}
+
+// noteShown records what the bar now shows and reports whether a request
+// arrived since it was last shown, which starts the wait. A one-off action
+// (revoke, passkeys) carries no requests; the selection's record is kept
+// for when it returns.
+function noteShown(lines, isAction) {
+  if (resumeOnShow) {
+    resumeOnShow = false;
+    resumeWait();
+  }
+  if (isAction) return false;
+  // Displayed fields only: a re-request bumping count or time must not hold
+  // Approve off indefinitely.
+  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin]);
+  const rows = new Map(approvable().filter((p) => sel.approve.has(p.id)).map((p) => [p.id, rowKey(p)]));
+  const keys = lines.map(lineKey);
+  const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
+  const added = addedKeys(shownLineKeys, keys);
+  arrived.clear();
+  shownLineKeys = keys;
+  shownRows = rows;
+  if (!came) return false;
+  newLineKeys = new Set(added);
+  settleNote = 'New request added — review before approving.';
+  startWait();
+  return true;
+}
+
+function discardPrepared() {
+  prepared = null;
+  preparing?.abort();
+  preparing = null;
+  preparingKey = '';
+  for (const t of [beginTimer, renewTimer, retryTimer]) clearTimeout(t);
+  renewDue = false;
+}
+
+function selectionChanged() {
+  const key = selectionKey();
+  if ((prepared && prepared.key === key && live(prepared.begin)) || preparingKey === key) { renderBar(); return; }
+  discardPrepared();
+  barMsg = '';
+  if (key !== '{}') beginTimer = setTimeout(prepare, BEGIN_DEBOUNCE);
+  renderBar();
+}
+
+async function prepare() {
+  beginTimer = null;
+  let s;
+  try { s = selection(); } catch (e) { barMsg = e.message; renderBar(); return; }
+  const key = JSON.stringify(s);
+  if (key === '{}') { renderBar(); return; }
+  preparing?.abort();
+  const ctl = preparing = new AbortController();
+  preparingKey = key;
+  renderBar();
+  try {
+    const b = await api('/api/begin', s, ctl.signal);
+    if (preparing !== ctl) return;
+    prepared = { key, begin: stampExpiry(b) };
+    barMsg = '';
+    clearTimeout(renewTimer);
+    renewTimer = setTimeout(renew, Math.max(1000, b.expiresAt - Date.now() - RENEW_EARLY));
+  } catch (e) {
+    if (preparing !== ctl) return;
+    // A failed renewal leaves a challenge that is still valid in place.
+    if (!(prepared && prepared.key === key && live(prepared.begin))) prepared = null;
+    barMsg = e.message || String(e);
+    // A refused selection waits for the owner to change it; a busy or
+    // unreachable server is asked again.
+    if (!e.status || e.status === 429 || e.status >= 500) retryTimer = setTimeout(prepare, RETRY);
+  } finally {
+    if (preparing === ctl) { preparing = null; preparingKey = ''; }
+    renderBar();
+  }
+}
+
+// renew replaces the challenge shortly before it expires. The current one
+// stays usable until the new one arrives.
+function renew() {
+  if (document.hidden || passkeyOperations) { renewDue = true; return; }
+  renewDue = false;
+  prepare();
+}
+
+// stampExpiry records when b's challenge expires on this device's clock,
+// from the server's remaining seconds, and redraws the bar then.
+function stampExpiry(b) {
+  b.expiresAt = Date.now() + (Number.isFinite(b.ttl) ? b.ttl * 1000 : new Date(b.expires) - Date.now());
+  setTimeout(() => expired(b), Math.max(0, b.expiresAt - Date.now() - 2000));
+  return b;
+}
+
+// expired drops a challenge that can no longer be used. A one-off action
+// must be started again; the selection is prepared again, but only while
+// the page is visible (a hidden tab waits until it is shown).
+function expired(b) {
+  if (barAction?.begin === b) {
+    barAction = null;
+    resumeWait();
+    notice('bad', 'That approval expired; start it again.');
+  } else if (prepared?.begin === b) {
+    prepared = null;
+    if (document.hidden) { renewDue = true; renderBar(); return; }
+    selectionChanged();
+  }
+  renderBar();
+}
+// A challenge within 2 s of expiry is not offered: the prompt itself takes time.
+const live = (b) => Date.now() < b.expiresAt - 2000;
+
+function shownApproval() {
+  if (barAction) return live(barAction.begin) ? { key: 'action:' + barAction.begin.challenge, begin: barAction.begin } : null;
+  return prepared && prepared.key === selectionKey() && live(prepared.begin) ? prepared : null;
+}
+
+// Signed admin fields, labelled; the diff and diff stat keep their lines.
+function adminFields(a) {
+  const row = (name, cls, v) => v && el('div', {}, name + ' ', field('code', cls, v));
+  return el('div', {},
+    row('Operation', 'operation', a.operation),
+    row('Requested via', 'via', a.via),
+    row('Commit', 'commit', a.commit),
+    row('Subject', 'subject', a.subject),
+    row('File', 'file', a.file),
+    row(a.file ? 'New SHA-256' : 'SHA-256', 'sha256', a.sha256),
+    a.diffStat && el('div', {}, 'Diff stat'), field('pre', 'signed-details', a.diffStat),
+    a.diff && el('div', {}, 'Diff'), field('pre', 'signed-details', a.diff),
+  );
+}
+
+// Lines arrive sorted sensitive first; group consecutive lines by kind.
+function renderSummary(list, summary, isNew = () => false) {
+  let ul = null, key = '';
+  for (const l of summary) {
+    const k = (l.sensitive ? 'Sensitive: ' : '') + l.kind;
+    if (k !== key) {
+      key = k;
+      ul = el('ul', {});
+      list.append(el('div', { class: l.sensitive ? 'group-sensitive' : '' }, el('h3', {}, k), ul));
+    }
+    ul.append(el('li', {},
+      isNew(l) && el('span', { class: 'badge' }, 'New'),
+      field('div', 'title', l.project),
+      l.account && el('div', {}, 'Account ', field('code', 'account', l.account)),
+      l.operation && el('div', {}, 'Operation ', field('code', 'operation', l.operation)),
+      field('div', 'display', l.display),
+      field('code', 'ref', l.ref),
+      l.unverified && el('div', { class: 'meta' }, 'not yet verified'),
+      l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
+      l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
+      l.admin && adminFields(l.admin),
+    ));
+  }
+}
+
+function renderBar() {
+  const bar = $('bar');
+  if (historyView || !S) { bar.hidden = true; return; }
+  const shown = shownApproval();
+  const ticked = approvable().filter((p) => sel.approve.has(p.id)).length;
+  const selected = selectionKey() !== '{}';
+  bar.hidden = !barAction && !selected;
+  if (bar.hidden) { barShownKey = ''; shownLineKeys = []; shownRows = new Map(); forgetSelection(); return; }
+
+  const list = $('bar-list');
+  list.replaceChildren();
+  const details = $('bar-details');
+  details.hidden = !shown;
+  if (shown) {
+    const lines = shown.begin.summary;
+    const added = noteShown(lines, !!barAction);
+    renderSummary(list, lines, (l) => newLineKeys.has(lineKey(l)));
+    const sensitive = lines.some((l) => l.sensitive || l.admin);
+    $('bar-count').textContent = `${lines.length} ${lines.length === 1 ? 'item' : 'items'} to approve` + (sensitive ? ' · includes sensitive' : '');
+    // Open by default when anything sensitive is in it; keep the owner's
+    // choice while the same approval is shown.
+    if (shown.key !== barShownKey) details.open = sensitive;
+    if (added) details.open = true;
+    barShownKey = shown.key;
+  } else {
+    barShownKey = '';
+  }
+  const waiting = !!shown && !settled();
+  const msg = (waiting && settleNote) ||
+    (barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : ''));
+  $('bar-msg').hidden = !msg;
+  $('bar-msg').textContent = show(msg);
+  const approve = $('approve');
+  approve.disabled = !shown || passkeyOperations > 0 || waiting;
+  approve.textContent = shown ? `Approve (${shown.begin.summary.length})` : 'Approve';
+  const denyBtn = $('bar-deny');
+  denyBtn.hidden = !!barAction || ticked === 0;
+  denyBtn.textContent = `Deny selected (${ticked})`;
+  $('bar-cancel').hidden = !barAction;
+}
+
+function passkeyOptions(b) {
+  const pk = {
+    challenge: unb64u(b.challenge), rpId: S.rpId, userVerification: 'required', timeout: 120000,
+    allowCredentials: b.allow.map((id) => ({ type: 'public-key', id: unb64u(id) })),
+  };
+  if (b.prfSalt) pk.extensions = { prf: { eval: { first: unb64u(b.prfSalt) } } };
+  return { publicKey: pk };
+}
+
+// approveNow runs from the Approve tap or the Return key. The passkey prompt
+// starts before anything is awaited.
+function approveNow() {
+  const shown = shownApproval();
+  if (!shown || passkeyOperations || !settled()) return;
+  const action = barAction;
+  barAction = null;
+  passkeyOperations++;
+  let get;
+  try { get = navigator.credentials.get(passkeyOptions(shown.begin)); } catch (e) { get = Promise.reject(e); }
+  renderBar();
+  finishApproval(get, action ? action.okText : 'Approved.', !action);
+}
+
+async function finishApproval(get, okText, fromSelection) {
+  try {
+    notice('', '');
+    const a = await get;
+    const r = a.response;
+    const first = a.getClientExtensionResults().prf?.results?.first;
+    await api('/api/finish', {
+      id: a.id, clientDataJSON: b64u(r.clientDataJSON), authenticatorData: b64u(r.authenticatorData),
+      signature: b64u(r.signature), prf: first ? b64u(first) : null,
+    });
+    notice('ok', okText);
+    if (fromSelection) {
+      // Everything ticked was in the approval; new requests are ticked again
+      // when the refresh lists them, as a new selection.
+      sel.approve.clear();
+      clearUnlocks();
+      forgetSelection();
+    }
+  } catch (e) {
+    showError(e);
+  } finally {
+    passkeyOperations--;
+    discardPrepared(); // a used or refused challenge is never offered again
+    resumeWait();        // the bar was behind the prompt
+    resumeOnShow = true; // and the summary returns only after a new begin
+    refresh();
+  }
+}
+
+$('approve').addEventListener('click', approveNow);
+$('bar-cancel').addEventListener('click', () => { barAction = null; resumeWait(); renderBar(); });
+$('bar-deny').addEventListener('click', () => deny(approvable().filter((p) => sel.approve.has(p.id))));
+
+const typingFocus = () => document.activeElement?.matches('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable=true]');
+const controlFocus = () => document.activeElement?.matches('button, a[href], summary');
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.isComposing || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  // Return on a button or link keeps its own meaning; in a field it types.
+  if (historyView || typingFocus() || controlFocus() || $('approve').disabled) return;
+  e.preventDefault();
+  approveNow();
+});
+
+// runAction prepares a one-off approval (revoke, passkey changes) and shows
+// it in the bar in place of the selection until Approve or Cancel.
+async function runAction(s, okText) {
+  try {
+    notice('', '');
+    barAction = { begin: stampExpiry(await api('/api/begin', s)), okText };
+    renderBar();
+  } catch (e) { showError(e); }
+}
+
+async function deny(rows) {
+  if (!rows.length) return;
+  const from = [...new Set(rows.map(rowName))];
+  const where = from.length <= 3 ? from.join(', ') : `${from.length} sources`;
+  const ok = window.confirm(`Deny ${rows.length} ${rows.length === 1 ? 'request' : 'requests'} from ${where}?`);
+  resumeWait(); // the dialog covered the bar
+  renderBar();
+  if (!ok) return;
+  // The server takes at most DENY_BATCH IDs per call.
+  let denied = 0;
+  try {
+    for (let i = 0; i < rows.length; i += DENY_BATCH) {
+      const batch = rows.slice(i, i + DENY_BATCH);
+      await api('/api/deny', { ids: batch.map((p) => p.id) });
+      for (const p of batch) sel.approve.delete(p.id);
+      denied += batch.length;
+    }
+    notice('ok', 'Denied.');
+  } catch (e) {
+    notice('bad', `Denied ${denied} of ${rows.length}. ${e.message}`);
+  }
+  refresh();
+}
+const DENY_BATCH = 50;
+
+async function lock(kind, what = '') {
+  try {
+    await api('/api/lock', { kind, what });
+    notice('ok', kind === 'all' ? 'Everything locked.' : 'Locked.');
+  } catch (e) { notice('bad', e.message); }
+  refresh();
+}
+
+// --- registration ---
+async function createCredential(rb, labelText) {
+  const cred = await navigator.credentials.create({ publicKey: {
+    rp: { id: rb.rpId, name: 'opgate' },
+    user: { id: unb64u(rb.userId), name: 'opgate approver', displayName: labelText || 'opgate approver' },
+    challenge: unb64u(rb.challenge),
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -8 }, { type: 'public-key', alg: -257 }],
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    excludeCredentials: (rb.exclude || []).map((id) => ({ type: 'public-key', id: unb64u(id) })),
+    attestation: 'none', timeout: 120000,
+    extensions: { prf: {} },
+  } });
+  const r = cred.response;
+  if (!r.getPublicKey || !r.getAuthenticatorData || !r.getPublicKey()) throw new Error('This browser cannot report the passkey public key.');
+  return api('/api/register/finish', {
+    challenge: rb.challenge, id: cred.id, label: labelText,
+    clientDataJSON: b64u(r.clientDataJSON), authenticatorData: b64u(r.getAuthenticatorData()),
+    publicKey: b64u(r.getPublicKey()), alg: r.getPublicKeyAlgorithm(),
+  });
+}
+
+$('enroll-go').addEventListener('click', async () => {
+  passkeyOperations++;
+  try {
+    const rb = await api('/api/register/begin', { enrollCode: $('enroll-code').value.trim() });
+    const res = await createCredential(rb, $('enroll-label').value.trim());
+    notice('ok', res.registered ? 'Passkey registered.' : 'A passkey already exists; approve this one from the Passkeys section.');
+  } catch (e) { showError(e); }
+  finally { passkeyOperations--; refresh(); }
+});
+
+async function addPasskey(labelText) {
+  passkeyOperations++;
+  let res = null;
+  try {
+    const rb = await api('/api/register/begin', {});
+    res = await createCredential(rb, labelText.trim());
+    if (res.registered) notice('ok', 'Passkey registered.');
+  } catch (e) { showError(e); }
+  finally { passkeyOperations--; }
+  // A later passkey is stored only once an existing one approves it.
+  if (res && !res.registered) await runAction({ addPasskey: res.registration }, 'Passkey added.');
+  refresh();
+}
+
+// --- loading ---
+const reload = $('reload');
+let activeRefresh = null;
+let refreshWanted = false;
+
+async function refresh() {
+  if (historyView) return;
+  refreshWanted = false;
+  activeRefresh?.abort();
+  const request = activeRefresh = new AbortController();
+  const timer = setTimeout(() => request.abort(), 15000);
+  reload.textContent = 'Refreshing…';
+  try {
+    const state = await api('/api/state' + (linkID ? '?r=' + encodeURIComponent(linkID) : ''), undefined, request.signal);
+    if (request !== activeRefresh) return;
+    if (passkeyOperations) { refreshWanted = true; return; } // redraw after the prompt
+    S = state;
+    noteSeen(state.pending);
+    closeStaleNotes(state.pending);
+    // Requests the page ticks after the initial load count as arrived.
+    for (const id of syncPending()) if (loaded) arrived.add(id);
+    loaded = true;
+    render();
+    if (linkID && !refresh.scrolled) {
+      refresh.scrolled = true;
+      const row = document.getElementById('p-' + linkID);
+      if (row) row.scrollIntoView({ block: 'center' });
+    }
+    if (renewDue) renew();
+    $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  } catch (e) {
+    if (request === activeRefresh) notice('bad', request.signal.aborted ? 'Refresh timed out' : e.message);
+  } finally {
+    clearTimeout(timer);
+    if (request === activeRefresh) {
+      activeRefresh = null;
+      reload.textContent = 'Refresh';
+      if (refreshWanted) setTimeout(requestRefresh, 0);
+    }
+  }
+}
+
+// requestRefresh redraws now unless a passkey prompt is open or the owner is
+// typing; then it waits until they are done.
+function requestRefresh() {
+  // One refresh at a time: a ping during a refresh queues one more after it.
+  if (document.hidden || passkeyOperations || typingFocus() || activeRefresh) { refreshWanted = true; return; }
+  refresh();
+}
+document.addEventListener('focusout', () => setTimeout(() => { if (refreshWanted) requestRefresh(); }, 0));
+
+// Pushed change pings; the 30 s poll below stays as the fallback.
+let events = null, eventsOpened = false, eventsRetry = null, resetSeen = false;
+function connectEvents() {
+  if (historyView || events || !('EventSource' in window)) return;
+  const es = events = new EventSource('/api/events');
+  es.onmessage = () => { requestRefresh(); if (document.hidden) checkNotify(); };
+  // After a reconnect, catch up on what changed while the stream was down.
+  // "reset": a reload or shutdown ended the stream and replaced the
+  // challenge table, so the reconnect drops prefetched challenges. A plain
+  // network reconnect keeps them.
+  es.addEventListener('reset', () => { resetSeen = true; });
+  // "replaced": a newer page on this device took the stream. Stop here
+  // (the 30 s poll covers this page) and reconnect when shown again, so
+  // pages on one device do not take turns evicting each other.
+  es.addEventListener('replaced', () => {
+    es.close();
+    if (events === es) events = null;
+  });
+  es.onopen = () => {
+    if (eventsOpened) {
+      if (resetSeen) {
+        resetSeen = false;
+        discardPrepared();
+        resumeOnShow = true;
+        if (barAction) { barAction = null; notice('', 'opgate reloaded; start that action again.'); }
+        selectionChanged();
+      }
+      requestRefresh();
+    }
+    eventsOpened = true;
+  };
+  es.onerror = () => {
+    if (es.readyState !== EventSource.CLOSED) return; // the browser retries by itself
+    events = null;
+    clearTimeout(eventsRetry);
+    eventsRetry = setTimeout(connectEvents, 30000);
+  };
+}
+
+// Pull to refresh for the Home Screen app only: standalone mode has no
+// browser pull-to-refresh, and in a browser tab the native one must win.
+const standalone = navigator.standalone === true || window.matchMedia?.('(display-mode: standalone)').matches;
+// --- desktop notifications (opt-in; only while this page is open) ---
+// The toggle asks for permission on click and is remembered per browser.
+// A request that arrives by push while the tab is hidden shows one local
+// notification; clicking it focuses the tab. No service worker, no web
+// push. Hidden where the Notification API is absent (iOS Safari tabs).
+const NOTIFY_KEY = 'opgate.notify';
+const canNotify = 'Notification' in window && !historyView;
+const notifyBtn = $('notify');
+let seenPending = null; // pending IDs already known; null until the first state
+function notifyWanted() {
+  try { return localStorage.getItem(NOTIFY_KEY) === 'on'; } catch { return false; }
+}
+const notifying = () => canNotify && notifyWanted() && Notification.permission === 'granted';
+function drawNotify() {
+  notifyBtn.setAttribute('aria-pressed', String(notifying()));
+  notifyBtn.textContent = notifying() ? 'Notifying' : 'Notify me';
+}
+if (canNotify) {
+  notifyBtn.hidden = false;
+  drawNotify();
+  notifyBtn.addEventListener('click', async () => {
+    let on = false;
+    if (!notifying()) {
+      const permission = await Notification.requestPermission();
+      on = permission === 'granted';
+      if (permission === 'denied') notice('bad', 'This browser blocks notifications for this page; allow them in its site settings.');
+    }
+    try { localStorage.setItem(NOTIFY_KEY, on ? 'on' : 'off'); } catch { /* not remembered */ }
+    drawNotify();
+  });
+}
+
+// noteSeen records the pending IDs in a state and returns the ones that are
+// new since the last state (none for the first).
+function noteSeen(pending) {
+  const ids = new Set(pending.map((p) => p.id));
+  const fresh = seenPending ? pending.filter((p) => !seenPending.has(p.id)) : [];
+  seenPending = ids;
+  return fresh;
+}
+
+// checkNotify runs on a push while the tab is hidden: the page itself is
+// not redrawn until it is shown again.
+// A push during a check is not dropped: the check runs once more after it.
+let notifyCheck = false, notifyAgain = false;
+async function checkNotify() {
+  if (!notifying()) return;
+  if (notifyCheck) { notifyAgain = true; return; }
+  notifyCheck = true;
+  try {
+    const state = await api('/api/state');
+    closeStaleNotes(state.pending);
+    if (!document.hidden) return;
+    for (const p of noteSeen(state.pending)) showNotification(p);
+  } catch { /* the next push or the visible refresh catches up */ }
+  finally {
+    notifyCheck = false;
+    if (notifyAgain) { notifyAgain = false; checkNotify(); }
+  }
+}
+
+// Notifications stay on screen until clicked or until the request is no longer
+// pending (requireInteraction); openNotes lets a refresh close the stale ones.
+const openNotes = new Map();
+function closeStaleNotes(pending) {
+  const live = new Set((pending || []).map((p) => p.id));
+  for (const [id, n] of openNotes) if (!live.has(id)) { n.close(); openNotes.delete(id); }
+}
+
+// showNotification fails quietly where the API exists but a page cannot
+// construct notifications (some contexts need a service worker): the toggle
+// is then switched off and hidden.
+function showNotification(p) {
+  try {
+    const n = new Notification(show('opgate: ' + rowName(p)), {
+      body: show([p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
+      tag: p.id,
+      requireInteraction: true,
+    });
+    openNotes.set(p.id, n);
+    n.onclose = () => openNotes.delete(p.id);
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch {
+    try { localStorage.setItem(NOTIFY_KEY, 'off'); } catch { /* not remembered */ }
+    notifyBtn.hidden = true;
+  }
+}
+
+const canPull = () => standalone && window.scrollY === 0 && !typingFocus() && !passkeyOperations && !activeRefresh;
+const pullHint = $('pull-hint');
+let pullStart = null;
+function showPullHint(on) {
+  pullHint.hidden = !on;
+  $('updated').hidden = on;
+}
+function resetPull() {
+  pullStart = null;
+  showPullHint(false);
+}
+window.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1 && canPull()) pullStart = e.touches[0].clientY;
+  else resetPull();
+}, { passive: true });
+window.addEventListener('touchmove', (e) => {
+  if (pullStart === null) return;
+  if (e.touches.length !== 1 || !canPull()) { resetPull(); return; }
+  const distance = e.touches[0].clientY - pullStart;
+  if (distance <= 0) { resetPull(); return; }
+  if (e.cancelable) e.preventDefault();
+  showPullHint(distance > 70);
+}, { passive: false });
+window.addEventListener('touchend', () => {
+  const ready = !pullHint.hidden && canPull();
+  resetPull();
+  if (ready) (historyView ? loadHistory(true) : refresh());
+}, { passive: true });
+window.addEventListener('touchcancel', resetPull, { passive: true });
+
+// --- activity history (/activity) ---
+let historyNext = '';
+async function loadHistory(fromStart) {
+  const list = $('history').querySelector('.body');
+  try {
+    const p = await api('/api/activity' + (!fromStart && historyNext ? '?before=' + encodeURIComponent(historyNext) : ''));
+    if (fromStart) list.replaceChildren(el('ul', { class: 'events' }));
+    const ul = list.querySelector('ul');
+    if (!p.events.length && fromStart) list.replaceChildren(el('p', { class: 'empty' }, 'No activity yet.'));
+    else ul.append(...p.events.map(eventItem));
+    historyNext = p.next || '';
+    $('older').hidden = !historyNext;
+  } catch (e) { notice('bad', e.message); }
+}
+
+if (historyView) {
+  for (const id of ['status', 'pending', 'unlock', 'approved', 'activity', 'passkeys']) $(id).hidden = true;
+  $('history').hidden = false;
+  $('older').addEventListener('click', () => loadHistory(false));
+  reload.addEventListener('click', () => loadHistory(true));
+  loadHistory(true);
+} else {
+  reload.addEventListener('click', refresh);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    resumeWait();
+    connectEvents();
+    if (!passkeyOperations) refresh();
+  });
+  setInterval(() => { if (!document.hidden && !activeRefresh) requestRefresh(); }, 30000);
+  connectEvents();
+  refresh();
+}

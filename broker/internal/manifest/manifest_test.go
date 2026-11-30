@@ -1,0 +1,311 @@
+package manifest
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	v = "abcdefghijklmnopqrstuvwxyz"
+	i = "bcdefghijklmnopqrstuvwxyza"
+	f = "cdefghijklmnopqrstuvwxyzab"
+)
+
+func wordOf(t *testing.T, err error) string {
+	t.Helper()
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("error %v is not *Error", err)
+	}
+	return e.Word
+}
+
+func TestParseRefForms(t *testing.T) {
+	cases := []struct {
+		in   string
+		want Ref
+	}{
+		{"op://V/I/F", Ref{"V", "I", "", "F"}},
+		{"op://V/I/S/F", Ref{"V", "I", "S", "F"}},
+		{"op://V/I", Ref{Vault: "V", Item: "I"}},
+		{"op://my vault/my item/private key", Ref{"my vault", "my item", "", "private key"}},
+		{"op://V/I/a%20b", Ref{"V", "I", "", "a%20b"}},
+	}
+	for _, c := range cases {
+		got, err := ParseRef(c.in)
+		if err != nil || got != c.want {
+			t.Errorf("ParseRef(%q) = %+v, %v; want %+v", c.in, got, err, c.want)
+		}
+	}
+	for _, bad := range []string{"", "op://", "op://V", "op://V//F", "op:///I", "op://V/I/S/F/X", "http://V/I", "op://V/I/"} {
+		if _, err := ParseRef(bad); err == nil {
+			t.Errorf("ParseRef(%q) succeeded", bad)
+		} else if w := wordOf(t, err); w != "unsupported" {
+			t.Errorf("ParseRef(%q) word %q", bad, w)
+		}
+	}
+}
+
+func TestRejectOTP(t *testing.T) {
+	for _, s := range []string{"op://V/I/F?attribute=otp", "op://V/I?x=1", "op://V/I/F?"} {
+		_, err := ParseRef(s)
+		if err == nil || wordOf(t, err) != "unsupported" {
+			t.Errorf("ParseRef(%q) = %v", s, err)
+		}
+	}
+}
+
+func TestIsIDOnly(t *testing.T) {
+	yes := []string{
+		"op://" + v + "/" + i + "/credential",
+		"op://" + v + "/" + i + "/" + f,
+		"op://" + v + "/" + i,
+		"op://" + v + "/" + i + "/" + f + "/" + f,
+		"op://" + v + "/" + i + "/private_key",
+		"op://" + v + "/" + i + "/public_key",
+	}
+	no := []string{
+		"op://" + v + "/" + i + "/private key", // a label, not the field ID
+		"op://" + v + "/" + i + "/public key",
+		"op://Private/Login/password",
+		"op://" + v + "/Login/password",
+		"op://Private/" + i + "/password",
+		"op://" + v + "/" + i + "/custom field",
+		"op://" + v + "/" + i + "/Section/" + f,
+		"op://" + v + "/" + i + "/" + f + "/custom",
+		"op://" + strings.ToUpper(v) + "/" + i,
+		"op://" + v + "x/" + i,
+	}
+	for _, s := range yes {
+		r, err := ParseRef(s)
+		if err != nil || !r.IsIDOnly() {
+			t.Errorf("%q: want ID-only (err %v)", s, err)
+		}
+	}
+	for _, s := range no {
+		r, err := ParseRef(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.IsIDOnly() {
+			t.Errorf("%q: want not ID-only", s)
+		}
+	}
+}
+
+func TestCoversItemLevel(t *testing.T) {
+	item := Ref{Vault: v, Item: i}
+	fld := Ref{Vault: v, Item: i, Field: "password"}
+	other := Ref{Vault: v, Item: f, Field: "password"}
+	otherVault := Ref{Vault: f, Item: i, Field: "password"}
+	if !item.Covers(fld) || !item.Covers(item) {
+		t.Error("item-level must cover field and itself")
+	}
+	if item.Covers(other) || item.Covers(otherVault) {
+		t.Error("item-level must not cover other items/vaults")
+	}
+	if !fld.Covers(fld) {
+		t.Error("field covers itself")
+	}
+	if fld.Covers(item) || fld.Covers(Ref{Vault: v, Item: i, Field: "username"}) {
+		t.Error("field-level must cover only identical ref")
+	}
+}
+
+func writeManifest(t *testing.T, root, body string, mode os.FileMode) string {
+	t.Helper()
+	d := filepath.Join(root, ".agents")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(d, "vault.json")
+	if err := os.WriteFile(p, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestOpenAndLoad(t *testing.T) {
+	root := t.TempDir()
+	writeManifest(t, root, `{"secrets":["op://`+v+`/`+i+`/password","op://V/I/F"],"future":1}`, 0o600)
+	fh, canon, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	want, _ := filepath.EvalSymlinks(root)
+	if canon != want {
+		t.Errorf("canon %q want %q", canon, want)
+	}
+	p, err := LoadFD(fh, canon, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Root != canon || len(p.Refs) != 2 || p.Refs[1].Vault != "V" {
+		t.Errorf("project %+v", p)
+	}
+}
+
+func TestOpenNoManifest(t *testing.T) {
+	_, _, err := Open(t.TempDir())
+	if err == nil || wordOf(t, err) != "no_manifest" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOpenRefusesSymlinkedManifest(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "real.json")
+	os.WriteFile(real, []byte(`{"secrets":[]}`), 0o600)
+	os.MkdirAll(filepath.Join(root, ".agents"), 0o755)
+	if err := os.Symlink(real, filepath.Join(root, ".agents", "vault.json")); err != nil {
+		t.Fatal(err)
+	}
+	if fh, _, err := Open(root); err == nil {
+		fh.Close()
+		t.Fatal("symlinked manifest opened")
+	}
+}
+
+func loadBody(t *testing.T, body string) (Project, error) {
+	t.Helper()
+	root := t.TempDir()
+	p := writeManifest(t, root, body, 0o600)
+	fh, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	return LoadFD(fh, "label", os.Getuid())
+}
+
+func TestLoadFDParsing(t *testing.T) {
+	if p, err := loadBody(t, `{"secrets":[]}`); err != nil || len(p.Refs) != 0 || p.Root != "label" {
+		t.Errorf("empty: %+v %v", p, err)
+	}
+	bad := map[string]string{
+		"not json":      `nope`,
+		"no secrets":    `{}`,
+		"not array":     `{"secrets":"op://V/I"}`,
+		"non-string":    `{"secrets":[1]}`,
+		"bad ref":       `{"secrets":["http://x"]}`,
+		"otp":           `{"secrets":["op://V/I/F?attribute=otp"]}`,
+		"too large":     `{"secrets":[],"pad":"` + strings.Repeat("a", 70*1024) + `"}`,
+		"trailing junk": `{"secrets":[]} x`,
+	}
+	for name, body := range bad {
+		_, err := loadBody(t, body)
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+		} else if w := wordOf(t, err); w != "unsupported" {
+			t.Errorf("%s: word %q", name, w)
+		}
+	}
+	_, err := loadBody(t, `{"secrets":["op://V/I/F?attribute=otp"]}`)
+	if !strings.Contains(err.Error(), "op://V/I/F?attribute=otp") {
+		t.Errorf("error should name entry: %v", err)
+	}
+	_, err = loadBody(t, `{"secrets":[],"pad":"`+strings.Repeat("a", 70*1024)+`"}`)
+	if !strings.Contains(err.Error(), "manifest too large") {
+		t.Errorf("size error: %v", err)
+	}
+}
+
+func TestLoadFDRejectsWritableByOthers(t *testing.T) {
+	for _, mode := range []os.FileMode{0o666, 0o620, 0o602} {
+		root := t.TempDir()
+		p := writeManifest(t, root, `{"secrets":[]}`, mode)
+		fh, _ := os.Open(p)
+		_, err := LoadFD(fh, "x", os.Getuid())
+		fh.Close()
+		if err == nil || wordOf(t, err) != "unsupported" {
+			t.Errorf("mode %o: %v", mode, err)
+		}
+	}
+}
+
+func TestLoadFDRejectsWrongOwner(t *testing.T) {
+	root := t.TempDir()
+	p := writeManifest(t, root, `{"secrets":[]}`, 0o600)
+	fh, _ := os.Open(p)
+	defer fh.Close()
+	if _, err := LoadFD(fh, "x", os.Getuid()+1); err == nil {
+		t.Error("wrong owner accepted")
+	}
+}
+
+func TestLoadFDRejectsNonRegular(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if _, err := LoadFD(r, "x", os.Getuid()); err == nil {
+		t.Fatal("pipe accepted")
+	}
+}
+
+func TestFindRootWalksUp(t *testing.T) {
+	root := t.TempDir()
+	writeManifest(t, root, `{"secrets":[]}`, 0o600)
+	deep := filepath.Join(root, "a", "b", "c")
+	os.MkdirAll(deep, 0o755)
+	got, err := FindRoot(deep)
+	want, _ := filepath.EvalSymlinks(root)
+	if err != nil || got != want {
+		t.Errorf("FindRoot = %q, %v; want %q", got, err, want)
+	}
+	_, err = FindRoot(t.TempDir())
+	if err == nil || wordOf(t, err) != "no_manifest" {
+		t.Errorf("none: %v", err)
+	}
+}
+
+// A FIFO at .agents/vault.json must not hang the client: a blocking
+// O_RDONLY open of a FIFO waits for a writer.
+func TestOpenFIFOFailsFast(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, ".agents", "vault.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		f, _, err := Open(root)
+		if f != nil {
+			f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO manifest accepted")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open blocked on a FIFO")
+	}
+}
+
+func TestRefStringCanonical(t *testing.T) {
+	for _, in := range []string{"op://v/i", "op://v/i/f", "op://v/i/s/f"} {
+		r, err := ParseRef(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.String(); got != in {
+			t.Errorf("String() = %q, want %q", got, in)
+		}
+	}
+}

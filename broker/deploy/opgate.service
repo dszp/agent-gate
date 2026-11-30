@@ -1,0 +1,44 @@
+# opgate.service: the secrets broker, as its own user. Installed by install.sh
+# to /etc/systemd/system/opgate.service (root 0644).
+[Unit]
+Description=opgate secrets broker
+Requires=opgate-admin.socket
+After=network-online.target opgate-admin.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+Sockets=opgate-admin.socket
+User=opgate
+Group=opgate
+# No SupplementaryGroups=: systemd adds the user's groups from /etc/group, and
+# install.sh puts opgate in opgate-clients so the daemon can set that group on
+# /run/opgate, the client socket and the audit log.
+RuntimeDirectory=opgate
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/libexec/opgate/opgate serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# Drop this line if op fails under it (see README.md).
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/opgate /var/log/opgate
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

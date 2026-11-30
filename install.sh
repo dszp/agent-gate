@@ -18,5 +18,7 @@ Next:
   2. ssh-keygen -t ed25519 -f ~/.ssh/agent-gate   # set a passphrase; add the .pub to your hosts
   3. unlock ssh          # then the agent uses: gate-ssh user@host 'cmd'
   4. 1p enroll <profile> # optional: 1Password service-account gate
+If opgate runs on this host (/run/opgate/opgate.sock), 1p sends agent verbs to it
+instead; see the opgate section of the README. Agent instructions: $HERE/broker/skill/opgate.md
 Docs: $HERE/README.md, $HERE/docs/security-model.md
 EOF

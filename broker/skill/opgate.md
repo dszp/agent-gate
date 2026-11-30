@@ -1,0 +1,146 @@
+---
+name: opgate
+description: Get 1Password secrets and SSH signatures through the opgate broker. Use when a task needs an op:// secret, runs `1p` or `opgate`, or an opgate command exits with a failure word such as not_approved, locked or no_reason.
+---
+
+# Using opgate
+
+opgate holds the 1Password service-account tokens and SSH keys for this host. You never get a token or a key. You ask opgate for one secret value, one SSH signature, or one allowed 1Password operation, and it answers only within what the owner approved on the opgate page.
+
+## `1p` and opgate
+
+When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` pass their arguments to `opgate` unchanged, and `1p -p <profile>` becomes `--account <profile>`. opgate supports a smaller set of commands than the old `1p` gate, as listed below. `item template` and every `environment` command return `unsupported`. `1p status` and `1p lock` still act on the old `1p` profiles, not on opgate. Use `opgate status` and `opgate lock` for opgate.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `opgate read <ref>` | Prints one secret value on stdout. The ref must name a field; an item-level ref returns `unsupported`. |
+| `opgate inject [-i template] [-o file]` | Replaces each `{{ op://... }}` in the template, read from stdin without `-i`. `-o` writes a new mode-0600 file. |
+| `opgate run [--env-file f]... -- <cmd> [args]` | Runs the command with each `NAME=op://...` line set to its secret value. Other `NAME=value` lines are set as written. |
+| `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
+| `opgate ref-id <ref>` | Prints the ID-only form of a ref. Needs open access. |
+| `opgate whoami` | Shows the service account. |
+| `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). `--json` prints the raw status. |
+| `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
+
+Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.
+
+### Item and document commands (open access only)
+
+Every item and document command needs `--vault <vault>` after the subcommand. Writes (create, edit, delete) also need `--set shared` or `--set project`.
+
+| Command | Takes |
+|---|---|
+| `opgate item list --vault V` | No positional arguments. |
+| `opgate item get <item> --vault V` | One item. |
+| `opgate item create --vault V --set S [field=value]...` | Field assignments, such as `username=deploy` or `password[password]=...`. |
+| `opgate item edit <item> --vault V --set S [field=value]...` | One item, then field assignments. |
+| `opgate item delete <item> --vault V --set S` | One item. |
+| `opgate document list --vault V` | No positional arguments. |
+| `opgate document get <document> --vault V` | One document. |
+| `opgate document create - --vault V --set S --title T` | `-`: the contents come from stdin. A file path is refused. |
+| `opgate document edit <document> - --vault V --set S` | The document, then `-` for stdin. |
+| `opgate document delete <document> --vault V --set S` | One document. |
+
+```bash
+opgate document create - --vault 'Shared Vault' --set shared --title 'nginx.conf' < ./nginx.conf
+```
+
+If a write reports an uncertain outcome, check the target before you retry.
+
+### Flags
+
+Flags go right after the verb, before any positional argument: `opgate read --wait 3m <ref>`, `opgate item --account <name> get ...`.
+
+- `--wait <duration>` holds the request open until the owner approves or denies it, up to the server's cap (default 10m).
+- `--once` asks for a one-time approval of this single request. It always waits; you don't need `--wait` with it.
+- `--account <name>` picks the 1Password account when a vault name, `whoami` or a write could go to more than one.
+
+### SSH
+
+When the owner has unlocked an SSH key group, connect with `ssh -o IdentityAgent=/run/opgate/ssh-<group>.sock user@host`. The key stays in opgate; it signs each login.
+
+## Give a reason
+
+Set `OPGATE_REASON` on every request that reads a secret in a project or reads a sensitive item. Without it, opgate refuses with `no_reason`. The owner reads the reason before approving, so say what the secret is for in one line. The limit is 300 characters unless the owner configured another:
+
+```bash
+OPGATE_REASON="deploy staging API: needs the database password" opgate read 'op://<vaultid>/<itemid>/password'
+```
+
+## Use ID-only refs
+
+Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private_key` or `public_key` (the field IDs; the labels `private key` and `public key` are names). An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse names with `name_ref`.
+
+To turn a name ref into an ID ref while open access is on, run `opgate ref-id 'op://Vault Name/Item Name/field'`. Refs are at most 256 bytes.
+
+## Projects
+
+A project lists the refs it needs in `.agents/vault.json` at its root:
+
+```json
+{ "secrets": ["op://<vaultid>/<itemid>/password"] }
+```
+
+opgate finds the nearest manifest above the working directory. The file must be a regular file you own, not a symlink, and not writable by group or others. Run project commands from inside the project. A project may only `read`, `inject`, `run` and `check`, and only refs in its manifest. The project label (the root path) is at most 64 characters.
+
+There are two kinds of approval:
+
+- **Project refs.** The owner approves each ref once for the project. After that it is served whenever the owner's daily arm is on. A new ref queues for approval the first time you ask for it.
+- **Sensitive items.** The owner unlocks each item separately, and only for the projects the item lists. Some items need an approval for every use; ask for those with `--once`.
+
+A manifest puts its whole directory tree into project mode: `read`, `inject`, `run` and `check` run below it serve only manifest refs, even while open access is on. Item and document commands still use open access.
+
+## Suggest moving a settled project to the project vault
+
+When a project reads secrets from a `shared` vault under open access and has settled into regular re-runs (deploys, scheduled jobs, a playbook run every week), suggest once to the owner, in one line, that its secrets move to the account's `project` vault with a manifest. Its runs then need only the daily arm instead of open access.
+
+If the owner agrees:
+
+1. While open access covers the `project` set, create each item in the account's `project` vault with `opgate item create --vault <project vault> --set project ...`. Copy each value without printing it. If the project already has a manifest, read the old values from outside its directory tree, because project mode serves only manifest refs.
+2. Get each new ref's ID form with `opgate ref-id 'op://<vault>/<item>/<field>'`. Write `.agents/vault.json` with those refs, and switch the project's files to them.
+3. Run the project once with `OPGATE_REASON` set. Each new ref is refused as `not_approved: queued as request <id>`. Give the owner the request IDs.
+4. After the owner approves, the owner deletes the old copies in the `shared` vault. Don't delete them yourself.
+
+Don't suggest this for one-off or still-changing work. If the owner declines, don't suggest it again for that project.
+
+## When to wait
+
+Use `--wait` only when the owner is in this session with you and has said they will approve. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients can wait at once. Waiting may also send the owner a notification, subject to their settings and rate limits.
+
+Use `--once` for a single read of a sensitive secret that the owner has agreed to approve now. A one-time approval is delivered only on the connection that asked for it. If that command ended (timeout, interrupt), the approval is gone: agree with the owner first, then make a new `--once` request.
+
+## Failure words
+
+opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the word's code. Read the detail: it says which case you hit. Never retry in a loop: the answer will not change until something changes, and repeated requests notify the owner again.
+
+| Word | Exit | Meaning | What you do |
+|---|---|---|---|
+| `not_approved` | 77 | See the next section. | Act on the detail, as described below. |
+| `locked` | 69 | What you asked for is not unlocked: no daily arm, no open access, or the item is locked. | Tell the owner what to unlock on the opgate page. |
+| `expired` | 75 | The unlock or one-time approval ended while you were using it. | Tell the owner. Ask again only after they renew it. |
+| `denied` | 78 | The owner denied the request. The owner can deny from the page without a passkey. | Stop. Ask the owner in chat before you request it again. |
+| `no_reason` | 65 | No reason, or one longer than the limit. | Set `OPGATE_REASON` to one short line and run the command once more. |
+| `name_ref` | 68 | A project or sensitive ref used a name. | Rewrite the ref with IDs, then run the command once more. |
+| `no_manifest` | 66 | The command needs a project and none was found above the working directory. | Run it from inside the project, or ask the owner to add `.agents/vault.json`. |
+| `not_found` | 67 | The vault, item or command does not exist, or is outside what you can reach. | Check the ref. Don't guess other refs. |
+| `bad_request` | 67 | A ref over 256 bytes, a project label over 64 characters, or invalid characters in a ref. | Fix the input. |
+| `ambiguous` | 72 | More than one account matches: a vault name in several accounts, or a `whoami` or write that could use more than one. | Use the vault ID, or pass `--account <name>`. |
+| `unsupported` | 64 | Bad arguments, an unknown verb, or something opgate does not allow, such as a write from a project or `item template`. | Fix the command. Don't work around the refusal with another tool. |
+| `unavailable` | 71 | opgate is not running, its socket is not the opgate broker, 1Password could not be reached, or the approval queue is full. | Tell the owner. Don't loop. |
+| `internal` | 70 | An opgate bug. | Tell the owner, with the full error line. |
+
+### `not_approved`
+
+`not_approved` does not always mean a request is waiting for the owner. Check the detail:
+
+- `queued as request <id>; approve on the opgate page`: a request is pending. Tell the owner the request ID and what it is for. Run the command again only after they say they approved it. A pending request that nobody waits on is dropped 24 hours after its last request.
+- `reference is not in the project manifest`: nothing was queued. Add the ref to `.agents/vault.json`, or ask the owner to, before asking again.
+- `project is not listed for this item`: nothing was queued. The sensitive item does not list this project; only the owner can change that.
+- `recently denied`: nothing was queued. The owner denied this ref a few minutes ago. Ask them in chat before asking again.
+- `too many waiting clients`: nothing was queued. Try later without `--wait`, or ask the owner.
+- `approval wait expired`: your `--wait` ended without an answer, and the error carries no request ID. A request may or may not be pending: with several refs, the wait can run out before the next one is queued. Ask the owner to check the opgate page before you treat it as pending. If it was a `--once` request, that approval can no longer be used; agree with the owner, then make a new request.
+- From `check`: a ref is not available yet. `check` never queues anything.
+
+Secret values appear only on stdout, in an `-o` file, or in a `run` child's environment. Keep them out of chat, logs and commits.

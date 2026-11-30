@@ -49,3 +49,94 @@ Each unlock schedules a timer (`systemd-run --user`) that runs `lock` for that g
 Every passphrase prompt in agent-gate (the `secret` blob passphrase, the `1p` gate passphrase) first checks the environment variable `GATE_PASSPHRASE` (alias `GATE_1P_PASSPHRASE`, kept for compatibility — set either and both are honored) before falling back to an interactive `read`. This exists so tests and scripts can drive an unlock non-interactively.
 
 **Never set `GATE_PASSPHRASE` in the config file, or in any shell environment a long-lived or automated process inherits, on a real machine.** Doing so defeats the entire point of the passphrase step described above: it turns the gate back into a standing credential with no owner-controlled expiry, available to anything running as your uid. It belongs in a test harness's process environment and nowhere else.
+
+## opgate: a hard boundary for 1Password and SSH
+
+opgate (in [`broker/`](../broker/)) moves the 1Password service-account tokens and the SSH private keys out of the owner's Unix account. A daemon running as its own user, `opgate`, holds them. Agents ask it over a Unix socket for one secret value, one SSH signature, or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet address. opgate writes every decision to an audit log the owner's user can read but not change. `/var/log/opgate/audit.jsonl` has every event; `decisions.jsonl` beside it has a second copy of each approval, unlock, revoke, lock, admin and serve event. Refused requests never go to `decisions.jsonl`, and they are rate-limited per caller, so an agent cannot rotate the record of what was decided off disk by causing refusals.
+
+### What it protects against
+
+The threat is an agent running as the owner's user. Every gate above leaves its secret, or the file and prompt that unlock it, inside that account. opgate does not: no file the owner's user can read holds a token or a key that opgate manages, and nothing that user can modify sits between the owner's passkey and the decision. An agent can use only what the owner approved, for as long as the owner chose, and only through opgate's verbs. While the old gates are still installed during migration, their own token files and encrypted blobs stay in the owner's account; see the last section.
+
+The page pre-ticks every pending request, so one passkey assertion can approve a request the owner did not read. Two things limit that. A sticky bar shows the summary opgate built of exactly what the passkey will sign. When a request arrives after the page has loaded, the bar holds Approve and Return off for `approve_settle` (2 seconds by default) and marks the new lines "New", so a request that appears just before the owner approves can't ride along on an immediate Return.
+
+The opgate client refuses to talk to a socket unless the kernel reports that the listening process runs as the `opgate` user (`SO_PEERCRED`). It checks this before it sends anything, so a fake broker on another socket gets no request, manifest descriptor or document contents. This applies to a socket named in `OPGATE_SOCKET` too.
+
+When opgate runs `op`, the child process inherits one extra descriptor, fd 3. It is the verified `op` executable, opened so that opgate can execute exactly the file it checked. It carries no secret; the service-account token reaches `op` only through its environment. It is set in production, where opgate verifies the `op` path.
+
+### The root prerequisite
+
+opgate is a hard boundary only if the owner's user has no usable path to root. Passwordless sudo is the obvious one, but it is not the only one: a sudo rule that runs any shell, editor or interpreter as root counts the same, and so does sudo's cached authentication right after the owner typed a password, because an agent in the same session can use it. With any of these, an agent can become root, read opgate's memory and state, and replace its binary. Until they are gone, opgate has the right structure but stops only agents that won't use root.
+
+A root session the owner opens is a path too, if it starts from the owner's account or runs where the owner's processes can reach it:
+
+- **Typed passwords.** The owner's shell startup files and `PATH` are writable by the owner's user, so an agent can put a wrapper `sudo` or a shell hook in front of the real one and record the password.
+- **tmux.** The owner's tmux server runs as the owner. Any process of that user can type into any pane with `tmux send-keys` and read it with `tmux capture-pane`, including a pane where the owner holds a root shell.
+- **TIOCSTI.** While the sysctl `dev.tty.legacy_tiocsti` is 1, a background process attached to the owner's terminal can push characters into that terminal's input with the `TIOCSTI` ioctl.
+
+Each of these gives root. Each also lets an agent type the `yes` that `install.sh` and `opgate-admin` ask for, or answer an enrolment prompt. Before you install opgate or run any root command for it:
+
+1. Set `dev.tty.legacy_tiocsti = 0`, persistently, in a file under `/etc/sysctl.d/`. With it at 0 only a process with `CAP_SYS_ADMIN` can use `TIOCSTI`.
+2. Do root work from a login that does not descend from the owner's account: the VM console, or SSH as root from another machine with a key that is not forwarded into the host. Don't run `sudo` from the owner's shell for opgate work.
+3. Never keep a root shell open in the owner's tmux server or in an editor's terminal.
+
+This is separate from the `deploy` account that the installer creates. `deploy` may run only `/usr/local/sbin/opgate-admin` as root, and only `status`, `install`, `config`, `restart`, `reload` and `enroll-token`. Every one except `status` needs an approval on the opgate page. Agents can reach `deploy`, so the page labels each request made through it "via deploy SSH"; a request without the label was started as root on the host. `enroll-token` over `deploy` lets an agent hand opgate a token it already holds. The approval names the account and set the token goes to.
+
+An approved enrolment (`enroll-token`, `ssh-import`, `ssh-new`) opens the sealed store for that one operation and closes it again, so the owner does not unlock anything first. It creates no unlock and serves nothing. In PRF-only mode it opens the store with the PRF output of the enrolment's own approval.
+
+### Known exceptions: the owner's forwarded agents
+
+opgate does not mediate credentials the owner forwards into the host from another machine. Examples are a proxy to the 1Password app on the owner's Mac, and a forwarded SSH agent such as the 1Password SSH agent. While the forwarded connection is open, any process running as the owner can use them. Set each forwarded key to ask for approval on every use. Make sure the approval passkey can't be read through such a proxy: keep it in a store the proxy can't reach.
+
+### The project gate trusts the caller's claim
+
+A project is identified by the root path the client sends. That path is a label, not an identity. Every agent runs as the same user, so any agent can open any project's manifest and claim to be that project. Per-project approvals and an item's `projects` list prevent mistakes. They don't stop an agent that lies about its project.
+
+The same holds for unlocks. Any process that can reach opgate's socket (a member of `opgate-clients`, which includes every agent running as the owner) can use what is unlocked until it expires or the owner locks it:
+
+- Open access serves the vaults it covers to any caller, with no project needed.
+- The daily arm serves each project ref the owner approved, to any caller that claims that project.
+- A sensitive item serves the projects it lists, to any caller that claims one of them, and only refs the owner approved for that project.
+
+Approve and unlock only what you would let every agent on the host use for that time.
+
+### require_prf does not rotate the data key
+
+The sealed store in `/var/lib/opgate/sealed/` encrypts every secret under one data key. Before `require_prf`, that data key is wrapped twice: under `machine.key` (`wraps/machine.bin`) and under each passkey's PRF output. Turning on `require_prf` deletes `machine.key` and `wraps/machine.bin`, so from then on only a passkey's PRF output can unwrap the data key. It does not replace the data key. A backup taken before the change still holds `machine.key` and `wraps/machine.bin`, and those still unwrap the data key. That opens every secret in the backup, and every secret sealed later under the same data key, if the backup's holder ever gets a copy of the newer files.
+
+The same backup also holds `machine-always.key` and `always/pushover.bin`. That separate, permanent key seals the Pushover application token, which stays readable while opgate is locked so notifications still work. Whoever holds the backup, and also knows the owner's Pushover user key, can send notifications under opgate's Pushover application. A forged notification cannot approve anything: every approval needs the owner's passkey on the real opgate page. It can still phish, for example with a link to a look-alike page, so approve only on the opgate hostname you registered.
+
+When you turn on `require_prf`, destroy every backup of `/var/lib/opgate` taken before the change. If you can't account for every copy, treat the sealed secrets as exposed and rebuild the sealed store under a new data key:
+
+Run every `opgate-admin` command below as root on a terminal. Each enrolment command prints a request ID and waits until the owner approves it on the opgate page; the approval opens the sealed store for that enrolment, so nothing needs to be unlocked first. Notifications don't work until step 6, so open the page directly.
+
+1. Stop opgate: `systemctl stop opgate`.
+2. If `/etc/opgate/opgate.toml` has `require_prf = true`, edit that file as root and set `require_prf = false`. Keep it a root-owned file with mode 0644. Without this, opgate refuses to start: the passkeys in `state/` stay registered, but the new store has no PRF wraps for them.
+3. Move `/var/lib/opgate/sealed/` aside and destroy it.
+4. Start opgate: `systemctl start opgate`. It creates a new data key and a new `machine-always.key`.
+5. In 1Password, revoke the old service-account tokens and issue new ones. Enrol each with `opgate-admin enroll-token <account> <set>`, for example `opgate-admin enroll-token example-account shared`. The command asks for the token without echoing it; you can also pipe it in on stdin. Repeat for every account and set in `opgate.toml`, in any order.
+
+   Each enrolment that prints `token saved` has stored its token, even if more lines follow. Until every configured token is enrolled, the enrolment output may include lines that start with `pending:`, such as `pending: token for set example-account/project not enrolled`. `opgate-admin status` prints the same `pending:` lines after the unlock status, and none when nothing is pending. These lines are work still to do, not a failure: don't repeat an enrolment that printed `token saved`. Enrol every configured token, then run `opgate-admin status` and confirm that no `pending:` lines remain. A `pending: vault discovery ... failed` line also means the token was saved; discovery runs again at the next unlock.
+6. In Pushover, replace opgate's application token so the copy in the backup stops working. Enrol the new one with `opgate-admin enroll-pushover`, which reads the token the same way. Until you do, opgate sends no notifications.
+7. Replace the SSH keys:
+   - For each SSH group whose key opgate seals, run `opgate-admin ssh-new <group>`. Install the new public key on every destination host, then remove the old public key from each host's `authorized_keys`. Until you remove it, the old private key in the backup still logs in.
+   - For each group whose key lives in a 1Password item, `ssh-new` does not apply. Rotate the key in 1Password, put the new public key in the group's `public_key` in your copy of `items.toml`, and apply it with `opgate-admin config items < /root/items.toml` (the complete file, not a fragment). Then swap the public keys on the destination hosts in the same way.
+8. Unlock with each passkey you intend to keep. The page lists every registered passkey with `PRF wrap: proven`, `PRF wrap: not yet` or `PRF wrap: none`. The first PRF unlock with a passkey may only create its wrap, which then shows `not yet`; unlock with that passkey again until it shows `proven`. Remove any registered passkey you won't keep.
+9. Before you continue, check both of these on the page:
+   - Every registered passkey shows `PRF wrap: proven`. opgate refuses `require_prf` otherwise.
+   - The proven unlocks together include one from an iPhone or iPad and one from a Mac. One passkey used on both is enough; each passkey does not need both.
+
+   As a cross-check, the audit log, `/var/log/opgate/audit.jsonl`, has a `prf-wrap-add` entry with a passkey's ID each time that passkey gets a new wrap, including passkeys kept from before the reset. Each kept passkey should have an entry newer than step 4; older entries don't count, because the log survives the reset.
+10. While a PRF unlock is still active, copy `/etc/opgate/opgate.toml`, set `require_prf = true` in the copy, and apply the complete file with `opgate-admin config opgate < /root/opgate.toml`. Approve the change on the page.
+
+### How `1p` changes when opgate runs
+
+`1p` and `unlock` look for opgate once per command. They use opgate only if `GATE_1P_OPGATE` is not `off` in the user's config and `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and this user can write. `OPGATE_SOCKET` can point them at another socket, given as an absolute path, that passes the same check; it cannot hide the production one. The ownership check uses `/usr/bin/stat` by absolute path, so a command shadowed on `PATH` cannot change the decision. They run the installed client, `/usr/local/bin/opgate`, not whatever `opgate` is first on `PATH`. The client then makes its own `SO_PEERCRED` check.
+
+When opgate is in use, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run the client with the same arguments. `1p unlock`, `1p enroll` and `1p internal-token` refuse and say where to go instead, and `unlock 1p` and `lock 1p` print where to unlock and lock. A failure after that point, such as `unavailable` or `locked`, is the client's answer; `1p` does not fall back.
+
+With `GATE_1P_OPGATE=off`, `1p`, `unlock 1p` and `lock 1p` use the old gate even while opgate runs. The setting is in the user's own config, so an agent running as that user can change it. Doing so moves requests to the old gate, which still serves nothing until the owner unlocks it with its passphrase. `gate-ssh` routing does not depend on the setting.
+
+When `/run/opgate` exists but no usable socket is found, `1p` prints one warning and uses the old gate. The usual cause is a login session started before the owner was added to `opgate-clients`; logging out and back in fixes it. When opgate stops, systemd removes `/run/opgate`, and `1p` uses the old gate without a warning.
+
+The old gate keeps its soft boundary during migration: its encrypted profiles stay in the owner's account, and an unlocked `1p` profile puts its token where agents can read it. After opgate has proven itself, delete the old `1p` profiles and rotate the tokens they held.

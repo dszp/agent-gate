@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="opgate">
+<meta name="theme-color" content="#1f4e8c">
+<title>opgate</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="top-row">
+    <h1>opgate</h1>
+    <div class="refresh-controls">
+      <span id="updated" class="meta" role="status"></span>
+      <span id="pull-hint" class="meta" hidden>Release to refresh</span>
+      <button type="button" id="notify" class="ghost" aria-pressed="false" hidden>Notify me</button>
+      <button type="button" id="reload" class="ghost">Refresh</button>
+    </div>
+  </div>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+</header>
+<main>
+  <section id="enroll" hidden>
+    <h2>Register the first passkey</h2>
+    <p class="hint">Run <code>opgate-admin enroll-code</code> as root on the server and enter the code it prints.</p>
+    <label class="field">Enrolment code <input id="enroll-code" inputmode="text" autocomplete="one-time-code"></label>
+    <label class="field">Passkey name <input id="enroll-label" maxlength="64" placeholder="iPhone"></label>
+    <button type="button" id="enroll-go" class="primary">Register passkey</button>
+  </section>
+  <section id="status"><h2>Status</h2><div class="body"></div></section>
+  <section id="pending"><h2>Pending</h2><div class="body"></div></section>
+  <section id="unlock"><h2>Unlock</h2><div class="body"></div></section>
+  <section id="approved"><h2>Approved refs</h2><div class="body"></div></section>
+  <section id="activity">
+    <details id="activity-details">
+      <summary id="activity-summary">Activity</summary>
+      <div class="body"></div>
+      <p><a href="/activity">Older activity</a></p>
+    </details>
+  </section>
+  <section id="passkeys"><h2>Passkeys</h2><div class="body"></div></section>
+  <section id="history" hidden>
+    <h2>Activity history</h2>
+    <p><a href="/">Back to approvals</a></p>
+    <div class="body"></div>
+    <button type="button" id="older" hidden>Older</button>
+  </section>
+</main>
+<div id="bar" class="bar" hidden>
+  <div class="bar-inner">
+    <details id="bar-details">
+      <summary id="bar-count"></summary>
+      <div id="bar-list"></div>
+    </details>
+    <p id="bar-msg" class="hint" role="status" hidden></p>
+    <div class="row">
+      <button type="button" id="bar-deny" class="danger">Deny selected</button>
+      <button type="button" id="bar-cancel" class="ghost" hidden>Cancel</button>
+      <button type="button" id="approve" class="primary" disabled>Approve</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>

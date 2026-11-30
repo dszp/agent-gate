@@ -1,0 +1,109 @@
+// Package manifest parses 1Password secret references and the per-project
+// manifest (<root>/.agents/vault.json) that lists the refs a project may use.
+package manifest
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// Error carries a stable machine word that the client maps to an exit code,
+// plus human-readable detail.
+type Error struct {
+	Word   string // "no_manifest" or "unsupported"
+	Detail string
+}
+
+func (e *Error) Error() string { return e.Word + ": " + e.Detail }
+
+func unsupported(format string, a ...any) *Error {
+	return &Error{Word: "unsupported", Detail: fmt.Sprintf(format, a...)}
+}
+
+// Ref is a parsed op:// reference. Segments are stored verbatim (no
+// percent-decoding). Field is empty for an item-level ref.
+type Ref struct {
+	Vault, Item, Section, Field string
+}
+
+// ParseRef accepts op://vault/item, op://vault/item/field and
+// op://vault/item/section/field. Any query string is unsupported.
+func ParseRef(s string) (Ref, error) {
+	rest, ok := strings.CutPrefix(s, "op://")
+	if !ok {
+		return Ref{}, unsupported("reference %q must start with op://", s)
+	}
+	if strings.Contains(rest, "?") {
+		return Ref{}, unsupported("reference %q: query strings (including attribute=otp) are not supported", s)
+	}
+	parts := strings.Split(rest, "/")
+	for _, p := range parts {
+		if p == "" {
+			return Ref{}, unsupported("reference %q has an empty segment", s)
+		}
+	}
+	switch len(parts) {
+	case 2:
+		return Ref{Vault: parts[0], Item: parts[1]}, nil
+	case 3:
+		return Ref{Vault: parts[0], Item: parts[1], Field: parts[2]}, nil
+	case 4:
+		return Ref{Vault: parts[0], Item: parts[1], Section: parts[2], Field: parts[3]}, nil
+	}
+	return Ref{}, unsupported("reference %q must have 2 to 4 segments after op://", s)
+}
+
+var idRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
+
+// builtinFields are the fixed field IDs of 1Password's built-in fields. The
+// SSH Key category labels its fields "private key" and "public key"; those
+// labels are names, not IDs, and stay subject to name resolution.
+var builtinFields = map[string]bool{
+	"password": true, "credential": true, "username": true,
+	"notesPlain": true, "private_key": true, "public_key": true,
+}
+
+// IsID reports whether a segment has the shape of a 1Password ID.
+func IsID(segment string) bool { return idRe.MatchString(segment) }
+
+// IsFieldID also recognizes the fixed IDs of built-in fields.
+func IsFieldID(segment string) bool { return IsID(segment) || builtinFields[segment] }
+
+// IsIDOnly reports whether the ref names its vault, item and (if present)
+// section by 1Password ID, so a rename cannot redirect it. A field may be an
+// ID or a built-in field name.
+func (r Ref) IsIDOnly() bool {
+	if !idRe.MatchString(r.Vault) || !idRe.MatchString(r.Item) {
+		return false
+	}
+	if r.Section != "" && !idRe.MatchString(r.Section) {
+		return false
+	}
+	if r.Field == "" {
+		return r.Section == ""
+	}
+	return IsFieldID(r.Field)
+}
+
+// Covers reports whether a grant for r authorises o. An item-level ref covers
+// every ref in the same vault and item; a field-level ref covers only itself.
+func (r Ref) Covers(o Ref) bool {
+	if r.Field == "" && r.Section == "" {
+		return r.Vault == o.Vault && r.Item == o.Item
+	}
+	return r == o
+}
+
+// String returns the canonical op:// text for r. It is the key approvals are
+// recorded under, so it must not vary for equal refs.
+func (r Ref) String() string {
+	parts := []string{r.Vault, r.Item}
+	if r.Section != "" {
+		parts = append(parts, r.Section)
+	}
+	if r.Field != "" {
+		parts = append(parts, r.Field)
+	}
+	return "op://" + strings.Join(parts, "/")
+}

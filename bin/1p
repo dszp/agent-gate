@@ -291,7 +291,42 @@ while [[ "${1:-}" == "-p" || "${1:-}" == "--profile" ]]; do
     FORCE="${2:-}"; shift 2 || die "usage: 1p -p <profile> <verb> ..."
 done
 
+# ---- opgate -----------------------------------------------------------------
+# When the opgate broker runs on this host it holds the service-account tokens,
+# and the agent verbs go to its installed client instead of a token in tmpfs.
+# gate-lib classifies opgate once for this process (see gate_opgate_classify):
+# present routes, unreachable warns once and falls back, absent is the old
+# behaviour unchanged. An RPC failure after routing (unavailable, locked, ...)
+# is reported by the client and never falls back.
+via_opgate() { # <verb> <args...> -> exec the opgate client; -p <profile> becomes --account
+    [[ -x "$GATE_OPGATE_CLIENT" ]] \
+        || die "1p: opgate is running, but its client is not installed at $GATE_OPGATE_CLIENT."
+    local verb="$1"; shift
+    if [[ -n "$FORCE" ]]; then
+        # Flags go straight after the verb: the client stops parsing flags at
+        # the first positional argument (for item/document, the subcommand).
+        # The client itself refuses a second --account before that point.
+        OPGATE_SOCKET="$GATE_OPGATE_SOCK" exec "$GATE_OPGATE_CLIENT" "$verb" --account "$FORCE" "$@"
+    fi
+    OPGATE_SOCKET="$GATE_OPGATE_SOCK" exec "$GATE_OPGATE_CLIENT" "$verb" "$@"
+}
+
 cmd="${1:-help}"; [[ $# -gt 0 ]] && shift
+gate_opgate_classify
+if [[ "$GATE_OPGATE" == present && "${GATE_1P_OPGATE:-on}" != off ]]; then
+    # The top-level allowlist still decides what may route; opgate enforces the
+    # rest (subcommands, vaults, approvals), so 1p does not second-guess it.
+    case "$cmd" in
+        read|inject|whoami|item|document|environment) via_opgate "$cmd" "$@";;
+        unlock)         die "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page.$(gate_opgate_page_suffix)";;
+        enroll)         die "1p: opgate holds the service-account tokens. Enrol a token as root: opgate-admin enroll-token <account> <set>";;
+        internal-token) die "1p: opgate never hands out the service-account token. Read the secret you need instead: opgate read op://<vault>/<item>/<field>";;
+    esac
+else
+    case "$cmd" in
+        read|inject|whoami|item|document|environment|unlock|enroll|internal-token) gate_opgate_warn;;
+    esac
+fi
 case "$cmd" in
     help|-h|--help) show_help; exit 0;;
     status)         cmd_status "$@";;

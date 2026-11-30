@@ -1,10 +1,52 @@
 #!/usr/bin/env bash
-# gate-ssh — ssh through the gated agent only. Works only while `unlock ssh` is in effect.
+# gate-ssh — ssh through the gated agent only. Works only while `unlock ssh` is in effect,
+# or, with GATE_SSH_OPGATE_GROUP set, while that opgate SSH group is unlocked.
 # Usage: gate-ssh [user@]host [command...]
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/../lib/gate-lib.sh"
 gate_conf_load; gate_load_gates
 [[ $# -ge 1 ]] || { echo "Usage: gate-ssh [user@]host [command...]" >&2; exit 1; }
+
+# ---- opgate SSH group ---------------------------------------------------------
+# opgate's per-group agent lists the key even while the group is locked and
+# refuses to sign instead, so there is no LOCKED pre-check here: a refusal shows
+# up as ssh exiting 255, and the hint below says where to unlock.
+group="$(gate_ssh_opgate_group)" || group=""
+if [[ -n "$GATE_SSH_OPGATE_GROUP" && -z "$group" ]]; then
+    printf 'gate-ssh: ignoring GATE_SSH_OPGATE_GROUP=%q (not a valid group name); using the old gate\n' "$GATE_SSH_OPGATE_GROUP" >&2
+fi
+if [[ -n "$group" ]]; then
+    if osock="$(gate_opgate_ssh_sock "$group")"; then
+        key="$(agent_key ssh)"
+        [[ -n "$key" ]] || { echo "agent-gate: ssh gate has no key configured" >&2; exit 2; }
+        # -i with the public key selects that key from the agent; no private key is read.
+        # Without either file ssh could not pick the key and would exit 255, which the
+        # unlock hint below would misreport, so refuse here instead.
+        if [[ -f "$key.pub" && -r "$key.pub" ]]; then id="$key.pub"
+        elif [[ -f "$key" && -r "$key" ]]; then id="$key"
+        else
+            echo "gate-ssh: no readable identity for opgate group $group at $key.pub or $key; install the group's matching public key at $key.pub" >&2
+            exit 2
+        fi
+        target="$1"; shift
+        rc=0
+        env SSH_AUTH_SOCK="$osock" ssh \
+            -F /dev/null -o BatchMode=yes \
+            -o IdentitiesOnly=yes -i "$id" \
+            -o IdentityAgent="$osock" \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=10 \
+            "$target" "$@" || rc=$?
+        if [[ $rc -eq 255 ]]; then
+            url="$(gate_opgate_page_url)"
+            echo "gate-ssh: if the key was refused, unlock $group on the opgate page${url:+: $url}" >&2
+        fi
+        exit "$rc"
+    fi
+    echo "gate-ssh: no usable opgate SSH socket at $osock; using the old gate" >&2
+fi
+
+# ---- old gate -----------------------------------------------------------------
 if ! agent_status ssh; then
     echo "LOCKED — no key loaded. Ask $GATE_OWNER to run: unlock ssh [timeout]" >&2; exit 1
 fi
