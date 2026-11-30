@@ -438,6 +438,19 @@ test_opgate_read_routes() {
     teardown
 }
 
+test_opgate_1p_off_uses_old_gate() {
+    setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    GATE_1P_PASSPHRASE=pw run unlock acme 15m >/dev/null 2>&1
+    with_opgate
+    mkdir -p "$XDG_CONFIG_HOME/agent-gate"
+    printf 'GATE_1P_OPGATE=off\n' >> "$XDG_CONFIG_HOME/agent-gate/config"
+    run read op://x/y/z >/dev/null 2>&1
+    not_routed "GATE_1P_OPGATE=off read"
+    [[ -s "$XDG_RUNTIME_DIR/op.log" ]] && PASS=$((PASS+1)) || { FAIL=$((FAIL+1)); echo "FAIL GATE_1P_OPGATE=off: old op path not used"; }
+    teardown
+}
+
 test_opgate_args_unchanged() {
     setup
     with_opgate
@@ -612,7 +625,7 @@ test_unlock_passphrase_from_fd; test_unlock_all_by_default; test_whoami_all_when
 test_internal_token_unlocked; test_internal_token_locked
 test_profiles_lists_enrolled
 test_vaults_unlocked; test_vaults_locked
-test_opgate_read_routes; test_opgate_args_unchanged; test_opgate_profile_becomes_account; test_opgate_ignores_path_and_bad_override
+test_opgate_read_routes; test_opgate_1p_off_uses_old_gate; test_opgate_args_unchanged; test_opgate_profile_becomes_account; test_opgate_ignores_path_and_bad_override
 test_opgate_internal_token_refused; test_opgate_unlock_enroll_point_elsewhere
 test_opgate_blocked_verbs_stay_blocked; test_opgate_client_missing
 test_opgate_unusable_warns_and_falls_back; test_opgate_socket_not_owned_by_broker; test_no_opgate_no_warning

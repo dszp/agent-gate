@@ -313,7 +313,7 @@ via_opgate() { # <verb> <args...> -> exec the opgate client; -p <profile> become
 
 cmd="${1:-help}"; [[ $# -gt 0 ]] && shift
 gate_opgate_classify
-if [[ "$GATE_OPGATE" == present ]]; then
+if [[ "$GATE_OPGATE" == present && "${GATE_1P_OPGATE:-on}" != off ]]; then
     # The top-level allowlist still decides what may route; opgate enforces the
     # rest (subcommands, vaults, approvals), so 1p does not second-guess it.
     case "$cmd" in

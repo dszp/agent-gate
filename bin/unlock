@@ -43,7 +43,7 @@ cmd_status() {
                 if rem="$(secret_remaining "$g")"; then printf '%-9s %-9s %s\n' "$g" UNLOCKED "~$(gate_fmt_remaining "$rem") left"
                 else                                    printf '%-9s %-9s %s\n' "$g" LOCKED   "unlock $g [timeout]"; fi ;;
             sa)
-                if gate_opgate_present; then
+                if gate_1p_opgate; then
                     printf '%-9s %-9s %s\n' "$g" OPGATE "managed by opgate: see the opgate page or run opgate status"; continue
                 fi
                 local any=0
@@ -101,7 +101,7 @@ unlock_all() { # [timeout]
     _covers() { local x; for x in "${sel[@]}"; do [[ "$(gate_kind "$x")" == "$1" ]] && return 0; done; return 1; }
     local order="sa agent secret"
     # Under opgate the sa gate needs no passphrase (sa_unlock points to the page).
-    if _covers sa && _covers agent && ! gate_opgate_present && [[ -z "${GATE_PASSPHRASE:-}${GATE_1P_PASSPHRASE:-}" ]]; then
+    if _covers sa && _covers agent && ! gate_1p_opgate && [[ -z "${GATE_PASSPHRASE:-}${GATE_1P_PASSPHRASE:-}" ]]; then
         printf '1p gate passphrase: ' >&2; IFS= read -rs pass; echo >&2
         pre=1; order="agent sa secret"
     fi

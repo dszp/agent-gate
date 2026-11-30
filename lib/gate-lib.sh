@@ -52,6 +52,7 @@ gate_conf_load() {
     : "${GATE_SSH_KEY:=$HOME/.ssh/agent-gate}"
     : "${GATE_SSH_SOCK:=$HOME/.ssh/agent-gate.sock}"
     : "${GATE_SSH_OPGATE_GROUP:=}"
+    : "${GATE_1P_OPGATE:=on}"
     : "${GATE_OP_BIN:=op}"
     : "${GATE_DEFAULT_TIMEOUT:=30m}"
     : "${GATE_OP_READ_TIMEOUT:=45s}"
@@ -119,6 +120,10 @@ gate_opgate_classify() {
     _GATE_OPGATE_DONE=1
 }
 gate_opgate_present() { gate_opgate_classify; [[ "$GATE_OPGATE" == present ]]; }
+# GATE_1P_OPGATE=off (config) keeps the 1Password gate (1p, unlock/lock 1p) on the
+# old passphrase path while opgate runs, for vaults opgate does not serve yet.
+# SSH routing is unaffected: gate-ssh checks its own group socket.
+gate_1p_opgate() { [[ "${GATE_1P_OPGATE:-on}" != off ]] && gate_opgate_present; }
 
 # The opgate page origin: the first `origin = "https://..."` line of opgate's
 # config (world-readable) whose value passes the filter below; an invalid
@@ -395,7 +400,7 @@ sa_bin()    { printf '%s' "$GATE_ROOT/bin/1p"; }
 sa_status() { "$(sa_bin)" status 2>/dev/null; }
 # Under opgate, unlocking happens on its page; this is not a failure of the gate.
 sa_unlock() { # <name> [profile] [timeout]
-    if gate_opgate_present; then
+    if gate_1p_opgate; then
         echo "$1: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token.$(gate_opgate_page_suffix)"
         return 0
     fi
@@ -405,7 +410,7 @@ sa_unlock() { # <name> [profile] [timeout]
 sa_lock() { # <name>
     "$(sa_bin)" lock
     # The command ends the sentence, so a page URL needs its own full stop first.
-    local sfx; gate_opgate_present && sfx="$(gate_opgate_page_suffix)" \
+    local sfx; gate_1p_opgate && sfx="$(gate_opgate_page_suffix)" \
         && echo "$1: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock${sfx:+.$sfx}"
     return 0
 }
