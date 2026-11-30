@@ -73,10 +73,12 @@ func (b *broker) loadManifest(ctx context.Context, f *os.File, label string, uid
 }
 
 type refRequest struct {
-	raw     string
-	ref     manifest.Ref
-	target  manifest.Ref
-	account string
+	raw       string
+	ref       manifest.Ref
+	target    manifest.Ref
+	account   string
+	route     opcli.TokenKey
+	tokenName string
 }
 
 var templateRef = regexp.MustCompile(`\{\{[ \t]*(op://[^{}\r\n]+?)[ \t]*\}\}`)
@@ -237,7 +239,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		var refused rpc.Resp
 		decisions := make([]policy.Decision, len(refs))
 		for i, r := range refs {
-			d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.Identity().String())]))
+			d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.String())]))
 			decisions[i] = d
 			if d.Allow {
 				continue
@@ -247,7 +249,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 				break
 			}
 			if pending == nil {
-				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive}
+				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive, VerifiedRef: true}
 				if row.Kind == store.KindAction {
 					row.Action = req.Op + " " + d.Key
 				}
@@ -285,7 +287,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			}
 			return internal(), nil
 		}
-		b.scheduleDisplay(row)
+		b.scheduleDisplay(false)
 		b.notify(row, wait > 0)
 		if wait <= 0 {
 			b.mu.Unlock()
@@ -311,7 +313,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 }
 
 func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once bool) policy.Decision {
-	target := r.target.Identity()
+	target := r.target
 	q := policy.Request{Verb: req.Op, Project: p, Ref: &r.ref, Resolved: &target, Reason: req.Reason, Account: r.account, OnceAvailable: once}
 	if req.Op == "check" || req.Op == "vault-pass" {
 		q.Verb = "read"
@@ -325,6 +327,9 @@ func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once boo
 	// sensitive set prevents a non-sensitive route from serving that vault.
 	id := r.target.Vault
 	key, _ := v.ByID(id)
+	if key != r.route || tokenName(b.cfg, key) != r.tokenName {
+		return policy.Decision{Word: "locked", Detail: "reference routing changed"}
+	}
 	if b.names.SensitiveVaults[id] && key.Set != "sensitive" {
 		return policy.Decision{Word: "locked", Detail: "sensitive vault"}
 	}
@@ -382,9 +387,9 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	b.mu.Unlock()
 	values := make(map[string]string, len(refs))
 	for i, r := range refs {
-		value, err := runner.Read(workCtx, tokens[ds[i].Token], r.target.Identity().String())
+		value, err := runner.ReadVerified(workCtx, tokens[ds[i].Token], r.target)
 		if err != nil {
-			return opFailure(err)
+			return refFailure(err)
 		}
 		values[r.raw] = string(value)
 		clear(value)
@@ -399,7 +404,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	}
 	budgets := map[budgetReservation]int{}
 	for i, r := range refs {
-		d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.Identity().String())]))
+		d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.String())]))
 		if !d.Allow || d.Token != ds[i].Token {
 			if d.Word == "locked" {
 				return failure("expired", "unlock ended while serving")
@@ -418,7 +423,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	}
 	for i, r := range refs {
 		e := event
-		e.Type, e.Result, e.Ref, e.Tier, e.Account = "served", "served", r.target.Identity().String(), ds[i].Mode, ds[i].Token.Account
+		e.Type, e.Result, e.Ref, e.Tier, e.Account = "served", "served", r.target.String(), ds[i].Mode, ds[i].Token.Account
 		// A failed append/rotation is ambiguous. Never retry the event or
 		// return a secret unless this call confirmed the audit write.
 		if err := b.writeAudit(e); err != nil {
@@ -443,7 +448,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	}
 	for i, d := range ds {
 		ref := refs[i]
-		final := b.decide(req, p, ref, b.onceAvailable(once[refIdentity(ref.account, ref.target.Identity().String())]))
+		final := b.decide(req, p, ref, b.onceAvailable(once[refIdentity(ref.account, ref.target.String())]))
 		if !final.Allow || final.Mode != d.Mode || final.Token != d.Token {
 			return failure("expired", "authorization ended while serving")
 		}
@@ -458,10 +463,9 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	issued := map[*waiter]bool{}
 	for i, d := range ds {
 		if d.NeedsOnce {
-			w := once[refIdentity(refs[i].account, refs[i].target.Identity().String())]
+			w := once[refIdentity(refs[i].account, refs[i].target.String())]
 			if !issued[w] {
-				b.grants.UseOnce(w.key)
-				delete(b.onceKeys, w.key)
+				b.discardOnce(w.key)
 				issued[w] = true
 			}
 		}
@@ -487,7 +491,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 			if !mayHaveDelivered {
 				e.Type, e.Result = "delivery-failed", "failed"
 			}
-			e.Ref, e.Account, e.Tier = refs[i].target.Identity().String(), d.Token.Account, d.Mode
+			e.Ref, e.Account, e.Tier = refs[i].target.String(), d.Token.Account, d.Mode
 			b.log(e)
 		}
 	}
@@ -519,7 +523,13 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	if row.Account != "" {
 		what = "Account " + row.Account + " · " + what
 	}
-	b.sendNotification(func() error { return p.Pending(row.Project, what, row.Reason, link, waiting) })
+	event := audit.Event{Project: row.Project, Ref: row.Ref, Account: row.Account, Detail: row.ID}
+	if row.Ref == "" {
+		event.Item = row.Action
+	}
+	b.sendNotification(event, func(sent func()) error {
+		return p.Pending(row.Project, what, row.Reason, link, waiting, sent)
+	})
 }
 
 func (b *broker) lock(target grants.Target) error {

@@ -108,7 +108,7 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 			}
 			if b.seal.RequirePRFEnabled() || b.cfg.RequirePRF {
 				remaining := slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool {
-					return pk.ID != id && pk.VerifiedWrap != "" && pk.VerifiedWrap == b.seal.PRFWrapFingerprint(pk.ID)
+					return pk.ID != id && pk.WrapDurable && pk.VerifiedWrap != "" && pk.VerifiedWrap == b.seal.PRFWrapFingerprint(pk.ID)
 				})
 				if !remaining {
 					return errors.New("removing this passkey would leave no usable PRF wrap")
@@ -143,7 +143,7 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		}
 		if row.Ref != "" {
 			ref, err := manifest.ParseRef(row.Ref)
-			if row.Account == "" || err != nil || !ref.IsIDOnly() {
+			if !row.VerifiedRef || row.Account == "" || err != nil || !ref.IsIDOnly() {
 				return errors.New("request predates resolved identities; submit it again")
 			}
 		}
@@ -174,11 +174,11 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 	}
 	defer b.lockIdle()
 	if p.PRFRequested && !needKey {
-		if len(prf) == 0 {
-			if err := b.store.RecordPRF(pk.ID, platform, false); err != nil {
+		if len(prf) > 0 && b.seal.PRFUnlocked() && b.seal.PRFWrapFingerprint(pk.ID) == "" {
+			if err := b.verifyPRFWrap(pk, prf, platform, false); err != nil {
 				return err
 			}
-		} else if err := b.unlockVerified(pk, prf, platform); err != nil {
+		} else if err := b.store.RecordPRF(pk.ID, platform, len(prf) > 0); err != nil {
 			return err
 		}
 	}
@@ -190,11 +190,6 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		defer cancel()
 		if err := b.discover(ctx, b.cfg, b.items); err != nil {
 			return err
-		}
-	}
-	if needKey {
-		for _, row := range b.store.Pending() {
-			b.scheduleDisplay(row)
 		}
 	}
 	if err := b.store.ResolvePending(ids, p.Approvals, 0); err != nil {
@@ -216,6 +211,9 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 	if len(ids) > 0 {
 		b.log(audit.Event{Type: "approve", Passkey: pk.ID, Result: "ok"})
 	}
+	if needKey {
+		b.scheduleDisplay(true)
+	}
 	b.wake()
 	return nil
 }
@@ -231,28 +229,29 @@ func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) e
 		}
 		return b.seal.Unlock(nil, "")
 	}
-	hadWrap := b.seal.PRFWrapFingerprint(pk.ID) != ""
-	if !hadWrap && b.seal.PRFUnlocked() {
-		if err := b.seal.AddPRFWrap(pk.ID, prf); err != nil {
-			return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
-		}
-	}
-	err := b.seal.UnlockWithPRF(prf, pk.ID, !required)
-	if err == nil && !hadWrap {
-		b.log(audit.Event{Type: "prf-wrap-add", Passkey: pk.ID, Result: "ok"})
-	}
-	fingerprint := ""
-	if err == nil {
-		fingerprint = b.seal.PRFWrapFingerprint(pk.ID)
-	}
-	if recordErr := b.store.RecordPRFWrap(pk.ID, platform, err == nil, fingerprint); recordErr != nil {
-		return recordErr
-	}
-	if err != nil {
+	if err := b.verifyPRFWrap(pk, prf, platform, !required); err != nil {
 		return err
 	}
 	if b.cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
 		return b.seal.RequirePRF(b.store.PRFEvidence())
 	}
 	return nil
+}
+
+func (b *broker) verifyPRFWrap(pk store.Passkey, prf []byte, platform string, provisionFromMachine bool) error {
+	hadWrap := b.seal.PRFWrapFingerprint(pk.ID) != ""
+	if !hadWrap && b.seal.PRFUnlocked() {
+		if err := b.seal.AddPRFWrap(pk.ID, prf); err != nil {
+			return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
+		}
+	}
+	err := b.seal.UnlockWithPRF(prf, pk.ID, provisionFromMachine)
+	fingerprint := ""
+	if err == nil {
+		fingerprint, err = b.seal.SyncPRFWrap(pk.ID)
+	}
+	if err == nil && !hadWrap {
+		b.log(audit.Event{Type: "prf-wrap-add", Passkey: pk.ID, Result: "ok"})
+	}
+	return errors.Join(err, b.store.RecordPRFWrap(pk.ID, platform, err == nil, fingerprint))
 }

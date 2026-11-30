@@ -529,3 +529,29 @@ func TestOpenRefusesToRecreateAlwaysKeyWithAlwaysData(t *testing.T) {
 		t.Fatalf("always key recreated: %v", err)
 	}
 }
+
+func TestPRFWrapRetryRequiresDirectorySyncAfterFailedRenamePublication(t *testing.T) {
+	s, _ := openStore(t)
+	unlockMachine(t, s)
+	injected := errors.New("injected wrap directory sync failure")
+	s.syncWrapDir = func(string) error { return injected }
+	prf := prfBytes(0x21)
+	if err := s.AddPRFWrap("replacement", prf); !errors.Is(err, injected) {
+		t.Fatalf("expected post-rename sync failure: %v", err)
+	}
+	visible := s.PRFWrapFingerprint("replacement")
+	if visible == "" {
+		t.Fatal("fault did not leave a visible wrap")
+	}
+	s.Lock()
+	if err := s.UnlockWithPRF(prf, "replacement", false); err != nil {
+		t.Fatalf("could not open the visible wrap on retry: %v", err)
+	}
+	if proof, err := s.SyncPRFWrap("replacement"); proof != "" || !errors.Is(err, injected) {
+		t.Fatalf("unsynced wrap certified: proof=%q err=%v", proof, err)
+	}
+	s.syncWrapDir = syncDir
+	if proof, err := s.SyncPRFWrap("replacement"); proof != visible || err != nil {
+		t.Fatalf("durable proof does not identify the same wrap: proof=%q err=%v", proof, err)
+	}
+}

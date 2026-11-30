@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +35,7 @@ const (
 	filePending   = "pending.json"
 	fileDenies    = "denies.json"
 	fileNames     = "names.json"
+	fileVaults    = "vaults.json"
 
 	// Pending request kinds.
 	KindRef    = "ref"
@@ -60,6 +62,7 @@ type Passkey struct {
 	// PRF records, per platform, whether a PRF unlock has worked.
 	PRF          map[string]bool
 	VerifiedWrap string `json:",omitempty"`
+	WrapDurable  bool   `json:",omitempty"`
 }
 
 // Pending is a request waiting for a human decision. Kind is "ref" (Project and
@@ -72,6 +75,7 @@ type Pending struct {
 	Admin                                  *AdminApproval `json:",omitempty"`
 	Account                                string         `json:",omitempty"`
 	DenyKey                                string         `json:",omitempty"`
+	VerifiedRef                            bool           `json:",omitempty"`
 }
 
 // AdminApproval retains an immutable payload and token digest until
@@ -131,6 +135,7 @@ type Store struct {
 	pending   []Pending
 	denies    []deny
 	names     NameCache
+	displayMu sync.Mutex
 	displays  map[string]string
 }
 
@@ -157,7 +162,8 @@ func Open(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{dir: dir, syncDirectory: (*os.File).Sync}
-	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &s.names}
+	var cached NameCache
+	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &cached, fileVaults: &s.names}
 	var snapshot decisionState
 	switch _, err := os.Stat(filepath.Join(dir, fileDecisions)); {
 	case err == nil:
@@ -174,6 +180,21 @@ func Open(dir string) (*Store, error) {
 			return nil, err
 		}
 	}
+	// Older snapshots stored routing and labels together in names.json.
+	if _, err := os.Stat(filepath.Join(dir, fileVaults)); errors.Is(err, os.ErrNotExist) {
+		s.names = cached
+		if cached.Vaults != nil || cached.Routes != nil || cached.AccountVaults != nil || cached.Accounts != nil || cached.SensitiveVaults != nil {
+			routing := cached
+			routing.Items = nil
+			if err := s.write(fileVaults, routing); err != nil {
+				return nil, err
+			}
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	s.displays = cached.Items
+	s.names.Items = nil
 	s.approvals, s.pending, s.denies = snapshot.Approvals, snapshot.Pending, snapshot.Denies
 	// Pending requests survive a restart, but their live connections do not.
 	for i := range s.pending {
@@ -421,6 +442,7 @@ func (s *Store) RecordPRFWrap(id, platform string, ok bool, fingerprint string) 
 		next[i].PRF[platform] = ok
 		if ok && fingerprint != "" {
 			next[i].VerifiedWrap = fingerprint
+			next[i].WrapDurable = true
 		}
 	}
 	if !found {
@@ -520,6 +542,7 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 		}
 		next[i].Count++
 		next[i].Sensitive = next[i].Sensitive || p.Sensitive
+		next[i].VerifiedRef = next[i].VerifiedRef || p.VerifiedRef
 		if p.Last.IsZero() {
 			p.Last = now
 		}
@@ -536,14 +559,19 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 		s.pending = next
 		return next[i], nil
 	}
-	projectCount := 0
-	for _, row := range next {
-		if row.Project == p.Project {
-			projectCount++
+	if p.Admin == nil {
+		agentCount, projectCount := 0, 0
+		for _, row := range next {
+			if row.Admin == nil {
+				agentCount++
+				if row.Project == p.Project {
+					projectCount++
+				}
+			}
 		}
-	}
-	if len(next) >= 200 || projectCount >= 20 {
-		return Pending{}, ErrPendingFull
+		if agentCount >= 200 || projectCount >= 20 {
+			return Pending{}, ErrPendingFull
+		}
 	}
 	id := p.ID
 	if id == "" {
@@ -664,52 +692,77 @@ func cloneNames(n NameCache) NameCache {
 // Names returns a copy of the names cache.
 func (s *Store) Names() NameCache {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := cloneNames(s.names)
-	if len(s.displays) > 0 && n.Items == nil {
-		n.Items = make(map[string]string, len(s.displays))
-	}
-	for key, display := range s.displays {
-		n.Items[key] = display
-	}
+	s.mu.Unlock()
+	n.Items = s.DisplayNames()
 	return n
 }
 
-// HasDisplay reports whether this process has a display lookup result.
-func (s *Store) HasDisplay(key string) bool {
+// DisplayTargets snapshots pending and standing references under one lock.
+func (s *Store) DisplayTargets() map[string]Approval {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.displays[key] != ""
+	targets := make(map[string]Approval)
+	for _, row := range s.pending {
+		if row.Ref != "" && row.Account != "" {
+			targets[row.Account+"\x00"+row.Ref] = Approval{Account: row.Account, Ref: row.Ref}
+		}
+	}
+	for _, row := range s.approvals {
+		if row.Ref != "" && row.Account != "" {
+			targets[row.Account+"\x00"+row.Ref] = row
+		}
+	}
+	return targets
 }
 
-// SetNames replaces the names cache.
+func (s *Store) DisplayNames() map[string]string {
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+	return cloneMap(s.displays)
+}
+
+// SetNames replaces the routing inventory. It also accepts labels when
+// explicitly supplied, to preserve the existing NameCache interface.
 func (s *Store) SetNames(n NameCache) error {
+	n = cloneNames(n)
+	if n.Items != nil {
+		s.displayMu.Lock()
+		err := s.write(fileNames, NameCache{Items: n.Items})
+		if err == nil {
+			s.displays = n.Items
+		}
+		s.displayMu.Unlock()
+		if err != nil {
+			return err
+		}
+		n.Items = nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n = cloneNames(n)
-	if n.Items == nil {
-		n.Items = cloneMap(s.names.Items)
-	}
-	if err := s.write(fileNames, n); err != nil {
+	if err := s.write(fileVaults, n); err != nil {
 		return err
 	}
 	s.names = n
 	return nil
 }
 
-// SetDisplay caches a display label without writing to disk or delaying
-// persistence of the routing inventory.
-func (s *Store) SetDisplay(key, display string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.displays == nil {
-		s.displays = map[string]string{}
-	}
-	if _, exists := s.displays[key]; !exists && len(s.displays) >= 200 {
-		for old := range s.displays {
-			delete(s.displays, old)
-			break
+// RefreshDisplays replaces labels for the active backlog, retaining previous
+// names when a refresh cannot reach the backend.
+func (s *Store) RefreshDisplays(targets map[string]Approval, labels map[string]string) error {
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+	for key := range targets {
+		if labels[key] == "" && s.displays[key] != "" {
+			labels[key] = s.displays[key]
 		}
 	}
-	s.displays[key] = display
+	if maps.Equal(s.displays, labels) {
+		return nil
+	}
+	if err := s.write(fileNames, NameCache{Items: labels}); err != nil {
+		return err
+	}
+	s.displays = labels
+	return nil
 }

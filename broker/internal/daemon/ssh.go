@@ -171,7 +171,7 @@ func (b *broker) sshGroup(name string, c net.Conn) *sshagent.Group {
 		b.mu.Lock()
 		done := func() {
 			if auth.once != nil {
-				b.discardOnce(auth.once)
+				b.discardOnce(auth.once.key)
 				b.lockIdle()
 			}
 			b.mu.Unlock()
@@ -229,7 +229,7 @@ func (a sshAuthorization) valid(b *broker, name string, item config.Item, pub ss
 		return false
 	}
 	if item.Mode == "per-use" {
-		return a.once != nil && b.onceKeys[a.once.key] == a.lease.Expiry
+		return a.once != nil && b.onceKeys[a.once.key].expiry == a.lease.Expiry
 	}
 	// A consumed final budget use clears the expiry but retains its ID until relock.
 	return b.grants.Lease(grants.Item(name)).ID == a.lease.ID
@@ -286,7 +286,7 @@ func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c 
 	defer b.lockIdle()
 	auth := sshAuthorization{cfg: b.cfg, lease: b.grants.Lease(grants.Item(name)), once: once}
 	if once != nil {
-		auth.lease.Expiry = b.onceKeys[once.key]
+		auth.lease.Expiry = b.onceKeys[once.key].expiry
 	}
 	if !auth.valid(b, name, item, pub) {
 		return sshAuthorization{}, "locked"
@@ -387,7 +387,7 @@ func (b *broker) sshSigner(ctx context.Context, item config.Item) (ssh.Signer, e
 	return ssh.ParsePrivateKey(data)
 }
 
-func (b *broker) enrollSSH(req AdminRequest) (string, error) {
+func (b *broker) enrollSSH(req AdminRequest, redeem func() error) (string, error) {
 	name := req.Args[0]
 	item, ok := b.items.Items[name]
 	if !ok || item.Kind != "ssh-group" || item.Storage == "vault" {
@@ -423,6 +423,9 @@ func (b *broker) enrollSSH(req AdminRequest) (string, error) {
 		return "", err
 	}
 	defer b.lockIdle()
+	if err = redeem(); err != nil {
+		return "", err
+	}
 	if err = b.seal.Put(sealedSSHName(name), data); err != nil {
 		return "", err
 	}

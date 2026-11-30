@@ -3,6 +3,7 @@ package opcli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -434,5 +435,37 @@ func TestFlagLikeSegmentsRejected(t *testing.T) {
 	}
 	if f.logText() != "" {
 		t.Errorf("op was executed:\n%s", f.logText())
+	}
+}
+
+func TestReadVerifiedUsesExactIDsInTheServingResponse(t *testing.T) {
+	f := newFixture(t)
+	vault := strings.Repeat("v", 26)
+	item := strings.Repeat("i", 26)
+	section := strings.Repeat("s", 26)
+	field := strings.Repeat("f", 26)
+	other := strings.Repeat("o", 26)
+	ref := manifest.Ref{Vault: vault, Item: item, Section: section, Field: field}
+	ctx := context.Background()
+	token := []byte("example-token")
+	for _, tc := range []struct{ label, vault, item, section, field string }{
+		{"vault", other, item, section, field},
+		{"item", vault, other, section, field},
+		{"section", vault, item, other, field},
+		{"field", vault, item, section, other},
+		{"match", vault, item, section, field},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			f.put("item-get."+item+".json", fmt.Sprintf(`{"id":%q,"title":%q,"vault":{"id":%q,"name":%q},"fields":[{"id":%q,"label":%q,"section":{"id":%q,"label":%q},"value":"example-value"}]}`,
+				tc.item, item, tc.vault, vault, tc.field, field, tc.section, section))
+			value, err := f.r.ReadVerified(ctx, token, ref)
+			if tc.label == "match" {
+				if err != nil || string(value) != "example-value" {
+					t.Fatalf("exact field: value=%q, err=%v", value, err)
+				}
+			} else if value != nil || !errors.Is(err, ErrNotFound) {
+				t.Fatalf("match by %s label: value=%q, err=%v", tc.label, value, err)
+			}
+		})
 	}
 }

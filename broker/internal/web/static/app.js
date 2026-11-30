@@ -328,6 +328,8 @@ function showConfirm(b) {
     }
     ul.append(el('li', {},
       field('div', 'title', l.project),
+      l.account && el('div', {}, 'Account ', field('code', 'account', l.account)),
+      l.operation && el('div', {}, 'Operation ', field('code', 'operation', l.operation)),
       field('div', 'display', l.display),
       field('code', 'ref', l.ref),
       l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
@@ -335,7 +337,7 @@ function showConfirm(b) {
       field('pre', 'signed-details', l.signedDetails),
     ));
   }
-  $('confirm-exp').textContent = `This approval is valid ${until(b.expires)}.` + (b.prfSalt ? ' It unlocks sealed tokens.' : '');
+  $('confirm-exp').textContent = `This approval is valid ${until(b.expires)}.`;
   $('confirm').hidden = false;
   $('confirm-go').focus();
   return new Promise((resolve, reject) => { pending = { begin: b, resolve, reject }; });

@@ -67,7 +67,7 @@ const (
 	heldMax      = 16
 	regMax       = 256
 	activityN    = 50
-	unresolved   = "name unresolved until armed"
+	unresolved   = "name not resolved"
 	removePrefix = "remove-passkey "
 
 	credentialIDMax      = 255 // bytes in a registered credential ID
@@ -838,6 +838,8 @@ type line struct {
 	Kind      string `json:"kind"`
 	Sensitive bool   `json:"sensitive"`
 	refFields
+	Account       string `json:"account,omitempty"`
+	Operation     string `json:"operation,omitempty"`
 	Credential    string `json:"credential,omitempty"`
 	SPKI          string `json:"spki,omitempty"`
 	SignedDetails string `json:"signedDetails,omitempty"`
@@ -1141,16 +1143,17 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		}
 		return []line{{Kind: "Admin approval", Sensitive: true, SignedDetails: shown.String()}}, nil
 	}
-	add := func(kind string, sensitive bool, project, ref, display string) {
+	add := func(kind string, sensitive bool, project, ref, display string) *line {
 		if err != nil {
-			return
+			return nil
 		}
 		fields, cut := refText(project, ref, display)
 		if cut != "" {
 			err = bad("cannot display %s", cut)
-			return
+			return nil
 		}
 		out = append(out, line{Kind: kind, Sensitive: sensitive, refFields: fields})
+		return &out[len(out)-1]
 	}
 	addPasskey := func(kind, credential, spki string, pk *store.Passkey) {
 		if len(credential) > credentialDisplayMax {
@@ -1196,15 +1199,35 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		kind = "Revoke"
 	}
 	for _, a := range p.Approvals {
-		add(kind, sensitiveRef[a.Project+"\x00"+a.Ref+"\x00"+a.Account], a.Project, a.Ref, accountDisplay(a.Account, displayName(a.Account, a.Ref, names)))
+		if row := add(kind, sensitiveRef[a.Project+"\x00"+a.Ref+"\x00"+a.Account], a.Project, a.Ref, displayName(a.Account, a.Ref, names)); row != nil {
+			var cut bool
+			row.Account, cut = renderVisible(a.Account, 0, 64, true)
+			if cut {
+				return nil, bad("cannot display account")
+			}
+		}
 	}
 	for _, id := range p.Once {
 		pe := x.pending[id]
-		name := accountDisplay(pe.Account, displayName(pe.Account, pe.Ref, names))
-		if pe.Action != "" {
-			name = pe.Action + " · " + name
+		name := ""
+		if pe.Ref != "" {
+			name = displayName(pe.Account, pe.Ref, names)
 		}
-		add("Allow once", pe.Sensitive, pe.Project, pe.Ref, name)
+		if row := add("Allow once", pe.Sensitive, pe.Project, pe.Ref, name); row != nil {
+			var cut bool
+			row.Account, cut = renderVisible(pe.Account, 0, 64, true)
+			if cut {
+				return nil, bad("cannot display account")
+			}
+			operation := pe.Action
+			if pe.Ref != "" {
+				operation = strings.TrimSuffix(operation, " "+pe.Ref)
+			}
+			row.Operation, cut = renderVisible(operation, 0, refMax, true)
+			if cut {
+				return nil, bad("cannot display operation")
+			}
+		}
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {
 		addPasskey("Add passkey", n.ID, n.SPKISHA256, x.newKey)

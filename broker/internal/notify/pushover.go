@@ -42,7 +42,6 @@ type Pushover struct {
 	Token        func() ([]byte, error)
 	User         string
 	Clock        grants.Clock
-	OnSent       func()
 	NotifyMax    int
 	NotifyWindow time.Duration
 
@@ -56,20 +55,20 @@ type Pushover struct {
 // Pending notifies that an approval is waiting. waiting=true sends priority 1
 // and bypasses per-project coalescing (the global limit still applies).
 // A suppressed notification returns nil.
-func (p *Pushover) Pending(project, what, reason, link string, waiting bool) error {
+func (p *Pushover) Pending(project, what, reason, link string, waiting bool, onSent ...func()) error {
 	proj := baseName(clean(project))
 	title := "opgate: " + proj
 	msg := clean(what) + "\nReason: " + clean(reason)
-	return p.notify("p:"+proj, title, msg, link, waiting)
+	return p.notify("p:"+proj, title, msg, link, waiting, onSent)
 }
 
 // Expiring notifies that a grant labelled label expires at the given time.
-func (p *Pushover) Expiring(label string, at time.Time, link string) error {
+func (p *Pushover) Expiring(label string, at time.Time, link string, onSent ...func()) error {
 	l := clean(label)
-	return p.notify("e:"+l, "opgate: grant expiring", l+" expires at "+at.UTC().Format(time.RFC3339), link, false)
+	return p.notify("e:"+l, "opgate: grant expiring", l+" expires at "+at.UTC().Format(time.RFC3339), link, false, onSent)
 }
 
-func (p *Pushover) notify(key, title, msg, link string, priority1 bool) error {
+func (p *Pushover) notify(key, title, msg, link string, priority1 bool, onSent []func()) error {
 	tok, err := p.Token()
 	if err != nil || len(tok) == 0 {
 		return ErrNoToken
@@ -137,8 +136,8 @@ func (p *Pushover) notify(key, title, msg, link string, priority1 bool) error {
 		p.mu.Unlock()
 		return err
 	}
-	if p.OnSent != nil {
-		p.OnSent()
+	for _, sent := range onSent {
+		sent()
 	}
 	return nil
 }

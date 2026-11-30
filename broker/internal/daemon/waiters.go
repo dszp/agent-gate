@@ -10,9 +10,15 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
+type onceGrant struct {
+	expiry time.Time
+	target audit.Event
+}
+
 type waiter struct {
 	key    string
 	answer chan string
+	target audit.Event
 	once   bool // published by closing answer
 }
 
@@ -20,7 +26,11 @@ type waiter struct {
 // Standing approvals may wake every waiter. One-time approvals belong to
 // the connection that first held the action open.
 func (b *broker) addWaiter(row store.Pending) *waiter {
-	w := &waiter{key: randomID(16), answer: make(chan string, 1)}
+	w := &waiter{key: randomID(16), answer: make(chan string, 1),
+		target: audit.Event{Project: row.Project, Ref: row.Ref, Account: row.Account, Detail: row.ID}}
+	if row.Ref == "" {
+		w.target.Item = row.Action
+	}
 	b.waiters[row.ID] = append(b.waiters[row.ID], w)
 	if row.Kind == store.KindAction && b.waitOwners[row.ID] == nil {
 		b.waitOwners[row.ID] = w
@@ -55,13 +65,21 @@ func (b *broker) releaseWaiter(id string, w *waiter) {
 		b.store.AdjustWaiting(id, -1)
 		break
 	}
-	b.discardOnce(w)
+	b.discardOnce(w.key)
 	b.lockIdle()
 }
 
-func (b *broker) discardOnce(w *waiter) {
-	delete(b.onceKeys, w.key)
-	b.grants.UseOnce(w.key)
+func (b *broker) discardOnce(key string) {
+	grant, ok := b.onceKeys[key]
+	if !ok {
+		return
+	}
+	delete(b.onceKeys, key)
+	if !time.Now().Before(grant.expiry) {
+		e := grant.target
+		e.Type, e.Tier, e.Result = "grant-expire", "once", "expired"
+		b.log(e)
+	}
 }
 
 func (b *broker) answer(id, word string, once bool) {
@@ -75,8 +93,7 @@ func (b *broker) answer(id, word string, once bool) {
 		if once {
 			result = "not_approved"
 			if w == owner {
-				b.grants.GrantOnce(w.key)
-				b.onceKeys[w.key] = time.Now().Add(grants.OnceTTL)
+				b.onceKeys[w.key] = onceGrant{expiry: time.Now().Add(grants.OnceTTL), target: w.target}
 				w.once = true
 				result = ""
 			}
@@ -87,14 +104,13 @@ func (b *broker) answer(id, word string, once bool) {
 }
 
 func (b *broker) onceAvailable(w *waiter) bool {
-	return w != nil && time.Now().Before(b.onceKeys[w.key])
+	return w != nil && time.Now().Before(b.onceKeys[w.key].expiry)
 }
 
 func (b *broker) clearOnce() {
 	for key := range b.onceKeys {
-		b.grants.UseOnce(key)
+		b.discardOnce(key)
 	}
-	clear(b.onceKeys)
 }
 
 func (b *broker) waitFor(ctx context.Context, timeout time.Duration, row store.Pending, w *waiter) (res rpc.Resp) {

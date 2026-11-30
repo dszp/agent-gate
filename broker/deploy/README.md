@@ -132,7 +132,7 @@ Installs and config updates share a lock. The install reads `build_source` after
 | `consume <id> --token-file <f>` | Token file contains one redeem token followed by a newline. | Exit 0 durably redeems an approved install, config, restart or reload request once. Exit 77 indicates the request is still pending. Exit 78 indicates denial. Any other exit stops polling. |
 | `approval-status <id> --token-file <f>` | | Reports approval status using codes 0, 77 and 78. Leaves the request available for the enrollment operation. |
 | `cancel <id>` | | Cancels an unredeemed request, including an approved request. Already expired, redeemed or cancelled requests need no further action. |
-| `validate-config --file <f> --kind opgate\|items [--live]` | | Validates the file locally or, with `--live`, against the other installed config and current daemon state. |
+| `validate-config --file <f> --kind opgate\|items [--live]` | | Validates the file locally or, with `--live`, against the other installed config and current daemon state. Live validation prints `require-prf-transition` when applying the candidate would disable the machine wrap. |
 | `reload [--kind opgate\|items --sha256 <64hex>]` | | Applies the installed config and returns the result. When a digest is supplied, prints it only after applying those exact bytes. |
 | `enroll-code [--request <id> --token-file <f>]` | | Prints a one-time passkey enrolment code. |
 | `enroll-token <account> <set> --request <id> --token-file <f>` | token on stdin | |
@@ -142,17 +142,23 @@ Installs and config updates share a lock. The install reads `build_source` after
 
 The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes encoded as unpadded base64url (43 characters). The admin tool displays only the ID and passes the credential to the CLI through a private mode-0600 file. The daemon matches the ID and token to the original approval payload and consumes the grant atomically. The client attempts `cancel <id>` on exit or a trapped signal if redemption has not succeeded. The daemon expires unredeemed requests 10 minutes after creation, including approved requests left behind by a disconnected client.
 
-`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Supply the destination account and set for `enroll-token` and the group for `ssh-import` and `ssh-new` as positional target arguments when requesting approval. The enrollment operation verifies that destination and redeems the credential before performing enrollment. Only the first `enroll-code` can receive `not-required`, before any passkey is registered.
+`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Supply the destination account and set for `enroll-token` and the group for `ssh-import` and `ssh-new` as positional target arguments when requesting approval. The enrollment operation checks the destination, input, and key availability before redeeming the credential. It redeems the credential before changing sealed state. Only the first `enroll-code` can receive `not-required`, before any passkey is registered.
 
 ## First start and sensitive items
 
 On a fresh state directory, start with the configured account token sets and the installed seed items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock refreshes the inventory before activating grants.
 
+`require_id_refs` defaults to `true`. With `require_id_refs = false`, the broker can resolve names while the daily arm is active for project requests or while the corresponding set is open for open-access requests. The broker verifies ID references against 1Password too, so a fully locked broker cannot queue a reference approval or send its notification. Submit the request after unlock. Resubmit any pending reference that predates backend verification. Requests can reveal through their status whether a name exists before it is approved. Resolution failures use the fixed detail `could not verify the 1Password reference`.
+
 For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request. Item and group names reserve `arm`, `open` and `all`.
 
 For open-access item and document commands, specify the target vault with `--vault` after the subcommand. Writes also take `--set shared` or `--set project`. Supply document contents over stdin using `-`. If an interrupted write reports an uncertain outcome, check the target before retrying. The Ansible helper uses the configured `ansible-vault` op-ref, which must be covered by the working project's manifest.
 
+If a reload fails, `opgate-admin config` reports disk rollback and daemon reactivation separately. It retains the prior file in the private staging directory if rollback or reactivation cannot be confirmed. If a PRF-only transition may have committed, it keeps the approved config in place and retries confirmation because the machine key cannot be restored.
+
 ## Sandboxing
+
+The `op` child inherits the execution descriptor, which refers to the verified binary and carries no secrets.
 
 The unit applies the sandboxing in the design spec. If `op` fails under `MemoryDenyWriteExecute=yes`, remove that line from `/etc/systemd/system/opgate.service` and from `opgate.service` here, then run `systemctl daemon-reload` and `opgate-admin restart`.
 

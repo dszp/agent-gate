@@ -67,7 +67,8 @@ case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
 vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"}]';;
 vault:sensitive-token) printf '[{"id":"`+testSensitive+`","name":"Example sensitive"}]';;
 item:shared-token) printf "updated";;
-item:*) if [ "$2" = "edit" ]; then exit 1; fi; printf '{"title":"Example item","fields":[{"id":"password","label":"Password"}]}';;
+item:*) if [ "$2" != "get" ]; then exit 1; fi
+        printf '{"id":"%s","vault":{"id":"%s"},"title":"Example item","fields":[{"id":"password","label":"Password","value":"example-value"}]}' "$3" "${4#--vault=}";;
 read:*) printf 'example-value';;
 *) exit 1;;
 esac
@@ -133,6 +134,7 @@ func (f *fixture) start() {
 			stopped = true
 			cancel()
 			<-done
+			<-b.displayDone
 			if err := b.audit.Close(); err != nil {
 				f.t.Error(err)
 			}
@@ -253,6 +255,10 @@ func (f *fixture) approve(key softwareKey, selection map[string]any, prf []byte)
 	}
 }
 
+func (f *fixture) arm() {
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+}
+
 func (f *fixture) approveAndArm(id string) {
 	f.t.Helper()
 	f.approve(f.key(), map[string]any{"approve": []string{id}, "arm": "1h"}, nil)
@@ -272,6 +278,8 @@ func wantValue(t *testing.T, r rpc.Resp) {
 
 func TestEndToEndProjectFlow(t *testing.T) {
 	f := newFixture(t)
+	wantWord(t, <-f.request(testRef, 0), "locked")
+	f.arm()
 	r := <-f.request(testRef, 0)
 	wantWord(t, r, "not_approved")
 	f.approveAndArm(r.RequestID)
@@ -292,6 +300,7 @@ func TestEndToEndProjectFlow(t *testing.T) {
 }
 func TestWaitApproved(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	ch := f.request(testRef, 5*time.Second)
 	id := f.waiting(1)
 	time.Sleep(time.Second)
@@ -300,6 +309,7 @@ func TestWaitApproved(t *testing.T) {
 }
 func TestWaitDenied(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	ch := f.request(testRef, 5*time.Second)
 	id := f.waiting(1)
 	if w := f.page("/api/deny", map[string]any{"ids": []string{id}}); w.Code != 200 {
@@ -314,6 +324,7 @@ func TestWaitDenied(t *testing.T) {
 }
 func TestRestartForgetsUnlocks(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	r := <-f.request(testRef, 0)
 	f.approveAndArm(r.RequestID)
 	p, err := f.b.store.AddPending(store.Pending{Kind: "ref", Project: "other", Ref: testRef})
@@ -329,6 +340,7 @@ func TestRestartForgetsUnlocks(t *testing.T) {
 }
 func TestShutdownAnswersWaiters(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	ch := f.request(testRef, 5*time.Second)
 	f.waiting(1)
 	f.stop()
@@ -336,6 +348,7 @@ func TestShutdownAnswersWaiters(t *testing.T) {
 }
 func TestFourthWaiterRefused(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	for range 3 {
 		f.request(testRef, 5*time.Second)
 	}
@@ -344,6 +357,7 @@ func TestFourthWaiterRefused(t *testing.T) {
 }
 func TestOnceRedeemOnlyOnWaitingConn(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	f.addSensitive()
 	ch := f.request(onceRef, 5*time.Second)
 	id := f.waiting(1)
@@ -370,6 +384,7 @@ max = "1h"
 }
 func TestSighupRemovesItem(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	f.addSensitive()
 	ch := f.request(onceRef, 5*time.Second)
 	f.waiting(1)
@@ -418,6 +433,7 @@ func TestRemovePasskeyDropsWrap(t *testing.T) {
 }
 func TestServedAuditFailure(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	r := <-f.request(testRef, 0)
 	f.approveAndArm(r.RequestID)
 	f.b.mu.Lock()
@@ -497,6 +513,7 @@ func (f *fixture) adminRPC(uid int, req AdminRequest) AdminResponse {
 
 func TestWaitExpiresAndReleasesSlot(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	ch := f.request(testRef, 250*time.Millisecond)
 	id := f.waiting(1)
 	wantWord(t, <-ch, "not_approved")
@@ -511,6 +528,7 @@ func TestWaitExpiresAndReleasesSlot(t *testing.T) {
 
 func TestOnceDoesNotTransferToAnotherWaiter(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	f.addSensitive()
 	first := f.request(onceRef, 500*time.Millisecond)
 	id := f.waiting(1)
@@ -716,6 +734,7 @@ max = "1h"
 
 func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 	f := newFixture(t)
+	f.arm()
 	messages := make(chan [2]string, 1)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -751,6 +770,9 @@ func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 		}
 		for _, e := range events {
 			if e.Type == "notify-sent" {
+				if e.Project != "example" || e.Ref != testRef || e.Account != "example" || e.Detail != r.RequestID || e.Reason != "" {
+					t.Fatalf("notification audit lost or exposed request details: %+v", e)
+				}
 				return
 			}
 		}
@@ -798,7 +820,7 @@ storage = "sealed"
 	}
 	defer f.b.closeSSH()
 	f.b.mu.Lock()
-	enrolled := f.b.enroll(AdminRequest{Op: "ssh-new", Args: []string{"example"}})
+	enrolled := f.b.enroll(AdminRequest{Op: "ssh-new", Args: []string{"example"}}, func() AdminResponse { return AdminResponse{} })
 	f.b.mu.Unlock()
 	if enrolled.Code != 0 {
 		t.Fatalf("enrolment %#v", enrolled)

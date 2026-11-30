@@ -295,6 +295,8 @@ type beginResp struct {
 		Project    string `json:"project"`
 		Ref        string `json:"ref"`
 		Display    string `json:"display"`
+		Account    string `json:"account"`
+		Operation  string `json:"operation"`
 		Credential string `json:"credential"`
 		SPKI       string `json:"spki"`
 	} `json:"summary"`
@@ -977,7 +979,7 @@ func TestNamesFromCacheWhileLocked(t *testing.T) {
 	if got[known.ID] != "Shared Infra / Database / password" {
 		t.Fatalf("known: %q", got[known.ID])
 	}
-	if got[unknown.ID] != "name unresolved until armed" {
+	if got[unknown.ID] != "name not resolved" {
 		t.Fatalf("unknown: %q", got[unknown.ID])
 	}
 }
@@ -1514,5 +1516,24 @@ func TestAddPasskeyStoresTheSignedKey(t *testing.T) {
 	pks := e.st.Passkeys()
 	if len(pks) != 2 || !bytes.Equal(pks[1].PublicKeySPKI, owner.spki()) {
 		t.Fatal("stored a key other than the one approved")
+	}
+}
+
+func TestOnceConfirmationShowsFullAccountAndUnresolvedName(t *testing.T) {
+	e := newEnv(t)
+	e.withPasskey()
+	target := "op://" + vaultID + "/" + itemID + "/" + strings.Repeat("s", 26) + "/password"
+	for _, suffix := range []string{"a", "b"} {
+		account := strings.Repeat("a", 63) + suffix
+		row := e.addPending(store.Pending{Kind: store.KindAction, Project: "example", Ref: target,
+			Account: account, Action: "read " + target, Sensitive: true})
+		b := e.begin(map[string]any{"approve": []string{row.ID}})
+		if len(b.Summary) != 1 {
+			t.Fatalf("unexpected summary: %+v", b.Summary)
+		}
+		line := b.Summary[0]
+		if line.Account != account || line.Ref != target || line.Operation != "read" || line.Display != "name not resolved" {
+			t.Fatalf("confirmation does not show precise target: %+v", line)
+		}
 	}
 }

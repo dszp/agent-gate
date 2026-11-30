@@ -9,23 +9,26 @@ import (
 	"time"
 )
 
-func TestPendingCapacityAndDuplicateOwnerMetadata(t *testing.T) {
+func TestPendingCapacityPreservesAdminAdmissionAndDuplicateOwnerMetadata(t *testing.T) {
 	s := open(t, t.TempDir())
-	owner, err := s.AddPending(Pending{Kind: KindAction, Project: "example", Ref: "canonical", Action: "read canonical", Reason: "owner", DenyKey: "original", Waiting: 1})
+	owner, err := s.AddPending(Pending{Kind: KindAction, Ref: "canonical", Action: "read canonical", Reason: "owner", DenyKey: "original", Waiting: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 19; i++ {
-		if _, err := s.AddPending(Pending{Kind: KindRef, Project: "example", Ref: fmt.Sprint(i)}); err != nil {
+		if _, err := s.AddPending(Pending{Kind: KindRef, Ref: fmt.Sprint(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.AddPending(Pending{Kind: KindRef, Project: "example", Ref: "overflow"}); !errors.Is(err, ErrPendingFull) {
+	if _, err := s.AddPending(Pending{Kind: KindRef, Ref: "overflow"}); !errors.Is(err, ErrPendingFull) {
 		t.Fatalf("per-project capacity: %v", err)
 	}
-	row, err := s.AddPending(Pending{Kind: KindAction, Project: "example", Ref: "canonical", Action: "read canonical", Reason: "duplicate", DenyKey: "replacement", Waiting: 1})
+	row, err := s.AddPending(Pending{Kind: KindAction, Ref: "canonical", Action: "read canonical", Reason: "duplicate", DenyKey: "replacement", Waiting: 1})
 	if err != nil || row.ID != owner.ID || row.Reason != owner.Reason || row.DenyKey != owner.DenyKey || row.Count != 2 {
 		t.Fatalf("duplicate changed live approval: %+v, %v", row, err)
+	}
+	if _, err := s.AddPending(Pending{ID: "admin-empty-project", Kind: KindAction, Admin: &AdminApproval{}}); err != nil {
+		t.Fatalf("project-less backlog blocked admin approval: %v", err)
 	}
 	for i := 0; i < 180; i++ {
 		if _, err := s.AddPending(Pending{Kind: KindRef, Project: fmt.Sprint(i / 20), Ref: fmt.Sprint(i)}); err != nil {
@@ -34,6 +37,9 @@ func TestPendingCapacityAndDuplicateOwnerMetadata(t *testing.T) {
 	}
 	if _, err := s.AddPending(Pending{Kind: KindRef, Project: "new", Ref: "overflow"}); !errors.Is(err, ErrPendingFull) {
 		t.Fatalf("total capacity: %v", err)
+	}
+	if _, err := s.AddPending(Pending{ID: "admin-full-queue", Kind: KindAction, Admin: &AdminApproval{}}); err != nil {
+		t.Fatalf("full agent backlog blocked admin approval: %v", err)
 	}
 }
 

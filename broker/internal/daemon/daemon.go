@@ -55,7 +55,9 @@ type clock struct{}
 func (clock) Now() time.Time { return time.Now() }
 
 type broker struct {
-	displaySlots       chan struct{}
+	displayWake        chan struct{}
+	displayDone        chan struct{}
+	displayRefresh     bool
 	openWork           map[*openInvocation]struct{}
 	budgetReservations map[budgetReservation]int
 	webMu              sync.RWMutex
@@ -81,7 +83,7 @@ type broker struct {
 	warned             map[string]time.Time
 	waiters            map[string][]*waiter
 	nwait              int
-	onceKeys           map[string]time.Time
+	onceKeys           map[string]onceGrant
 	waitOwners         map[string]*waiter
 	admin              map[string]*adminApproval
 	cfgPath, itemsPath string
@@ -125,7 +127,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	for _, pk := range st.Passkeys() {
 		credentialIDs = append(credentialIDs, pk.ID)
 	}
-	if err := ss.SweepPRFWraps(credentialIDs); err != nil {
+	if err := ss.SweepPRFWraps(credentialIDs, cfg.RequirePRF); err != nil {
 		return nil, err
 	}
 	salt, err := ss.PRFSalt()
@@ -137,9 +139,9 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		return nil, err
 	}
 	b := &broker{ctx: ctx, cfg: cfg, items: items, store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
-		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]time.Time{}, waitOwners: map[string]*waiter{},
+		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]onceGrant{}, waitOwners: map[string]*waiter{},
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
-		displaySlots: make(chan struct{}, 2), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
+		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
 	b.writeRoutes = b.names.Routes
 	b.grants = grants.New(clock{}, b.wake)
 	if err = b.restoreAdmin(); err != nil {
@@ -152,6 +154,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		return nil, err
 	}
 	b.pusher = b.newPusher(cfg)
+	go b.displayWorker()
 	return b, nil
 }
 
@@ -195,15 +198,19 @@ func (b *broker) maintenance() {
 			b.log(e)
 		}
 		b.cancelOpenIfChanged()
-		for key, expiry := range b.onceKeys {
-			if !time.Now().Before(expiry) {
-				delete(b.onceKeys, key)
-				b.log(audit.Event{Type: "grant-expire", Tier: "once", Result: "expired"})
+		for key, grant := range b.onceKeys {
+			if !time.Now().Before(grant.expiry) {
+				b.discardOnce(key)
 			}
 		}
 		b.expireAdmin()
 		b.lockIdle()
 		next, ok := b.grants.NextExpiry()
+		for _, grant := range b.onceKeys {
+			if !ok || grant.expiry.Before(next) {
+				next, ok = grant.expiry, true
+			}
+		}
 		if warning := b.warnExpiring(); !warning.IsZero() && (!ok || warning.Before(next)) {
 			next, ok = warning, true
 		}
@@ -293,7 +300,11 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		return err
 	}
 	b.pinOpBin = pinOpBin
-	defer b.audit.Close()
+	defer func() {
+		cancel()
+		<-b.displayDone
+		b.audit.Close()
+	}()
 	b.runDir, b.gid = runDir, gid
 	if gid >= 0 {
 		if err := os.Chown(filepath.Join(auditDir, "audit.jsonl"), -1, gid); err != nil {
@@ -536,14 +547,7 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 
 func (b *broker) newPusher(cfg *config.Config) *notify.Pushover {
 	return &notify.Pushover{Token: func() ([]byte, error) { return b.seal.GetAlways("pushover") }, User: cfg.PushoverUser, Clock: clock{},
-		NotifyMax: min(10, cfg.NotifyMax), NotifyWindow: max(10*time.Minute, cfg.NotifyWindow),
-		OnSent: func() {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			if b.ctx.Err() == nil {
-				b.log(audit.Event{Type: "notify-sent", Result: "ok"})
-			}
-		}}
+		NotifyMax: min(10, cfg.NotifyMax), NotifyWindow: max(10*time.Minute, cfg.NotifyWindow)}
 }
 
 func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {

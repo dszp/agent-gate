@@ -78,17 +78,18 @@ type PRFEvidence struct{ IOS, MacOS bool }
 type Store struct {
 	dir string
 
-	mu        sync.RWMutex
-	dataKey   []byte // nil while locked
-	prfUnlock bool   // current unlock went through a PRF wrap; cleared by Lock
-	alwaysKey []byte
+	mu          sync.RWMutex
+	dataKey     []byte // nil while locked
+	prfUnlock   bool   // current unlock went through a PRF wrap; cleared by Lock
+	alwaysKey   []byte
+	syncWrapDir func(string) error
 }
 
 // Open prepares dir, creating it on first use. A fresh store gets a data key
 // and a machine wrap, then starts locked. Once require-prf is set, Open never
 // recreates machine.key.
 func Open(dir string) (*Store, error) {
-	s := &Store{dir: dir}
+	s := &Store{dir: dir, syncWrapDir: syncDir}
 	for _, d := range []string{dir, s.path("wraps"), s.path("values"), s.path("always")} {
 		if err := os.MkdirAll(d, dirMode); err != nil {
 			return nil, fmt.Errorf("seal: create %s: %w", filepath.Base(d), err)
@@ -276,8 +277,8 @@ func (s *Store) AddPRFWrap(credID string, prf []byte) error {
 	if len(prf) != prfLen {
 		return ErrInvalidPRF
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.dataKey == nil {
 		return ErrLocked
 	}
@@ -290,7 +291,7 @@ func (s *Store) AddPRFWrap(credID string, prf []byte) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(s.wrapPath(prfWrapName(credID)), blob)
+	return writeAtomicSync(s.wrapPath(prfWrapName(credID)), blob, s.syncWrapDir)
 }
 
 // RequirePRF removes the machine wrap and machine.key so only a PRF wrap can
@@ -314,6 +315,9 @@ func (s *Store) RequirePRF(ev PRFEvidence) error {
 	}
 	if !has {
 		return fmt.Errorf("%w: no PRF wrap exists", ErrRequirePRF)
+	}
+	if err := s.syncWrapDir(s.path("wraps")); err != nil {
+		return err
 	}
 	if err := writeAtomic(s.path(requirePRFFile), nil); err != nil {
 		return err
@@ -447,6 +451,10 @@ func openFile(path string, key []byte, ad string) ([]byte, error) {
 // writeAtomic writes data to a 0600 temp file in path's directory, fsyncs it,
 // renames it into place and fsyncs the directory.
 func writeAtomic(path string, data []byte) error {
+	return writeAtomicSync(path, data, syncDir)
+}
+
+func writeAtomicSync(path string, data []byte, sync func(string) error) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -475,7 +483,7 @@ func writeAtomic(path string, data []byte) error {
 		os.Remove(tmp)
 		return fmt.Errorf("seal: write %s: %w", filepath.Base(path), err)
 	}
-	return syncDir(dir)
+	return sync(dir)
 }
 
 // shred overwrites a file with zeros, fsyncs and removes it. A missing file
@@ -598,8 +606,40 @@ func (s *Store) PRFWrapFingerprint(id string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(content))
 }
 
+// SyncPRFWrap returns a fingerprint only after publishing the exact wrap
+// durably. A prior failed write may have left its rename visible.
+func (s *Store) SyncPRFWrap(id string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	fingerprint := s.PRFWrapFingerprint(id)
+	if fingerprint == "" {
+		return "", ErrUnlockFailed
+	}
+	if err := s.syncWrapDir(s.path("wraps")); err != nil {
+		return "", err
+	}
+	return fingerprint, nil
+}
+
 // SweepPRFWraps removes wraps left after a persisted credential revocation.
-func (s *Store) SweepPRFWraps(registered []string) error {
+func (s *Store) SweepPRFWraps(registered []string, requirePRF bool) error {
+	if len(registered) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if requirePRF || s.RequirePRFEnabled() {
+		hasSurvivor := false
+		for _, id := range registered {
+			if s.PRFWrapFingerprint(id) != "" {
+				hasSurvivor = true
+				break
+			}
+		}
+		if !hasSurvivor {
+			return errors.New("seal: no registered PRF wrap would survive cleanup")
+		}
+	}
 	keep := make(map[string]bool, len(registered))
 	for _, id := range registered {
 		keep[prfWrapName(id)+".bin"] = true

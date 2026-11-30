@@ -327,6 +327,10 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 		if auditErr != nil {
 			return failure("unavailable", "1Password completed the write, but the completion audit failed")
 		}
+		if workCtx.Err() != nil || b.cfg != cfg || b.grants.Lease(grants.Tier("open")) != lease || !b.grants.OpenFor(token.Set) {
+			clear(out)
+			return rpc.Resp{OK: true}
+		}
 		b.markUse("open")
 		return rpc.Resp{OK: true, Out: out}
 	}

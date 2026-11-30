@@ -41,7 +41,7 @@ func (b *broker) warnExpiring() time.Time {
 		}
 		b.warned[label] = exp
 		p, link := b.pusher, b.cfg.Origins[0].Origin
-		b.sendNotification(func() error { return p.Expiring(label, exp, link) })
+		b.sendNotification(audit.Event{Item: label}, func(sent func()) error { return p.Expiring(label, exp, link, sent) })
 
 	}
 	return next
@@ -49,7 +49,7 @@ func (b *broker) warnExpiring() time.Time {
 
 // sendNotification bounds concurrent network and disk work while leaving the
 // Pushover rate limits and cooldowns in the notifier.
-func (b *broker) sendNotification(send func() error) {
+func (b *broker) sendNotification(event audit.Event, send func(func()) error) {
 	select {
 	case b.notifySlots <- struct{}{}:
 	default:
@@ -60,7 +60,14 @@ func (b *broker) sendNotification(send func() error) {
 		if b.ctx.Err() != nil {
 			return
 		}
-		if err := send(); err != nil {
+		if err := send(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.ctx.Err() == nil {
+				event.Type, event.Result = "notify-sent", "ok"
+				b.log(event)
+			}
+		}); err != nil {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			if b.ctx.Err() == nil {

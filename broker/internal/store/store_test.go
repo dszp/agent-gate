@@ -66,12 +66,12 @@ func TestFilePermissions(t *testing.T) {
 	_ = s.AddPasskey(Passkey{ID: "k"})
 	_, _ = s.AddPending(Pending{Kind: "ref", Project: "p", Ref: "r"})
 	_ = s.Deny("p", "r", time.Now().Add(time.Hour))
-	_ = s.SetNames(NameCache{Vaults: map[string]string{"a": "b"}})
+	_ = s.SetNames(NameCache{Vaults: map[string]string{"a": "b"}, Items: map[string]string{"a/i": "name"}})
 	di, err := os.Stat(dir)
 	if err != nil || di.Mode().Perm() != 0o700 {
 		t.Fatalf("dir mode = %v err=%v", di.Mode().Perm(), err)
 	}
-	for _, f := range []string{"decisions.json", "passkeys.json", "names.json"} {
+	for _, f := range []string{"decisions.json", "passkeys.json", "names.json", "vaults.json"} {
 		fi, err := os.Stat(filepath.Join(dir, f))
 		if err != nil {
 			t.Fatalf("%s: %v", f, err)

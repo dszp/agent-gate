@@ -6,7 +6,8 @@
 set -euo pipefail
 # shellcheck source=tests/harness.sh
 . "$(dirname "$0")/harness.sh"
-DEPLOY="$REPO/broker/deploy"
+DEPLOY_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEPLOY="$DEPLOY_REPO/broker/deploy"
 ADMIN="$DEPLOY/opgate-admin"
 INSTALL="$DEPLOY/install.sh"
 C1="0123456789abcdef0123456789abcdef01234567"
@@ -114,9 +115,23 @@ case "\$2" in
   cancel) exit 0;;
   reload) if [[ \$3 == --kind ]]; then
               [[ ! -e "$TMP/reload_refused" ]] || exit 78
+              [[ "\$6" != "\$(cat "$TMP/reload_refuse_digest" 2>/dev/null)" ]] || exit 78
+              if [[ -e "$TMP/commit_prf_lost_reply" ]]; then
+                  if [[ -e "$TMP/confirm_prf_retry" && -e "$R/var/lib/opgate/sealed/require-prf" ]]; then
+                      printf '%s\n' "\$6"
+                      exit 0
+                  fi
+                  mkdir -p "$R/var/lib/opgate/sealed"
+                  touch "$R/var/lib/opgate/sealed/require-prf"
+                  rm -f "$R/var/lib/opgate/sealed/machine.key"
+                  exit 71
+              fi
               printf '%s\n' "\$6"
           fi;;
-  validate-config) exit "\$(cat "$TMP/validate_rc" 2>/dev/null || echo 0)";;
+  validate-config) if [[ -e "$TMP/prf_transition" && "\$*" == *--live ]]; then
+                       echo require-prf-transition
+                   fi
+                   exit "\$(cat "$TMP/validate_rc" 2>/dev/null || echo 0)";;
   *) cat > "$TMP/admin_stdin.\$2"; echo "ran \$2";;
 esac
 EOF
@@ -513,7 +528,72 @@ test_config() {
     assert_exit "reload refusal fails config command" "$rc" "1"
     assert_eq "reload refusal restores original config" "$(cat "$R/etc/opgate/items.toml")" "new = 1"
     assert_contains "reload refusal reports rollback" "$out" "restored previous file"
+    assert_contains "failed reactivation reported separately" "$out" "daemon reactivation"
+    assert_not_contains "failed reactivation never reports success" "$out" "confirmed daemon reactivation"
+    assert_eq "failed reactivation retains backup" "$(cat "$R/var/lib/opgate-build/staged/"config.*/prior.toml)" "new = 1"
     teardown
+}
+
+test_config_rollback_checks_copy_rename_and_reactivation() {
+    local failure out rc
+    for failure in copy rename none; do
+        dsetup; admin_tree; touch "$TMP/active"
+        echo 0 >"$TMP/consume_rc"
+        printf 'candidate = 1\n' | sha256sum | cut -d ' ' -f 1 >"$TMP/reload_refuse_digest"
+        if [[ "$failure" == copy ]]; then
+            stub cp "if [[ \"\$2\" == */prior.toml ]]; then
+                printf partial >\"\$3\"
+                exit 1
+            fi
+            exec /usr/bin/cp \"\$@\""
+        elif [[ "$failure" == rename ]]; then
+            stub mv "if [[ \$(cat -- \$3) == 'old = true' ]]; then
+                exit 1
+            fi
+            exec /usr/bin/mv \"\$@\""
+        fi
+        rc=0; out="$(printf 'candidate = 1\n' | bash "$ADMIN" config items 2>&1)" || rc=$?
+        assert_exit "candidate activation fails ($failure)" "$rc" "1"
+        if [[ "$failure" == none ]]; then
+            assert_eq "confirmed rollback restores prior data" "$(cat "$R/etc/opgate/items.toml")" "old = true"
+            assert_contains "successful reactivation confirmed" "$out" "confirmed daemon reactivation"
+            assert_eq "confirmed rollback removes staged files" "$(find "$R/var/lib/opgate-build/staged" -mindepth 1)" ""
+        else
+            assert_eq "failed $failure avoids publishing partial data" "$(cat "$R/etc/opgate/items.toml")" "candidate = 1"
+            assert_eq "failed $failure retains backup" "$(cat "$R/var/lib/opgate-build/staged/"config.*/prior.toml)" "old = true"
+            assert_contains "failed $failure is reported" "$out" "could not restore previous file"
+            assert_not_contains "failed $failure never claims disk restoration" "$out" "restored previous file"
+            assert_not_contains "failed $failure never claims reactivation" "$out" "confirmed daemon reactivation"
+        fi
+        teardown
+    done
+}
+
+test_config_prf_transition_survives_lost_activation_reply() {
+    local out rc original confirm
+    for confirm in unavailable retry; do
+        dsetup; admin_tree; touch "$TMP/active" "$TMP/prf_transition" "$TMP/commit_prf_lost_reply"
+        mkdir -p "$R/var/lib/opgate/sealed"
+        touch "$R/var/lib/opgate/sealed/machine.key"
+        echo 0 >"$TMP/consume_rc"
+        if [[ "$confirm" == retry ]]; then touch "$TMP/confirm_prf_retry"; fi
+        original="$(cat "$R/etc/opgate/opgate.toml")"
+        rc=0; out="$(printf 'require_prf = true\n' | bash "$ADMIN" config opgate 2>&1)" || rc=$?
+        assert_eq "irreversible transition keeps approved config" "$(cat "$R/etc/opgate/opgate.toml")" "require_prf = true"
+        assert_eq "PRF-only marker survives" "$(test -f "$R/var/lib/opgate/sealed/require-prf" && printf present)" "present"
+        assert_eq "machine key stays removed" "$(test ! -e "$R/var/lib/opgate/sealed/machine.key" && printf absent)" "absent"
+        assert_not_contains "irreversible transition never reports rollback" "$out" "restored previous file"
+        if [[ "$confirm" == retry ]]; then
+            assert_exit "retry confirms activation" "$rc" "0"
+            assert_contains "confirmed transition is reported" "$out" "Installed opgate.toml and reloaded opgate."
+            assert_eq "confirmed transition removes staged files" "$(find "$R/var/lib/opgate-build/staged" -mindepth 1)" ""
+        else
+            assert_exit "activation remains unconfirmed" "$rc" "1"
+            assert_eq "unconfirmed transition retains prior file" "$(cat "$R/var/lib/opgate-build/staged/"config.*/prior.toml)" "$original"
+            assert_contains "unconfirmed transition is reported" "$out" "PRF-only activation unconfirmed"
+        fi
+        teardown
+    done
 }
 
 test_restart_reload_need_grant() {
@@ -1004,7 +1084,7 @@ test_systemd_reload_retry() {
 test_shellcheck() {
     if ! command -v shellcheck >/dev/null 2>&1; then echo "note: shellcheck not installed, skipped"; return; fi
     local out rc
-    rc=0; out="$(cd "$REPO" && shellcheck -x "$ADMIN" "$INSTALL" "$DEPLOY/opgate-vault-pass" "$DEPLOY/opgate-deploy-common" 2>&1)" || rc=$?
+    rc=0; out="$(cd "$DEPLOY_REPO" && shellcheck -x "$ADMIN" "$INSTALL" "$DEPLOY/opgate-vault-pass" "$DEPLOY/opgate-deploy-common" 2>&1)" || rc=$?
     assert_exit "shellcheck clean" "$rc" "0"
     [[ $rc -eq 0 ]] || echo "$out"
 }
@@ -1024,6 +1104,8 @@ test_install_head_mismatch
 test_bootstrap_needs_tty
 test_bootstrap_never_from_deploy
 test_config
+test_config_rollback_checks_copy_rename_and_reactivation
+test_config_prf_transition_survives_lost_activation_reply
 test_restart_reload_need_grant
 test_enrolment_local_only
 test_status

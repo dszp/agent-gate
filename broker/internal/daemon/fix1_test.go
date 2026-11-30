@@ -55,7 +55,7 @@ sensitive-token) vault=`+testSensitive+`; item=`+testItem+`; name="Sensitive";;
 esac
 case "$1" in
 vault) printf '[{"id":"%s","name":"%s"}]' "$vault" "$name";;
-item) printf '{"id":"%s","title":"Example item","vault":{"id":"%s"},"fields":[{"id":"password","label":"Password"}]}' "$item" "$vault";;
+item) printf '{"id":"%s","title":"Example item","vault":{"id":"%s"},"fields":[{"id":"password","label":"Password","value":"example-value"}]}' "$item" "$vault";;
 read) printf 'example-value';;
 esac
 `, 0700)
@@ -83,7 +83,7 @@ esac
 	wantWord(t, res, "not_approved")
 	id := res.RequestID
 	sheet := f.page("/api/begin", map[string]any{"approve": []string{id}})
-	if sheet.Code != 200 || !strings.Contains(sheet.Body.String(), "Account example") || !strings.Contains(sheet.Body.String(), testRef) {
+	if sheet.Code != 200 || !strings.Contains(sheet.Body.String(), `"account":"example"`) || !strings.Contains(sheet.Body.String(), testRef) {
 		t.Fatalf("confirmation lacks canonical account and ref: %s", sheet.Body)
 	}
 	f.approve(key, map[string]any{"approve": []string{id}}, nil)
@@ -163,10 +163,11 @@ vault:sensitive-token) printf '[{"id":"%s","name":"Sensitive"}]';;
 item:*) : > %q; /usr/bin/sleep 10;;
 esac
 `, testVault, testSensitive, marker), 0700)
-	p := <-f.request(testRef, 0)
-	wantWord(t, p, "not_approved")
+	if _, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Account: "example", Project: "example", Ref: testRef}); err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
-	f.approveAndArm(p.RequestID)
+	f.arm()
 	if time.Since(start) >= 2*time.Second || !f.b.grants.Armed() {
 		t.Fatal("owner unlock waited for display lookup")
 	}
@@ -232,17 +233,16 @@ esac
 
 func TestBackendMissAndOutageHaveDistinctWords(t *testing.T) {
 	f := newFixture(t)
-	p := <-f.request(testRef, 0)
-	f.approveAndArm(p.RequestID)
+	f.arm()
 	for _, tc := range []struct{ message, word string }{
 		{"item does not have a field password", "not_found"},
 		{"server unavailable", "unavailable"},
 	} {
-		putFile(t, f.b.cfg.OpBin, fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = read ]; then printf '%%s %%s\\nignored\\n' %q \"$OP_SERVICE_ACCOUNT_TOKEN\" >&2; fi\nexit 1\n", tc.message), 0700)
+		putFile(t, f.b.cfg.OpBin, fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\nignored\n' %q \"$OP_SERVICE_ACCOUNT_TOKEN\" >&2\nexit 1\n", tc.message), 0700)
 		res := <-f.request(testRef, 0)
 		wantWord(t, res, tc.word)
-		if !strings.Contains(res.Detail, tc.message) || strings.Contains(res.Detail, "project-token") || strings.Contains(res.Detail, "ignored") {
-			t.Fatalf("expected scrubbed first line: %q", res.Detail)
+		if res.Detail != "could not verify the 1Password reference" {
+			t.Fatalf("unexpected resolution detail: %q", res.Detail)
 		}
 	}
 }

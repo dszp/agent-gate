@@ -49,6 +49,8 @@ POLL_EVERY=3
 APPROVAL_SECONDS=600
 UPLOAD_SECONDS=30
 WORK="" PROMOTION="" REQUEST_ID="" REQUEST_REPLY="" ADMIN_PID="" CONFIG_ROLLBACK=""
+CONFIG_TRANSITION=0 CONFIG_PRF_PRESENT=0 CONFIG_PRF_RETRIED=0
+CONFIG_RELOAD_STARTED=0 CONFIG_RELOAD_RC=71 CONFIG_SHA=""
 ENROL_CREDENTIAL=()
 RESPONSE_FORMAT='^([A-Za-z0-9_-]{1,64}) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$'
 
@@ -139,7 +141,7 @@ private_dir() {
 }
 
 own_root() { # mode path
-    /usr/bin/chmod "$1" "$2"
+    /usr/bin/chmod "$1" "$2" || return
     [[ $TEST -eq 1 ]] || /usr/bin/chown root:root -- "$2"
 }
 
@@ -192,18 +194,18 @@ cleanup() {
     if [[ -n "$REQUEST_ID" ]]; then
         ( timed_admin 3 cancel "$REQUEST_ID" </dev/null ) >/dev/null 2>&1 || true
     fi
+    if [[ -n "$PROMOTION" ]]; then /usr/bin/rm -f -- "$PROMOTION"; fi
     if [[ -n "$CONFIG_ROLLBACK" ]]; then
         if ! (restore_config "$CONFIG_ROLLBACK"); then
-            printf 'opgate-admin: could not restore %s\n' "$CONFIG_ROLLBACK" >&2
-            rc=1
+            printf 'opgate-admin: retained recovery files in %s\n' "$WORK" >&2
+            return 1
         fi
     fi
-    if [[ -n "$PROMOTION" ]]; then /usr/bin/rm -f -- "$PROMOTION"; fi
     if [[ -n "$WORK" ]]; then /usr/bin/rm -rf -- "$WORK"; fi
     return "$rc"
 }
 
-sha256_of() { local s; s="$(/usr/bin/sha256sum <"$1")"; printf '%s' "${s%% *}"; }
+sha256_of() { local s; s="$(/usr/bin/sha256sum <"$1")" || return; printf '%s' "${s%% *}"; }
 
 # Bootstrap confirmation: the owner types yes on a terminal (never stdin). The
 # agent drives the deploy SSH client, so a terminal there proves nothing: a
@@ -390,18 +392,23 @@ run_go() {
 }
 
 promote() { # source target mode [approved SHA-256]
-    local src="$1" dst="$2"
-    trusted_path "$src" file
-    trusted_path "${dst%/*}" dir
-    trusted_path "$dst" file optional
-    PROMOTION="$(/usr/bin/mktemp -- "${dst%/*}/.opgate-new.XXXXXXXX")"
-    /usr/bin/cp -- "$src" "$PROMOTION"
-    own_root "$3" "$PROMOTION"
-    if [[ -n "${4:-}" ]]; then
-        [[ "$(sha256_of "$PROMOTION")" == "$4" ]] || die "copy does not match approval"
+    local src="$1" dst="$2" expected="${4:-}" actual
+    trusted_path "$src" file || return
+    trusted_path "${dst%/*}" dir || return
+    trusted_path "$dst" file optional || return
+    PROMOTION="$(/usr/bin/mktemp -- "${dst%/*}/.opgate-new.XXXXXXXX")" || return
+    if helper /usr/bin/cp -- "$src" "$PROMOTION" && own_root "$3" "$PROMOTION"; then
+        if [[ -n "$expected" ]] &&
+           { ! actual="$(sha256_of "$PROMOTION")" || [[ "$actual" != "$expected" ]]; }; then
+            printf 'opgate-admin: copy does not match approval\n' >&2
+        elif helper /usr/bin/mv -T -- "$PROMOTION" "$dst"; then
+            PROMOTION=""
+            return 0
+        fi
     fi
-    /usr/bin/mv -T -- "$PROMOTION" "$dst"
+    /usr/bin/rm -f -- "$PROMOTION"
     PROMOTION=""
+    return 1
 }
 
 # ---- verbs ------------------------------------------------------------------
@@ -506,25 +513,63 @@ cmd_install() {
     fi
 
     printf '%s\n' "$commit" >"$WORK/installed-commit"
-    promote "$new" "$dst" 0755 "$sha"
-    promote "$WORK/installed-commit" "$B/installed-commit" 0600
+    promote "$new" "$dst" 0755 "$sha" || die "could not install approved binary"
+    promote "$WORK/installed-commit" "$B/installed-commit" 0600 || die "could not write installed commit"
     helper /usr/bin/systemctl restart opgate
     say "Installed $commit ($sha) and restarted opgate."
 }
 
+prf_activation_uncertain() {
+    [[ $CONFIG_RELOAD_STARTED -eq 1 && $CONFIG_PRF_PRESENT -eq 0 ]] &&
+        { [[ -e "$R/var/lib/opgate/sealed/require-prf" ]] ||
+          [[ $CONFIG_TRANSITION -eq 1 && $CONFIG_RELOAD_RC -ne 78 ]]; }
+}
+
+confirm_config_digest() {
+    local applied
+    applied="$(admin reload --kind "$1" --sha256 "$2" </dev/null)" && [[ "$applied" == "$2" ]]
+}
+
 restore_config() {
-    local target="$1"
-    if [[ -f "$WORK/prior.toml" ]]; then
-        promote "$WORK/prior.toml" "$target" 0644 || return
-    else
-        /usr/bin/rm -f -- "$target" || return
+    local target="$1" kind="${1##*/}" digest
+    kind="${kind%.toml}"
+    if prf_activation_uncertain; then
+        # A missing reply can outlive the caller; machine-wrap removal is irreversible.
+        if [[ $CONFIG_PRF_RETRIED -eq 0 ]] && confirm_config_digest "$kind" "$CONFIG_SHA"; then
+            printf 'opgate-admin: confirmed PRF-only activation of %s after retry\n' "$target" >&2
+            return 0
+        fi
+        printf 'opgate-admin: PRF-only activation unconfirmed; kept approved %s on disk\n' "$target" >&2
+        return 1
     fi
-    admin reload </dev/null >/dev/null 2>&1 || true
+    if [[ -f "$WORK/prior.toml" ]]; then
+        digest="$(sha256_of "$WORK/prior.toml")" || return 1
+        if ! promote "$WORK/prior.toml" "$target" 0644 "$digest"; then
+            printf 'opgate-admin: could not restore previous file %s\n' "$target" >&2
+            return 1
+        fi
+        printf 'opgate-admin: restored previous file %s\n' "$target" >&2
+        if ! confirm_config_digest "$kind" "$digest"; then
+            printf 'opgate-admin: daemon reactivation of %s unconfirmed\n' "$target" >&2
+            return 1
+        fi
+    else
+        if ! /usr/bin/rm -f -- "$target"; then
+            printf 'opgate-admin: could not remove %s\n' "$target" >&2
+            return 1
+        fi
+        printf 'opgate-admin: restored prior absence of %s\n' "$target" >&2
+        if ! admin reload </dev/null >/dev/null; then
+            printf 'opgate-admin: daemon reactivation unconfirmed\n' >&2
+            return 1
+        fi
+    fi
+    printf 'opgate-admin: confirmed daemon reactivation\n' >&2
 }
 
 cmd_config() {
     [[ $# -eq 1 && ( "$1" == opgate || "$1" == items ) ]] || deny "usage: config opgate|items (new file on stdin)"
-    local kind="$1" staged diff prior sha target="$CONF/$1.toml" rc=0 applied
+    local kind="$1" staged diff prior sha target="$CONF/$1.toml" rc=0 applied validation
     local -a live=()
     approval_online || true
     check_build_dir
@@ -539,7 +584,7 @@ cmd_config() {
     trusted_path "$CONF" dir
     check_config_file "$target" optional
     if daemon_active; then live=(--live); fi
-    admin validate-config --file "$staged" --kind "$kind" "${live[@]}" </dev/null || die "$kind.toml does not validate"
+    admin validate-config --file "$staged" --kind "$kind" "${live[@]}" </dev/null >/dev/null || die "$kind.toml does not validate"
     prior=/dev/null
     if [[ -f "$target" ]]; then prior="$target"; fi
     /usr/bin/diff -u --label "$kind.toml (installed)" --label "$kind.toml (new)" "$prior" "$staged" >"$diff" || rc=$?
@@ -560,15 +605,21 @@ cmd_config() {
     fi
     if [[ ${#live[@]} -gt 0 ]] || daemon_active; then
         live=(--live)
-        admin validate-config --file "$staged" --kind "$kind" --live </dev/null || die "$kind.toml does not validate"
+        if [[ -e "$R/var/lib/opgate/sealed/require-prf" ]]; then CONFIG_PRF_PRESENT=1; fi
+        validation="$(admin validate-config --file "$staged" --kind "$kind" --live </dev/null)" || die "$kind.toml does not validate"
+        if [[ "$validation" == require-prf-transition ]]; then CONFIG_TRANSITION=1; fi
+        CONFIG_SHA="$sha"
         CONFIG_ROLLBACK="$target"
     fi
-    promote "$staged" "$target" 0644 "$sha"
+    promote "$staged" "$target" 0644 "$sha" || die "could not install approved $kind.toml"
     if [[ ${#live[@]} -gt 0 ]]; then
-        if ! applied="$(admin reload --kind "$kind" --sha256 "$sha" </dev/null)" || [[ "$applied" != "$sha" ]]; then
-            restore_config "$target"
-            CONFIG_ROLLBACK=""
-            die "daemon could not confirm reload of $kind.toml; restored previous file"
+        CONFIG_RELOAD_STARTED=1
+        CONFIG_RELOAD_RC=0
+        applied="$(admin reload --kind "$kind" --sha256 "$sha" </dev/null)" || CONFIG_RELOAD_RC=$?
+        if [[ $CONFIG_RELOAD_RC -ne 0 || "$applied" != "$sha" ]]; then
+            prf_activation_uncertain || die "daemon could not confirm reload of $kind.toml"
+            CONFIG_PRF_RETRIED=1
+            confirm_config_digest "$kind" "$sha" || die "daemon could not confirm reload of $kind.toml"
         fi
         CONFIG_ROLLBACK=""
         say "Installed $kind.toml and reloaded opgate."

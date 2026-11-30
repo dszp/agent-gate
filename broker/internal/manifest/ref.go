@@ -61,6 +61,12 @@ var builtinFields = map[string]bool{
 	"notesPlain": true, "private key": true, "public key": true,
 }
 
+// IsID reports whether a segment has the shape of a 1Password ID.
+func IsID(segment string) bool { return idRe.MatchString(segment) }
+
+// IsFieldID also recognizes the fixed IDs of built-in fields.
+func IsFieldID(segment string) bool { return IsID(segment) || builtinFields[segment] }
+
 // IsIDOnly reports whether the ref names its vault, item and (if present)
 // section by 1Password ID, so a rename cannot redirect it. A field may be an
 // ID or a built-in field name.
@@ -74,7 +80,7 @@ func (r Ref) IsIDOnly() bool {
 	if r.Field == "" {
 		return r.Section == ""
 	}
-	return idRe.MatchString(r.Field) || builtinFields[r.Field]
+	return IsFieldID(r.Field)
 }
 
 // Covers reports whether a grant for r authorises o. An item-level ref covers
@@ -84,14 +90,6 @@ func (r Ref) Covers(o Ref) bool {
 		return r.Vault == o.Vault && r.Item == o.Item
 	}
 	return r == o
-}
-
-// Identity normalizes the optional section for globally identified fields.
-func (r Ref) Identity() Ref {
-	if idRe.MatchString(r.Field) {
-		r.Section = ""
-	}
-	return r
 }
 
 // String returns the canonical op:// text for r. It is the key approvals are

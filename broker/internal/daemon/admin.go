@@ -199,8 +199,12 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 		if len(req.Args) != 1 || !configKind(req.Args[0]) {
 			return adminError(64, "invalid config kind")
 		}
-		if err := b.validateCandidate(req.Args[0], req.Input); err != nil {
+		transition, err := b.validateCandidate(req.Args[0], req.Input)
+		if err != nil {
 			return adminError(78, err.Error())
+		}
+		if transition {
+			return AdminResponse{Out: "require-prf-transition\n"}
 		}
 		return AdminResponse{}
 	case "consume", "approval-status":
@@ -225,13 +229,16 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 		if !ok || len(req.Input) > adminMaxSecret {
 			return adminError(64, "invalid enrollment arguments")
 		}
-		if req.Op != "enroll-code" || len(b.store.Passkeys()) != 0 || req.RequestID != "" {
-			if r := b.redeemAdmin(req.RequestID, req.Token, target, true); r.Code != 0 {
-				b.log(audit.Event{Type: "admin-refused", Result: "refused", Word: "denied", Detail: req.Op})
-				return r
+		return b.enroll(req, func() AdminResponse {
+			if req.Op == "enroll-code" && len(b.store.Passkeys()) == 0 && req.RequestID == "" {
+				return AdminResponse{}
 			}
-		}
-		return b.enroll(req)
+			r := b.redeemAdmin(req.RequestID, req.Token, target, true)
+			if r.Code != 0 {
+				b.log(audit.Event{Type: "admin-refused", Result: "refused", Word: "denied", Detail: req.Op})
+			}
+			return r
+		})
 	default:
 		return adminError(64, "unknown admin operation")
 	}
@@ -277,9 +284,6 @@ func (b *broker) requestAdmin(p approve.Payload) AdminResponse {
 	row, err := b.store.AddPending(store.Pending{ID: id, Kind: store.KindAction, Action: what,
 		Admin: &store.AdminApproval{Payload: raw, TokenHash: a.digest, Expires: a.expires}})
 	if err != nil {
-		if errors.Is(err, store.ErrPendingFull) {
-			return adminError(71, "approval queue is full")
-		}
 		return adminError(70, "could not queue admin approval")
 	}
 	b.admin[id] = a
@@ -410,15 +414,14 @@ func (b *broker) expireAdmin() {
 
 }
 
-func (b *broker) enroll(req AdminRequest) AdminResponse {
-	argCount := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}
-	if len(req.Args) != argCount[req.Op] || len(req.Input) > adminMaxSecret {
-		return adminError(64, "invalid enrollment arguments")
-	}
+func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResponse {
 	out := ""
 	var err error
 	switch req.Op {
 	case "enroll-code":
+		if r := redeem(); r.Code != 0 {
+			return r
+		}
 		code := base64.RawURLEncoding.EncodeToString(randomBytes(16))
 		b.codeHash = sha256.Sum256([]byte(code))
 		b.codeExpiry = time.Now().Add(adminTTL)
@@ -427,6 +430,9 @@ func (b *broker) enroll(req AdminRequest) AdminResponse {
 		input := bytes.TrimSpace(req.Input)
 		if len(input) == 0 || !utf8.Valid(input) {
 			return adminError(64, "invalid Pushover token")
+		}
+		if r := redeem(); r.Code != 0 {
+			return r
 		}
 		err = b.seal.PutAlways("pushover", input)
 	case "enroll-token":
@@ -441,8 +447,11 @@ func (b *broker) enroll(req AdminRequest) AdminResponse {
 		if name == "" || len(input) == 0 || bytes.IndexAny(input, "\x00\r\n") >= 0 {
 			return adminError(64, "invalid account, set or token")
 		}
+		defer b.lockIdle()
 		if err = b.enrollmentKey(); err == nil {
-			defer b.lockIdle()
+			if r := redeem(); r.Code != 0 {
+				return r
+			}
 			err = b.seal.Put(name, input)
 			if err == nil {
 				ctx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
@@ -458,7 +467,17 @@ func (b *broker) enroll(req AdminRequest) AdminResponse {
 			}
 		}
 	case "ssh-import", "ssh-new":
-		out, err = b.enrollSSH(req)
+		out, err = b.enrollSSH(req, func() error {
+			r := redeem()
+			if r.Code != 0 {
+				return enrollmentRefused{r}
+			}
+			return nil
+		})
+		var refused enrollmentRefused
+		if errors.As(err, &refused) {
+			return refused.AdminResponse
+		}
 	}
 	if err != nil {
 		b.log(audit.Event{Type: "admin-operation", Result: "failed", Detail: req.Op})
@@ -468,21 +487,25 @@ func (b *broker) enroll(req AdminRequest) AdminResponse {
 	return AdminResponse{Out: out}
 }
 
+type enrollmentRefused struct{ AdminResponse }
+
+func (e enrollmentRefused) Error() string { return e.Detail }
+
 func configKind(kind string) bool { return kind == "opgate" || kind == "items" }
 
-func (b *broker) validateCandidate(kind string, data []byte) error {
+func (b *broker) validateCandidate(kind string, data []byte) (bool, error) {
 	if len(data) > adminMaxSecret {
-		return errors.New("config candidate is too large")
+		return false, errors.New("config candidate is too large")
 	}
 	cfg, items, err := config.LoadCandidate(b.cfgPath, b.itemsPath, kind, data)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err = b.validateReload(cfg, items, b.checkBin); err != nil {
-		return err
+		return false, err
 	}
 	_, err = b.makePage(cfg, items)
-	return err
+	return cfg.RequirePRF && !b.seal.RequirePRFEnabled(), err
 }
 
 func (b *broker) enrollmentKey() error {

@@ -192,14 +192,23 @@ func checkSegments(segs ...string) error {
 	return nil
 }
 
-func (r Runner) getItem(ctx context.Context, token []byte, item, vault string) (*itemDoc, error) {
+func (r Runner) itemJSON(ctx context.Context, token []byte, item, vault string) ([]byte, error) {
 	if err := checkSegments(item, vault); err != nil {
 		return nil, err
 	}
-	out, err := r.Run(ctx, token, []string{"item", "get", item, "--vault=" + vault, "--format", "json"}, nil)
+	return r.Run(ctx, token, []string{"item", "get", item, "--vault=" + vault, "--format", "json"}, nil)
+}
+
+func (r Runner) getItem(ctx context.Context, token []byte, item, vault string) (*itemDoc, error) {
+	out, err := r.itemJSON(ctx, token, item, vault)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(out)
+	return decodeItem(out)
+}
+
+func decodeItem(out []byte) (*itemDoc, error) {
 	var d itemDoc
 	// The decode error is replaced, not wrapped: it can quote input bytes.
 	if json.Unmarshal(out, &d) != nil {
@@ -211,27 +220,31 @@ func (r Runner) getItem(ctx context.Context, token []byte, item, vault string) (
 // findField picks the single field matching name (by ID or label) and, when
 // section is non-empty, that section (by ID or label). Zero or several
 // matches are errors; several means the ref is ambiguous.
-func (d *itemDoc) findField(section, name string) (id, secID, label string, err error) {
-	type hit struct{ id, sec, label string }
-	var hits []hit
-	for _, f := range d.Fields {
-		if f.ID != name && f.Label != name {
+type fieldMatch struct {
+	id, sec, label string
+	index          int
+}
+
+func (d *itemDoc) findField(section, name string, exactSection, exactField bool) (fieldMatch, error) {
+	var hits []fieldMatch
+	for i, f := range d.Fields {
+		if f.ID != name && (exactField || f.Label != name) {
 			continue
 		}
 		sec := ""
 		if f.Section != nil {
 			sec = f.Section.ID
-			if section != "" && f.Section.ID != section && f.Section.Label != section {
+			if section != "" && f.Section.ID != section && (exactSection || f.Section.Label != section) {
 				continue
 			}
 		} else if section != "" {
 			continue
 		}
-		hits = append(hits, hit{f.ID, sec, f.Label})
+		hits = append(hits, fieldMatch{f.ID, sec, f.Label, i})
 	}
 	// An exact ID match beats label matches on other fields.
 	if len(hits) > 1 {
-		var byID []hit
+		var byID []fieldMatch
 		for _, h := range hits {
 			if h.id == name {
 				byID = append(byID, h)
@@ -243,11 +256,11 @@ func (d *itemDoc) findField(section, name string) (id, secID, label string, err 
 	}
 	switch len(hits) {
 	case 0:
-		return "", "", "", fmt.Errorf("%w: field %q", ErrNotFound, name)
+		return fieldMatch{}, fmt.Errorf("%w: field %q", ErrNotFound, name)
 	case 1:
-		return hits[0].id, hits[0].sec, hits[0].label, nil
+		return hits[0], nil
 	}
-	return "", "", "", fmt.Errorf("%w: field %q (%d matches); use a section or the field ID", ErrAmbiguous, name, len(hits))
+	return fieldMatch{}, fmt.Errorf("%w: field %q (%d matches); use a section or the field ID", ErrAmbiguous, name, len(hits))
 }
 
 // Describe returns display names for an approval page: the vault name, the
@@ -261,10 +274,15 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 		return "", "", "", err
 	}
 	if ref.Field != "" {
-		_, _, field, err = d.findField(ref.Section, ref.Field)
+		var match fieldMatch
+		match, err = d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+		field = match.label
 		if err != nil {
 			return "", "", "", err
 		}
+	}
+	if (manifest.IsID(ref.Vault) && d.Vault.ID != ref.Vault) || (manifest.IsID(ref.Item) && d.ID != ref.Item) {
+		return "", "", "", ErrNotFound
 	}
 	return d.Vault.Name, d.Title, field, nil
 }
@@ -292,12 +310,84 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	if ref.Field == "" {
 		return out, nil
 	}
-	fid, sec, _, err := d.findField(ref.Section, ref.Field)
+	match, err := d.findField(ref.Section, ref.Field, false, false)
 	if err != nil {
 		return "", err
 	}
 	if ref.Section != "" {
-		out += "/" + sec
+		out += "/" + match.sec
 	}
-	return out + "/" + fid, nil
+	return out + "/" + match.id, nil
+}
+
+// Resolve verifies the returned vault and every supplied ID. It retains the
+// actual field section so the approval identifies the precise field.
+func (r Runner) Resolve(ctx context.Context, token []byte, ref manifest.Ref) (manifest.Ref, error) {
+	doc, err := r.getItem(ctx, token, ref.Item, ref.Vault)
+	if err != nil {
+		return manifest.Ref{}, err
+	}
+	if doc.Vault.ID != ref.Vault || (manifest.IsID(ref.Item) && doc.ID != ref.Item) {
+		return manifest.Ref{}, ErrNotFound
+	}
+	target := manifest.Ref{Vault: doc.Vault.ID, Item: doc.ID}
+	if ref.Field != "" {
+		match, err := doc.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+		if err != nil {
+			return manifest.Ref{}, err
+		}
+		target.Section, target.Field = match.sec, match.id
+	}
+	if !target.IsIDOnly() || (ref.Section != "" && target.Section == "") {
+		return manifest.Ref{}, errors.New("op item get: invalid canonical reference")
+	}
+	return target, nil
+}
+
+// ReadVerified extracts the value from the same item response that proves
+// the IDs. op read's name-or-ID resolver could otherwise follow a replacement
+// name after the broker verified the requested IDs.
+func (r Runner) ReadVerified(ctx context.Context, token []byte, target manifest.Ref) ([]byte, error) {
+	if !target.IsIDOnly() || target.Field == "" {
+		return nil, ErrNotFound
+	}
+	out, err := r.itemJSON(ctx, token, target.Item, target.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(out)
+	doc, err := decodeItem(out)
+	if err != nil {
+		return nil, err
+	}
+	if doc.ID != target.Item || doc.Vault.ID != target.Vault {
+		return nil, ErrNotFound
+	}
+	match, err := doc.findField(target.Section, target.Field, true, true)
+	if err != nil {
+		return nil, err
+	}
+	if match.sec != target.Section {
+		return nil, ErrNotFound
+	}
+	var values struct {
+		Fields []struct{ Value json.RawMessage }
+	}
+	err = json.Unmarshal(out, &values)
+	defer func() {
+		for _, field := range values.Fields {
+			clear(field.Value)
+		}
+	}()
+	if err != nil || len(values.Fields) != len(doc.Fields) {
+		return nil, errors.New("op item get: invalid field values")
+	}
+	var value *string
+	if raw := values.Fields[match.index].Value; len(raw) != 0 && json.Unmarshal(raw, &value) != nil {
+		return nil, errors.New("op item get: invalid field value")
+	}
+	if value == nil {
+		return nil, ErrNotFound
+	}
+	return []byte(*value), nil
 }

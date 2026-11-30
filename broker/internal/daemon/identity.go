@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
@@ -63,103 +64,154 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 			b.mu.Unlock()
 			return failure("locked", "not unlocked")
 		}
+		if !b.seal.Unlocked() {
+			b.mu.Unlock()
+			return failure("locked", "unlock to verify the reference")
+		}
 		v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
-		id, key := r.ref.Vault, opcli.TokenKey{}
-		var ok bool
+		id := r.ref.Vault
+		key, ok := v.ByID(id)
 		var err error
-		if key, ok = v.ByID(id); !ok && !r.ref.IsIDOnly() {
+		if !ok && !manifest.IsID(id) {
 			id, key, err = v.ByName(id, req.Account)
 			ok = err == nil
 		}
 		if !ok {
 			b.mu.Unlock()
 			if errors.Is(err, opcli.ErrAmbiguous) {
-				return failure("ambiguous", "select an account or use a vault ID")
+				return refFailure(err)
 			}
-			return failure("not_found", "vault not found")
+			return refFailure(opcli.ErrNotFound)
 		}
-		r.target, r.account = r.ref, key.Account
+		if !r.ref.IsIDOnly() {
+			if b.names.SensitiveVaults[id] || key.Set == "sensitive" {
+				b.mu.Unlock()
+				return failure("name_ref", "use IDs, not names")
+			}
+			if (project != nil && !b.grants.Armed()) || (project == nil && !b.grants.OpenFor(key.Set)) {
+				b.mu.Unlock()
+				return failure("locked", "unlock to verify the reference")
+			}
+		}
+		r.route = key
+		r.tokenName = tokenName(cfg, key)
+		r.account = key.Account
 		if r.ref.IsIDOnly() {
-			b.mu.Unlock()
-			continue
+			r.target = r.ref
+			d := b.decide(req, project, *r, false)
+			if !d.Allow && !d.Pend {
+				b.mu.Unlock()
+				return failure(d.Word, d.Detail)
+			}
 		}
-		if b.names.SensitiveVaults[id] || key.Set == "sensitive" {
-			b.mu.Unlock()
-			return failure("name_ref", "use IDs, not names")
-		}
-		// Only use a token while its normal tier is unlocked. Never let name
-		// resolution turn an open grant in one set into access to another.
-		if (project != nil && !b.grants.Armed()) || (project == nil && !b.grants.OpenFor(key.Set)) {
-			b.mu.Unlock()
-			return failure("locked", "unlock to resolve a named reference")
-		}
-		token, err := b.seal.Get(tokenName(cfg, key))
+		token, err := b.seal.Get(r.tokenName)
 		b.mu.Unlock()
 		if err != nil {
 			return failure("locked", "token unavailable")
 		}
-		r.target.Vault = id
-		target, err := b.runner(cfg).ToIDRef(ctx, token, r.target.String())
+		target := r.ref
+		target.Vault = id
+		r.target, err = b.runner(cfg).Resolve(ctx, token, target)
 		clear(token)
 		if err != nil {
-			return opFailure(err)
-		}
-		r.target, err = manifest.ParseRef(target)
-		if err != nil || !r.target.IsIDOnly() || r.target.Vault != id {
-			return failure("unavailable", "1Password returned an invalid identity")
+			return refFailure(err)
 		}
 	}
 	return rpc.Resp{}
 }
 
-func opFailure(err error) rpc.Resp {
+func opFailureWord(err error) string {
 	switch {
 	case errors.Is(err, opcli.ErrNotFound):
-		return failure("not_found", err.Error())
+		return "not_found"
 	case errors.Is(err, opcli.ErrAmbiguous):
-		return failure("ambiguous", err.Error())
+		return "ambiguous"
 	default:
-		return failure("unavailable", err.Error())
+		return "unavailable"
 	}
 }
 
-// scheduleDisplay starts bounded, best-effort lookups away from approval and
-// unlock. The page can show the full canonical identity without a label.
-func (b *broker) scheduleDisplay(row store.Pending) {
-	ref, err := manifest.ParseRef(row.Ref)
-	if err != nil || row.Account == "" {
-		return
-	}
-	cacheKey := refIdentity(row.Account, row.Ref)
+func opFailure(err error) rpc.Resp {
+	return failure(opFailureWord(err), err.Error())
+}
+
+func refFailure(err error) rpc.Resp {
+	return failure(opFailureWord(err), "could not verify the 1Password reference")
+}
+
+// A queued refresh represents the current persistent backlog. Coalesce wakes
+// while one worker drains it, keeping each account/ref once per sweep.
+func (b *broker) scheduleDisplay(refresh bool) {
+	b.displayRefresh = b.displayRefresh || refresh
 	select {
-	case b.displaySlots <- struct{}{}:
+	case b.displayWake <- struct{}{}:
 	default:
-		return
 	}
-	v := accountVaults{vaults{b.names}, row.Account, b.writeRoutes}
-	key, ok := v.ByID(ref.Vault)
-	if !ok || b.store.HasDisplay(cacheKey) {
-		<-b.displaySlots
-		return
-	}
-	token, err := b.seal.Get(tokenName(b.cfg, key))
-	if err != nil {
-		<-b.displaySlots
-		return
-	}
-	runner := b.runner(b.cfg)
-	go func() {
-		defer func() { <-b.displaySlots }()
-		defer clear(token)
-		ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
-		defer cancel()
-		_, item, field, err := runner.Describe(ctx, token, ref)
-		if err != nil {
+}
+
+func (b *broker) displayWorker() {
+	defer close(b.displayDone)
+	for {
+		select {
+		case <-b.ctx.Done():
 			return
+		case <-b.displayWake:
+			b.mu.Lock()
+			refresh := b.displayRefresh
+			b.displayRefresh = false
+			b.mu.Unlock()
+			targets := b.store.DisplayTargets()
+			labels := make(map[string]string, len(targets))
+			cached := b.store.DisplayNames()
+			for key, target := range targets {
+				if b.ctx.Err() != nil {
+					return
+				}
+				if !refresh && cached[key] != "" {
+					continue
+				}
+				if label := b.lookupDisplay(target); label != "" {
+					labels[key] = label
+				}
+			}
+			if b.ctx.Err() != nil {
+				return
+			}
+			if err := b.store.RefreshDisplays(targets, labels); err != nil && b.ctx.Err() == nil {
+				b.mu.Lock()
+				b.log(audit.Event{Type: "display-refresh", Result: "failed"})
+				b.mu.Unlock()
+			}
 		}
-		if field != "" {
-			item += " / " + field
-		}
-		b.store.SetDisplay(cacheKey, item)
-	}()
+	}
+}
+
+func (b *broker) lookupDisplay(target store.Approval) string {
+	ref, err := manifest.ParseRef(target.Ref)
+	if err != nil || !ref.IsIDOnly() {
+		return ""
+	}
+	b.mu.Lock()
+	v := accountVaults{vaults{b.names}, target.Account, b.writeRoutes}
+	key, ok := v.ByID(ref.Vault)
+	cfg := b.cfg
+	var token []byte
+	if ok && b.ctx.Err() == nil {
+		token, _ = b.seal.Get(tokenName(cfg, key))
+	}
+	b.mu.Unlock()
+	if len(token) == 0 {
+		return ""
+	}
+	defer clear(token)
+	ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
+	defer cancel()
+	_, item, field, err := b.runner(cfg).Describe(ctx, token, ref)
+	if err != nil {
+		return ""
+	}
+	if field != "" {
+		item += " / " + field
+	}
+	return item
 }
