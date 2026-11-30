@@ -100,7 +100,7 @@ Run every `opgate-admin` command below as root on a terminal. Each enrolment com
 4. Start opgate: `systemctl start opgate`. It creates a new data key and a new `machine-always.key`.
 5. In 1Password, revoke the old service-account tokens and issue new ones. Enrol each with `opgate-admin enroll-token <account> <set>`, for example `opgate-admin enroll-token example-account shared`. The command asks for the token without echoing it; you can also pipe it in on stdin. Repeat for every account and set in `opgate.toml`, in any order.
 
-   Each enrolment that prints `token saved` has stored its token, even if more lines follow. Until every sensitive-set token is enrolled, the output and `opgate-admin status` list lines such as `pending: token for set example-account/sensitive not enrolled`. That is work still to do, not a failure: don't repeat the enrolment that printed it. Enrol the sets those lines name, then run `opgate-admin status` and confirm no `pending:` lines remain. A `pending: vault discovery ... failed` line also means the token was saved; discovery runs again at the next unlock.
+   Each enrolment that prints `token saved` has stored its token, even if more lines follow. Until every configured token is enrolled, the enrolment output may include lines that start with `pending:`, such as `pending: token for set example-account/project not enrolled`. `opgate-admin status` returns the same messages in a JSON `pending` array, which is omitted when nothing is pending. These lines are work still to do, not a failure: don't repeat an enrolment that printed `token saved`. Enrol every configured token, then run `opgate-admin status` and confirm that no `pending` entries remain. A `pending: vault discovery ... failed` entry also means the token was saved; discovery runs again at the next unlock.
 6. In Pushover, replace opgate's application token so the copy in the backup stops working. Enrol the new one with `opgate-admin enroll-pushover`, which reads the token the same way. Until you do, opgate sends no notifications.
 7. Replace the SSH keys:
    - For each SSH group whose key opgate seals, run `opgate-admin ssh-new <group>`. Install the new public key on every destination host, then remove the old public key from each host's `authorized_keys`. Until you remove it, the old private key in the backup still logs in.
@@ -110,7 +110,7 @@ Run every `opgate-admin` command below as root on a terminal. Each enrolment com
    - Every registered passkey shows `PRF wrap: proven`. opgate refuses `require_prf` otherwise.
    - The proven unlocks together include one from an iPhone or iPad and one from a Mac. One passkey used on both is enough; each passkey does not need both.
 
-   As a cross-check, the audit log, `/var/log/opgate/audit.jsonl`, has a `prf-wrap-add` entry with each passkey's ID when its wrap is created. Look only at entries newer than step 4, because the log survives the reset.
+   As a cross-check, the audit log, `/var/log/opgate/audit.jsonl`, has a `prf-wrap-add` entry with a passkey's ID each time that passkey gets a new wrap, including passkeys kept from before the reset. Each kept passkey should have an entry newer than step 4; older entries don't count, because the log survives the reset.
 10. While a PRF unlock is still active, copy `/etc/opgate/opgate.toml`, set `require_prf = true` in the copy, and apply the complete file with `opgate-admin config opgate < /root/opgate.toml`. Approve the change on the page.
 
 ### How `1p` changes when opgate runs
