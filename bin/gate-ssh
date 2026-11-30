@@ -11,10 +11,9 @@ gate_conf_load; gate_load_gates
 # opgate's per-group agent lists the key even while the group is locked and
 # refuses to sign instead, so there is no LOCKED pre-check here: a refusal shows
 # up as ssh exiting 255, and the hint below says where to unlock.
-group="$GATE_SSH_OPGATE_GROUP"
-if [[ -n "$group" && ! "$group" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]]; then
-    printf 'gate-ssh: ignoring GATE_SSH_OPGATE_GROUP=%q (not a valid group name); using the old gate\n' "$group" >&2
-    group=""
+group="$(gate_ssh_opgate_group)" || group=""
+if [[ -n "$GATE_SSH_OPGATE_GROUP" && -z "$group" ]]; then
+    printf 'gate-ssh: ignoring GATE_SSH_OPGATE_GROUP=%q (not a valid group name); using the old gate\n' "$GATE_SSH_OPGATE_GROUP" >&2
 fi
 if [[ -n "$group" ]]; then
     if osock="$(gate_opgate_ssh_sock "$group")"; then

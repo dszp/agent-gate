@@ -206,8 +206,12 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	switch req.Op {
 	case "status":
 		s := b.grants.Snapshot()
+		kinds := map[string]string{}
+		for name := range s.Items {
+			kinds[name] = b.items.Items[name].Kind
+		}
 		b.mu.Unlock()
-		return rpc.Resp{OK: true, Status: &s}, nil
+		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds}, nil
 	case "lock":
 		if len(req.Args) > 1 {
 			b.mu.Unlock()

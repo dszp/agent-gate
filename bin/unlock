@@ -37,6 +37,12 @@ cmd_status() {
     for g in "${GATE_NAMES[@]}"; do
         case "$(gate_kind "$g")" in
             agent)
+                # gate-ssh routes the ssh gate to an opgate SSH group when one
+                # is configured and its socket is usable; the old agent is unused.
+                local group
+                if [[ "$g" == ssh ]] && group="$(gate_ssh_opgate_group)" && gate_opgate_ssh_sock "$group" >/dev/null; then
+                    printf '%-9s %-9s %s\n' "$g" OPGATE "$(gate_opgate_ssh_detail "$group")"; continue
+                fi
                 if agent_status "$g"; then printf '%-9s %-9s %s\n' "$g" UNLOCKED "key loaded (agent owns expiry)"
                 else                       printf '%-9s %-9s %s\n' "$g" LOCKED   "unlock $g [timeout]"; fi ;;
             secret)

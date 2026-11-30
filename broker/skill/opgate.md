@@ -20,7 +20,8 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 | `opgate run [--env-file f]... -- <cmd> [args]` | Runs the command with each `NAME=op://...` line set to its secret value. Other `NAME=value` lines are set as written. |
 | `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
 | `opgate ref-id <ref>` | Prints the ID-only form of a ref. Needs open access. |
-| `opgate whoami`, `opgate status` | Shows the service account, or what is unlocked and for how long. |
+| `opgate whoami` | Shows the service account. |
+| `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). `--json` prints the raw status. |
 | `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
 
 Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.

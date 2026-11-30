@@ -195,7 +195,24 @@ func (s *session) dispatch(args []string) error {
 		req.Args = pos
 		return s.simple(req, o, false, s.printOut)
 
-	case "whoami", "status", "check", "vault-pass":
+	case "status":
+		asJSON := fs.Bool("json", false, "")
+		pos, err := parse(fs, rest)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 0 {
+			return fail("unsupported", "usage: opgate status [--json]")
+		}
+		return s.simple(req, o, false, func(r rpc.Resp) error {
+			if *asJSON || r.Status == nil {
+				return s.printOut(r)
+			}
+			_, err := io.WriteString(s.Stdout, FormatStatus(*r.Status, r.ItemKinds, time.Now()))
+			return err
+		})
+
+	case "whoami", "check", "vault-pass":
 		pos, err := parse(fs, rest)
 		if err != nil {
 			return err

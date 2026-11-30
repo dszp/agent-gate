@@ -609,6 +609,29 @@ test_gate_ssh_opgate_group() {
     teardown
 }
 
+# unlock status: with GATE_SSH_OPGATE_GROUP routing ssh to opgate, the ssh row
+# names the group and its state from plain `opgate status`, not the old agent.
+test_unlock_status_opgate_ssh_row() {
+    _opgate_ssh_setup grp1
+    unlock() { bash "$REPO/bin/unlock" "$@"; }
+    out="$(unlock status 2>&1)"
+    assert_contains "status ssh row: no opgate, old agent" "$out" "ssh       LOCKED    unlock ssh [timeout]"
+    _with_opgate; _bind_sock "$OPGATE_TEST_DIR/ssh-grp1.sock"
+    : > "$XDG_RUNTIME_DIR/stub.log"
+    out="$(unlock status 2>&1)"
+    assert_contains "status ssh row: routing only without a client" "$out" "ssh       OPGATE    grp1"
+    printf '#!/bin/sh\nprintf "Daily arm: off\\nOpen access: off\\nItems: off\\nSSH groups: grp10 until 09:00, grp1 until 15:20\\n"\n' > "$OPGATE_TEST_CLIENT"
+    chmod +x "$OPGATE_TEST_CLIENT"
+    out="$(unlock status 2>&1)"
+    assert_contains "status ssh row: unlocked" "$out" "ssh       OPGATE    grp1 unlocked until 15:20"
+    printf '#!/bin/sh\nprintf "Daily arm: off\\nOpen access: off\\nItems: off\\nSSH groups: grp10 until 09:00\\n"\n' > "$OPGATE_TEST_CLIENT"
+    out="$(unlock status 2>&1)"
+    assert_contains "status ssh row: locked" "$out" "ssh       OPGATE    grp1 locked"
+    assert_not_contains "status ssh row: old agent not consulted" "$(stub_log)" "ssh-add"
+    rm -f "$OPGATE_TEST_CLIENT"
+    teardown
+}
+
 test_gate_ssh_opgate_group_unusable() {
     _opgate_ssh_setup grp1
     local gs="$OPGATE_TEST_DIR/ssh-grp1.sock" lockmsg="LOCKED — no key loaded. Ask Alice to run: unlock ssh [timeout]"
@@ -693,5 +716,6 @@ test_dispatcher_status_rows; test_dispatcher_bare_never_unlocks; test_dispatcher
 test_dispatcher_opgate_sa_gate; test_dispatcher_opgate_unreachable_falls_back
 test_opgate_page_url; test_opgate_messages_carry_page_url
 test_gate_ssh_opgate_group; test_gate_ssh_opgate_group_unusable; test_gate_ssh_opgate_group_invalid
+test_unlock_status_opgate_ssh_row
 test_install_seeds_and_never_overwrites
 report

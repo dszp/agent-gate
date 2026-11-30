@@ -164,6 +164,36 @@ gate_opgate_ssh_sock() { # <group> -> socket path; rc 0 usable | 1 not
     _gate_opgate_ok "$_GATE_OPGATE_DIR/opgate.sock" "$_GATE_OPGATE_OWNER" \
         && _gate_opgate_ok "$sock" "$_GATE_OPGATE_OWNER"
 }
+# The SSH group gate-ssh routes to, when GATE_SSH_OPGATE_GROUP is a valid
+# group name; rc 1 (nothing printed) otherwise.
+gate_ssh_opgate_group() {
+    local group="${GATE_SSH_OPGATE_GROUP:-}"
+    [[ -n "$group" && "$group" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || return 1
+    printf '%s' "$group"
+}
+# One status detail for an opgate SSH group: "<group> unlocked until HH:MM",
+# "<group> locked", or just "<group>" when the client cannot answer. It
+# reads the "SSH groups:" line of plain `opgate status`; group names hold no
+# spaces or commas, so a match on "<group> until" is exact.
+gate_opgate_ssh_detail() { # <group>
+    local line out entry
+    local -a entries
+    gate_opgate_classify
+    if [[ -x "$GATE_OPGATE_CLIENT" ]] \
+        && out="$(OPGATE_SOCKET="$GATE_OPGATE_SOCK" timeout 5 "$GATE_OPGATE_CLIENT" status 2>/dev/null </dev/null)"; then
+        while IFS= read -r line; do
+            [[ "$line" == "SSH groups: "* ]] || continue
+            line="${line#SSH groups: }"
+            IFS=',' read -ra entries <<<"$line"
+            for entry in "${entries[@]}"; do
+                entry="${entry# }"
+                if [[ "$entry" == "$1 until "* ]]; then printf '%s unlocked %s' "$1" "${entry#"$1" }"; return 0; fi
+            done
+            printf '%s locked' "$1"; return 0
+        done <<<"$out"
+    fi
+    printf '%s' "$1"
+}
 gate_opgate_warn() { # one stderr line before falling back to the old gate
     gate_opgate_classify
     [[ "$GATE_OPGATE" == unreachable ]] || return 0

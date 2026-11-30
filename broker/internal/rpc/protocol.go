@@ -50,7 +50,8 @@ type Resp struct {
 	Out          []byte
 	Values       map[string]string
 	Status       *grants.Status
-	RequestID    string // set when a request was queued (only when Wait was 0)
+	ItemKinds    map[string]string // status: config kind of each item in Status.Items
+	RequestID    string            // set when a request was queued (only when Wait was 0)
 }
 
 var exitCodes = map[string]int{
