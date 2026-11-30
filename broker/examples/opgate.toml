@@ -10,6 +10,10 @@ require_id_refs = true
 require_prf = false
 wait_max = "10m"
 
+# How long the approval page shows a changed approval (a request pushed in, a
+# new summary) before Approve or Return can sign it. From "1s" to "5s".
+# approve_settle = "2s"
+
 # Stable tailnet node IDs allowed to load the approval page.
 allowed_nodes = ["<node-id>"]
 

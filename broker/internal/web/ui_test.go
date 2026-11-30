@@ -193,3 +193,14 @@ func TestStaticIDsResolve(t *testing.T) {
 		}
 	}
 }
+
+func TestStateCarriesApproveSettle(t *testing.T) {
+	e := newEnvWith(t, func(d *Deps) { d.Config.ApproveSettle = 3500 * time.Millisecond })
+	var s struct {
+		ApproveSettleMs int64 `json:"approveSettleMs"`
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &s)
+	if s.ApproveSettleMs != 3500 {
+		t.Fatalf("approveSettleMs %d", s.ApproveSettleMs)
+	}
+}

@@ -117,7 +117,11 @@ function syncPending() {
   const live = new Set(approvable().map((p) => p.id));
   for (const id of sel.approve) if (!live.has(id)) sel.approve.delete(id);
   for (const id of unticked) if (!live.has(id)) unticked.delete(id);
-  for (const id of live) if (!unticked.has(id)) sel.approve.add(id);
+  for (const id of live) {
+    if (unticked.has(id) || sel.approve.has(id)) continue;
+    sel.approve.add(id);
+    pushedIn = true;
+  }
 }
 
 function tick(id, on) {
@@ -379,6 +383,38 @@ let barAction = null;      // { begin, okText }: a one-off approval (revoke, pas
 let barShownKey = '';
 let passkeyOperations = 0;
 
+// Settle guard: a payload must have been on screen for settleMs() before
+// Approve or Return can sign it. Lines added to what the bar showed (a
+// request pushed in, or a replaced summary) are marked new and restart the
+// wait; removing lines (unticks) does not.
+// approve_settle in opgate.toml (1-5 s); 2 s until the state has loaded.
+const settleMs = () => S?.approveSettleMs || 2000;
+let pushedIn = false;          // syncPending ticked a request that just arrived
+let shownLineKeys = new Set(); // lines of the payload last shown in the bar
+let newLineKeys = new Set();
+let shownSince = 0;
+let settleTimer = null;
+let settleNote = '';
+
+const lineKey = (l) => JSON.stringify([l.kind, l.sensitive, l.project, l.ref, l.account, l.operation, l.credential, l.spki, l.admin]);
+const settled = () => Date.now() - shownSince >= settleMs();
+
+// noteShown records what the bar now shows and reports whether lines were added.
+function noteShown(lines) {
+  const keys = lines.map(lineKey);
+  const added = keys.filter((k) => !shownLineKeys.has(k));
+  const first = shownLineKeys.size === 0;
+  shownLineKeys = new Set(keys);
+  if (!added.length) return false;
+  newLineKeys = first ? new Set() : new Set(added);
+  settleNote = !first && pushedIn ? 'New request added — review before approving.' : '';
+  pushedIn = false;
+  shownSince = Date.now();
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(renderBar, settleMs() + 50);
+  return !first;
+}
+
 function discardPrepared() {
   prepared = null;
   preparing?.abort();
@@ -455,7 +491,7 @@ function adminFields(a) {
 }
 
 // Lines arrive sorted sensitive first; group consecutive lines by kind.
-function renderSummary(list, summary) {
+function renderSummary(list, summary, isNew = () => false) {
   let ul = null, key = '';
   for (const l of summary) {
     const k = (l.sensitive ? 'Sensitive: ' : '') + l.kind;
@@ -465,6 +501,7 @@ function renderSummary(list, summary) {
       list.append(el('div', { class: l.sensitive ? 'group-sensitive' : '' }, el('h3', {}, k), ul));
     }
     ul.append(el('li', {},
+      isNew(l) && el('span', { class: 'badge' }, 'New'),
       field('div', 'title', l.project),
       l.account && el('div', {}, 'Account ', field('code', 'account', l.account)),
       l.operation && el('div', {}, 'Operation ', field('code', 'operation', l.operation)),
@@ -485,7 +522,7 @@ function renderBar() {
   const ticked = approvable().filter((p) => sel.approve.has(p.id)).length;
   const selected = selectionKey() !== '{}';
   bar.hidden = !barAction && !selected;
-  if (bar.hidden) { barShownKey = ''; return; }
+  if (bar.hidden) { barShownKey = ''; shownLineKeys = new Set(); newLineKeys = new Set(); return; }
 
   const list = $('bar-list');
   list.replaceChildren();
@@ -493,21 +530,24 @@ function renderBar() {
   details.hidden = !shown;
   if (shown) {
     const lines = shown.begin.summary;
-    renderSummary(list, lines);
+    const added = noteShown(lines);
+    renderSummary(list, lines, (l) => newLineKeys.has(lineKey(l)));
     const sensitive = lines.some((l) => l.sensitive || l.admin);
     $('bar-count').textContent = `${lines.length} ${lines.length === 1 ? 'item' : 'items'} to approve` + (sensitive ? ' · includes sensitive' : '');
     // Open by default when anything sensitive is in it; keep the owner's
     // choice while the same approval is shown.
     if (shown.key !== barShownKey) details.open = sensitive;
+    if (added) details.open = true;
     barShownKey = shown.key;
   } else {
     barShownKey = '';
   }
-  const msg = barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : '');
+  const waiting = shown && !settled();
+  const msg = (waiting && settleNote) || (barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : ''));
   $('bar-msg').hidden = !msg;
   $('bar-msg').textContent = show(msg);
   const approve = $('approve');
-  approve.disabled = !shown || passkeyOperations > 0;
+  approve.disabled = !shown || passkeyOperations > 0 || waiting;
   approve.textContent = shown ? `Approve (${shown.begin.summary.length})` : 'Approve';
   const denyBtn = $('bar-deny');
   denyBtn.hidden = !!barAction || ticked === 0;
@@ -528,7 +568,7 @@ function passkeyOptions(b) {
 // starts before anything is awaited.
 function approveNow() {
   const shown = shownApproval();
-  if (!shown || passkeyOperations) return;
+  if (!shown || passkeyOperations || !settled()) return;
   const action = barAction;
   barAction = null;
   passkeyOperations++;

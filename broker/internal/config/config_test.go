@@ -77,6 +77,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"MaxWaiters", cfg.MaxWaiters, 3},
 		{"NotifyMax", cfg.NotifyMax, 10},
 		{"NotifyWindow", cfg.NotifyWindow, 10 * m},
+		{"ApproveSettle", cfg.ApproveSettle, 2 * time.Second},
 		{"ReasonMax", cfg.ReasonMax, 300},
 		{"arm tier", cfg.Tiers["arm"], Tier{10 * h, 24 * h}},
 		{"open tier", cfg.Tiers["open"], Tier{2 * h, 12 * h}},
@@ -113,7 +114,7 @@ max = "2h"
 	want := Config{
 		OpBin: "/usr/bin/op", RequireIDRefs: false, RequirePRF: true,
 		WaitMax: 3 * m, DenyCooldown: 3 * m, MaxWaiters: 1, NotifyMax: 4,
-		NotifyWindow: h, ReasonMax: 100, BuildSource: "/usr/local/src/opgate",
+		NotifyWindow: h, ApproveSettle: 2 * time.Second, ReasonMax: 100, BuildSource: "/usr/local/src/opgate",
 		AllowedNodes: []string{"n1", "n2"},
 		Tiers: map[string]Tier{
 			"arm":  {h, 2 * h},

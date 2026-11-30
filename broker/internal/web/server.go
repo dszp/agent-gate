@@ -858,15 +858,18 @@ type passkeyView struct {
 }
 
 type stateView struct {
-	RPID       string          `json:"rpId"`
-	Enroll     bool            `json:"enroll"`
-	RequirePRF bool            `json:"requirePrf"`
-	PRF        map[string]bool `json:"prfEvidence"`
-	Status     statusView      `json:"status"`
-	Pending    []pendingView   `json:"pending"`
-	Unlock     unlockView      `json:"unlock"`
-	Approved   []projectView   `json:"approved"`
-	Activity   []eventView     `json:"activity"`
+	RPID       string `json:"rpId"`
+	Enroll     bool   `json:"enroll"`
+	RequirePRF bool   `json:"requirePrf"`
+	// ApproveSettleMs is how long a changed approval stays on screen before
+	// the page lets Approve or Return sign it (approve_settle).
+	ApproveSettleMs int64           `json:"approveSettleMs"`
+	PRF             map[string]bool `json:"prfEvidence"`
+	Status          statusView      `json:"status"`
+	Pending         []pendingView   `json:"pending"`
+	Unlock          unlockView      `json:"unlock"`
+	Approved        []projectView   `json:"approved"`
+	Activity        []eventView     `json:"activity"`
 	// ActivityCount is the number of decisions in the activity window;
 	// Activity lists at most activityMax of them.
 	ActivityCount int           `json:"activityCount"`
@@ -912,6 +915,10 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			Open:  tierView{fmtDur(tiers["open"].Max), chips(tiers["open"].Default, tiers["open"].Max)},
 			Items: []itemView{}, Presets: []presetView{},
 		},
+	}
+	v.ApproveSettleMs = (2 * time.Second).Milliseconds()
+	if d := s.d.Config.ApproveSettle; d > 0 {
+		v.ApproveSettleMs = d.Milliseconds()
 	}
 	ev := s.d.Store.PRFEvidence()
 	v.PRF = map[string]bool{"ios": ev.IOS, "macos": ev.MacOS}

@@ -31,9 +31,12 @@ type Config struct {
 	AllowedNodes                                             []string
 	RequireIDRefs, RequirePRF                                bool
 	WaitMax, DenyCooldown, NotifyWindow                      time.Duration
-	MaxWaiters, NotifyMax, ReasonMax                         int
-	Tiers                                                    map[string]Tier
-	Accounts                                                 []Account
+	// ApproveSettle is how long the page shows a changed approval before
+	// Approve or Return can sign it.
+	ApproveSettle                    time.Duration
+	MaxWaiters, NotifyMax, ReasonMax int
+	Tiers                            map[string]Tier
+	Accounts                         []Account
 }
 
 type Item struct {
@@ -67,6 +70,7 @@ type rawConfig struct {
 	WaitMax       string             `toml:"wait_max"`
 	DenyCooldown  string             `toml:"deny_cooldown"`
 	NotifyWindow  string             `toml:"notify_window"`
+	ApproveSettle string             `toml:"approve_settle"`
 	MaxWaiters    *int               `toml:"max_waiters"`
 	NotifyMax     *int               `toml:"notify_max"`
 	ReasonMax     *int               `toml:"reason_max"`
@@ -244,6 +248,14 @@ func loadConfig(path string, snapshot ...[]byte) (*Config, error) {
 	}
 	if c.NotifyWindow, err = durOr("notify_window", r.NotifyWindow, 10*time.Minute); err != nil {
 		return nil, err
+	}
+	c.ApproveSettle = 2 * time.Second
+	if r.ApproveSettle != "" {
+		// Seconds, unlike the other durations: Go syntax such as "2s" or "1500ms".
+		if c.ApproveSettle, err = time.ParseDuration(r.ApproveSettle); err != nil || !strings.HasSuffix(r.ApproveSettle, "s") ||
+			c.ApproveSettle < time.Second || c.ApproveSettle > 5*time.Second {
+			return nil, fmt.Errorf("approve_settle must be a duration from 1s to 5s, such as \"2s\"")
+		}
 	}
 	seenOrigins := map[string]bool{}
 	for _, o := range r.Origin {
