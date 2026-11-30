@@ -90,6 +90,21 @@ There are two kinds of approval:
 - **Project refs.** The owner approves each ref once for the project. After that it is served whenever the owner's daily arm is on. A new ref queues for approval the first time you ask for it.
 - **Sensitive items.** The owner unlocks each item separately, and only for the projects the item lists. Some items need an approval for every use; ask for those with `--once`.
 
+A manifest puts its whole directory tree into project mode: `read`, `inject`, `run` and `check` run below it serve only manifest refs, even while open access is on. Item and document commands still use open access.
+
+## Suggest moving a settled project to the project vault
+
+When a project reads secrets from a `shared` vault under open access and has settled into regular re-runs (deploys, scheduled jobs, a playbook run every week), suggest once to the owner, in one line, that its secrets move to the account's `project` vault with a manifest. Its runs then need only the daily arm instead of open access.
+
+If the owner agrees:
+
+1. While open access covers the `project` set, create each item in the account's `project` vault with `opgate item create --vault <project vault> --set project ...`. Copy each value without printing it. If the project already has a manifest, read the old values from outside its directory tree, because project mode serves only manifest refs.
+2. Get each new ref's ID form with `opgate ref-id 'op://<vault>/<item>/<field>'`. Write `.agents/vault.json` with those refs, and switch the project's files to them.
+3. Run the project once with `OPGATE_REASON` set. Each new ref is refused as `not_approved: queued as request <id>`. Give the owner the request IDs.
+4. After the owner approves, the owner deletes the old copies in the `shared` vault. Don't delete them yourself.
+
+Don't suggest this for one-off or still-changing work. If the owner declines, don't suggest it again for that project.
+
 ## When to wait
 
 Use `--wait` only when the owner is in this session with you and has said they will approve. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients can wait at once. Waiting may also send the owner a notification, subject to their settings and rate limits.
