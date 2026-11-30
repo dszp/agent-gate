@@ -78,7 +78,7 @@ func (l Limits) withDefaults() Limits {
 // ctx is cancelled when the client disconnects, when Serve's ctx ends, or at
 // Wait+25s.
 type Handler interface {
-	Handle(ctx context.Context, caller audit.Caller, req Req, manifest *os.File) (Resp, func(delivered bool))
+	Handle(ctx context.Context, caller audit.Caller, req Req, manifest *os.File) (Resp, func(mayHaveDelivered bool))
 }
 
 // Serve accepts connections on l until ctx is cancelled, handling each in its
@@ -337,13 +337,14 @@ func readLine(br *bufio.Reader) ([]byte, error) {
 	}
 }
 
-// reply writes one response line and reports whether the write succeeded.
+// reply reports whether any response bytes may have reached the client.
+// A short write can expose part of a secret, so it settles as spent.
 func reply(c *net.UnixConn, r Resp) bool {
 	b, err := json.Marshal(r)
 	if err != nil {
 		b = []byte(`{"OK":false,"Word":"internal","Detail":"cannot encode response"}`)
 	}
 	c.SetWriteDeadline(time.Now().Add(writeTimeout))
-	_, err = c.Write(append(b, '\n'))
-	return err == nil
+	n, writeErr := c.Write(append(b, '\n'))
+	return err == nil && (writeErr == nil || n > 0)
 }

@@ -48,7 +48,8 @@ MAX_STDIN=65536
 POLL_EVERY=3
 APPROVAL_SECONDS=600
 UPLOAD_SECONDS=30
-WORK="" PROMOTION="" REQUEST_ID="" REQUEST_REPLY="" ADMIN_PID=""
+WORK="" PROMOTION="" REQUEST_ID="" REQUEST_REPLY="" ADMIN_PID="" CONFIG_ROLLBACK=""
+ENROL_CREDENTIAL=()
 RESPONSE_FORMAT='^([A-Za-z0-9_-]{1,64}) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$'
 
 [[ $# -ge 1 ]] || deny "usage: opgate-admin status|install|config|restart|reload|enroll-code|enroll-token|enroll-pushover|ssh-import|ssh-new|--ssh"
@@ -191,6 +192,12 @@ cleanup() {
     if [[ -n "$REQUEST_ID" ]]; then
         ( timed_admin 3 cancel "$REQUEST_ID" </dev/null ) >/dev/null 2>&1 || true
     fi
+    if [[ -n "$CONFIG_ROLLBACK" ]]; then
+        if ! (restore_config "$CONFIG_ROLLBACK"); then
+            printf 'opgate-admin: could not restore %s\n' "$CONFIG_ROLLBACK" >&2
+            rc=1
+        fi
+    fi
     if [[ -n "$PROMOTION" ]]; then /usr/bin/rm -f -- "$PROMOTION"; fi
     if [[ -n "$WORK" ]]; then /usr/bin/rm -rf -- "$WORK"; fi
     return "$rc"
@@ -218,21 +225,21 @@ monotonic_clock() {
 }
 
 await_grant() { # deadline in centiseconds, token file
-    local deadline="$1" token_file="$2" left budget rc
+    local deadline="$1" token_file="$2" operation="$3" left budget rc
     while :; do
         monotonic_clock
         left=$((deadline - CLOCK))
         (( left > 0 )) || break
         printf -v budget '%d.%02d' "$((left / 100))" "$((left % 100))"
         rc=0
-        check_admin consume
-        "$TIMEOUT" --signal=KILL "$budget" "$OPGATE" admin consume "$REQUEST_ID" --token-file "$token_file" \
+        check_admin "$operation"
+        "$TIMEOUT" --signal=KILL "$budget" "$OPGATE" admin "$operation" "$REQUEST_ID" --token-file "$token_file" \
             </dev/null >/dev/null 2>&1 &
         ADMIN_PID=$!
         wait "$ADMIN_PID" || rc=$?
         ADMIN_PID=""
         case "$rc" in
-            0) REQUEST_ID=""; return 0;;
+            0) return 0;;
             77) ;;
             124|137) break;;
             *) printf 'opgate-admin: request %s failed (exit %s)\n' "$REQUEST_ID" "$rc" >&2; exit "$rc";;
@@ -248,8 +255,8 @@ await_grant() { # deadline in centiseconds, token file
     exit 77
 }
 
-request_grant() { # allow-not-required (0|1), request arguments
-    local allow_skip="$1" reply token token_file deadline rc=0; shift
+request_grant() { # allow-not-required, poll operation, request arguments
+    local allow_skip="$1" poll="$2" reply token token_file deadline rc=0; shift 2
     check_build_dir
     if [[ -z "$WORK" ]]; then WORK="$(/usr/bin/mktemp -d -- "$B/request.XXXXXXXX")"; fi
     REQUEST_REPLY="$(/usr/bin/mktemp -- "$WORK/reply.XXXXXXXX")"
@@ -281,15 +288,18 @@ request_grant() { # allow-not-required (0|1), request arguments
     printf '%s\n' "$token" >"$token_file"
     unset token
     say "Request $REQUEST_ID: approve on the opgate page."
-    await_grant "$deadline" "$token_file"
-    /usr/bin/rm -f -- "$token_file"
+    await_grant "$deadline" "$token_file" "$poll"
+    if [[ "$poll" == consume ]]; then
+        REQUEST_ID=""
+        /usr/bin/rm -f -- "$token_file"
+    else
+        ENROL_CREDENTIAL=(--request "$REQUEST_ID" --token-file "$token_file")
+    fi
 }
 
 # The daemon independently limits not-required to enrolment of the first passkey.
 admin_grant() {
-    local allow_skip=0
-    if [[ "$1" == enroll-code ]]; then allow_skip=1; fi
-    request_grant "$allow_skip" admin --op "$1"
+    request_grant 0 consume admin --op "$1"
 }
 
 need_terminal_owner() {
@@ -483,7 +493,7 @@ cmd_install() {
     sha="$(sha256_of "$new")"
 
     if approval_online; then
-        request_grant 0 install --commit "$commit" --subject-file "$WORK/subject" \
+        request_grant 0 consume install --commit "$commit" --subject-file "$WORK/subject" \
             --diffstat-file "$WORK/diffstat" --sha256 "$sha"
     else
         say "opgate is not running: bootstrap install."
@@ -502,9 +512,20 @@ cmd_install() {
     say "Installed $commit ($sha) and restarted opgate."
 }
 
+restore_config() {
+    local target="$1"
+    if [[ -f "$WORK/prior.toml" ]]; then
+        promote "$WORK/prior.toml" "$target" 0644 || return
+    else
+        /usr/bin/rm -f -- "$target" || return
+    fi
+    admin reload </dev/null >/dev/null 2>&1 || true
+}
+
 cmd_config() {
     [[ $# -eq 1 && ( "$1" == opgate || "$1" == items ) ]] || deny "usage: config opgate|items (new file on stdin)"
-    local kind="$1" staged diff prior sha target="$CONF/$1.toml" rc=0
+    local kind="$1" staged diff prior sha target="$CONF/$1.toml" rc=0 applied
+    local -a live=()
     approval_online || true
     check_build_dir
     private_dir "$B/staged"
@@ -517,7 +538,8 @@ cmd_config() {
     check_service_units
     trusted_path "$CONF" dir
     check_config_file "$target" optional
-    admin validate-config --file "$staged" --kind "$kind" </dev/null || die "$kind.toml does not validate"
+    if daemon_active; then live=(--live); fi
+    admin validate-config --file "$staged" --kind "$kind" "${live[@]}" </dev/null || die "$kind.toml does not validate"
     prior=/dev/null
     if [[ -f "$target" ]]; then prior="$target"; fi
     /usr/bin/diff -u --label "$kind.toml (installed)" --label "$kind.toml (new)" "$prior" "$staged" >"$diff" || rc=$?
@@ -525,7 +547,7 @@ cmd_config() {
     sha="$(sha256_of "$staged")"
 
     if approval_online; then
-        request_grant 0 config --file "$kind" --diff-file "$diff" --sha256 "$sha"
+        request_grant 0 consume config --file "$kind" --diff-file "$diff" --sha256 "$sha"
     else
         say "opgate is not running. Proposed change to $kind.toml:"
         clean <"$diff"
@@ -533,9 +555,22 @@ cmd_config() {
     fi
 
     check_config_file "$target" optional
+    if [[ -f "$target" ]]; then
+        /usr/bin/cp --preserve=mode -- "$target" "$WORK/prior.toml"
+    fi
+    if [[ ${#live[@]} -gt 0 ]] || daemon_active; then
+        live=(--live)
+        admin validate-config --file "$staged" --kind "$kind" --live </dev/null || die "$kind.toml does not validate"
+        CONFIG_ROLLBACK="$target"
+    fi
     promote "$staged" "$target" 0644 "$sha"
-    if daemon_active; then
-        helper /usr/bin/systemctl reload opgate
+    if [[ ${#live[@]} -gt 0 ]]; then
+        if ! applied="$(admin reload --kind "$kind" --sha256 "$sha" </dev/null)" || [[ "$applied" != "$sha" ]]; then
+            restore_config "$target"
+            CONFIG_ROLLBACK=""
+            die "daemon could not confirm reload of $kind.toml; restored previous file"
+        fi
+        CONFIG_ROLLBACK=""
         say "Installed $kind.toml and reloaded opgate."
     else
         say "Installed $kind.toml; opgate is not running, nothing to reload."
@@ -553,7 +588,11 @@ cmd_service() { # restart|reload
         say "opgate is not running; this starts it."
         confirm_tty
     fi
-    helper /usr/bin/systemctl "$op" opgate
+    if [[ "$op" == reload ]]; then
+        admin reload </dev/null
+    else
+        helper /usr/bin/systemctl restart opgate
+    fi
     say "opgate: $op done."
 }
 
@@ -561,7 +600,9 @@ cmd_service() { # restart|reload
 enrol_prepare() { # op
     need_terminal_owner
     daemon_active || die "opgate is not running"
-    admin_grant "$1"
+    local allow_skip=0
+    if [[ "$1" == enroll-code ]]; then allow_skip=1; fi
+    request_grant "$allow_skip" approval-status admin --op "$@"
 }
 
 # A secret typed at the terminal is read without echo; a piped one passes through.
@@ -580,21 +621,21 @@ pipe_secret() { # admin args...
 cmd_enroll_code() {
     [[ $# -eq 0 ]] || deny "enroll-code takes no arguments"
     enrol_prepare enroll-code
-    admin enroll-code </dev/null
+    admin enroll-code "${ENROL_CREDENTIAL[@]}" </dev/null
 }
 
 cmd_enroll_token() {
     if [[ $# -ne 2 ]] || ! valid_name "$1" || ! valid_name "$2"; then
         deny "usage: enroll-token <account> <set> (token on stdin)"
     fi
-    enrol_prepare enroll-token
-    pipe_secret enroll-token "$1" "$2"
+    enrol_prepare enroll-token "$1" "$2"
+    pipe_secret enroll-token "$1" "$2" "${ENROL_CREDENTIAL[@]}"
 }
 
 cmd_enroll_pushover() {
     [[ $# -eq 0 ]] || deny "usage: enroll-pushover (token on stdin)"
     enrol_prepare enroll-pushover
-    pipe_secret enroll-pushover
+    pipe_secret enroll-pushover "${ENROL_CREDENTIAL[@]}"
 }
 
 cmd_ssh_import() {
@@ -610,14 +651,14 @@ cmd_ssh_import() {
     printf 'Key passphrase (empty if none, not echoed): ' >/dev/tty
     IFS= read -rs pass </dev/tty || true
     printf '\n' >/dev/tty
-    enrol_prepare ssh-import
-    printf '%s\n%s\n' "$pem" "$pass" | admin ssh-import "$group"
+    enrol_prepare ssh-import "$group"
+    printf '%s\n%s\n' "$pem" "$pass" | admin ssh-import "$group" "${ENROL_CREDENTIAL[@]}"
 }
 
 cmd_ssh_new() {
     if [[ $# -ne 1 ]] || ! valid_name "$1"; then deny "usage: ssh-new <group>"; fi
-    enrol_prepare ssh-new
-    admin ssh-new "$1" </dev/null
+    enrol_prepare ssh-new "$1"
+    admin ssh-new "$1" "${ENROL_CREDENTIAL[@]}" </dev/null
 }
 
 # ---- main -------------------------------------------------------------------

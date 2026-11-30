@@ -22,6 +22,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/sshagent"
@@ -137,7 +138,7 @@ func (b *broker) sshGroup(name string, c net.Conn) *sshagent.Group {
 	item := b.items.Items[name]
 	pub := b.publicKey(name)
 	b.mu.Unlock()
-	var signer ssh.Signer
+	var auth sshAuthorization
 	group := sshagent.NewGroup(name, pub, func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -145,14 +146,14 @@ func (b *broker) sshGroup(name string, c net.Conn) *sshagent.Group {
 			(item.Mode == "per-use" || b.grants.ItemUnlocked(name))
 	}, func() (string, error) {
 		var word string
-		signer, word = b.acquireSSH(name, item, pub, u)
+		auth, word = b.acquireSSH(name, item, pub, u)
 		if word != "" {
 			return word, errors.New(word)
 		}
 		return "", nil
 	}, func() (ssh.Signer, error) {
-		key := signer
-		signer = nil
+		key := auth.key
+		auth.key = nil
 		if key == nil {
 			return nil, errors.New("key unavailable")
 		}
@@ -166,16 +167,40 @@ func (b *broker) sshGroup(name string, c net.Conn) *sshagent.Group {
 		}
 		b.log(e)
 	})
+	group.SetSignGuard(func() (func() error, func(), error) {
+		b.mu.Lock()
+		done := func() {
+			if auth.once != nil {
+				b.discardOnce(auth.once)
+				b.lockIdle()
+			}
+			b.mu.Unlock()
+		}
+		if !auth.valid(b, name, item, pub) || (item.Mode == "budget" && b.availableBudget(name, auth.lease) <= 0) {
+			done()
+			return nil, nil, errors.New("SSH grant ended")
+		}
+		return func() error {
+			if !auth.valid(b, name, item, pub) {
+				return errors.New("SSH grant ended")
+			}
+			return nil
+		}, done, nil
+	})
 	group.SetServeAudit(func(e audit.Event) error {
 		e.Caller = &caller
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.ctx.Err() != nil {
-			return b.ctx.Err()
-		}
 		if err := b.writeAudit(e); err != nil {
 			return err
 		}
+		if item.Mode == "budget" && !b.grants.UseBudget(name) {
+			return errors.New("SSH grant ended")
+		}
+		tier := "sensitive"
+		if auth.once != nil {
+			tier = "once"
+		}
+		b.log(audit.Event{Type: "grant-use", Item: name, Tier: tier, Result: "ok"})
+		b.lockIdle()
 		b.markUse(name)
 		return nil
 	})
@@ -183,7 +208,7 @@ func (b *broker) sshGroup(name string, c net.Conn) *sshagent.Group {
 }
 
 func sameSSHItem(a, b config.Item) bool {
-	return a.Kind == "ssh-group" && b.Kind == "ssh-group" && a.Mode == b.Mode && a.Storage == b.Storage && a.Ref == b.Ref && a.Uses == b.Uses
+	return a.Kind == "ssh-group" && b.Kind == "ssh-group" && a.Mode == b.Mode && a.Storage == b.Storage && a.Ref == b.Ref && a.PublicKey == b.PublicKey && a.Uses == b.Uses
 }
 
 func (b *broker) sshKeyMatches(name string, pub ssh.PublicKey) bool {
@@ -191,73 +216,96 @@ func (b *broker) sshKeyMatches(name string, pub ssh.PublicKey) bool {
 	return current != nil && pub != nil && bytes.Equal(current.Marshal(), pub.Marshal())
 }
 
-func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c *net.UnixConn) (ssh.Signer, string) {
+type sshAuthorization struct {
+	key   ssh.Signer
+	lease grants.Lease
+	once  *waiter
+	cfg   *config.Config
+}
+
+func (a sshAuthorization) valid(b *broker, name string, item config.Item, pub ssh.PublicKey) bool {
+	if a.cfg != b.cfg || b.ctx.Err() != nil || !time.Now().Before(a.lease.Expiry) ||
+		!sameSSHItem(b.items.Items[name], item) || !b.sshKeyMatches(name, pub) {
+		return false
+	}
+	if item.Mode == "per-use" {
+		return a.once != nil && b.onceKeys[a.once.key] == a.lease.Expiry
+	}
+	// A consumed final budget use clears the expiry but retains its ID until relock.
+	return b.grants.Lease(grants.Item(name)).ID == a.lease.ID
+}
+
+func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c *net.UnixConn) (sshAuthorization, string) {
 	b.mu.Lock()
 	if b.ctx.Err() != nil || !sameSSHItem(b.items.Items[name], item) || !b.sshKeyMatches(name, pub) {
 		b.mu.Unlock()
-		return nil, "locked"
+		return sshAuthorization{}, "locked"
 	}
 	var once *waiter
+	var keepOnce bool
 	if item.Mode == "per-use" {
 		if b.nwait >= min(3, b.cfg.MaxWaiters) {
 			b.mu.Unlock()
-			return nil, "not_approved"
+			return sshAuthorization{}, "not_approved"
 		}
 		if time.Now().Before(b.store.DeniedUntil("", "ssh-sign "+name)) {
 			b.mu.Unlock()
-			return nil, "denied"
+			return sshAuthorization{}, "denied"
 		}
 		row, err := b.store.AddPending(store.Pending{Kind: store.KindAction, Action: "ssh-sign " + name, Reason: "SSH authentication", DenyKey: "ssh-sign " + name, Sensitive: true, Waiting: 1})
 		if err != nil {
 			b.mu.Unlock()
-			return nil, "internal"
+			if errors.Is(err, store.ErrPendingFull) {
+				return sshAuthorization{}, "unavailable"
+			}
+			return sshAuthorization{}, "internal"
 		}
 		b.nwait++
 		defer b.releaseWaitSlot()
 		once = b.addWaiter(row)
-		defer b.releaseWaiter(row.ID, once)
+		defer func() {
+			if !keepOnce {
+				b.releaseWaiter(row.ID, once)
+			}
+		}()
 		timeout := min(b.cfg.WaitMax, 5*time.Minute)
 		b.notify(row, true)
 		b.mu.Unlock()
 		ctx, cancel := sshWaitContext(b.ctx, c)
 		defer cancel()
-		if r := waitFor(ctx, timeout, once); r.Word != "" {
-			return nil, r.Word
+		if r := b.waitFor(ctx, timeout, row, once); r.Word != "" {
+			return sshAuthorization{}, r.Word
 		}
 		b.mu.Lock()
 		if ctx.Err() != nil || !sameSSHItem(b.items.Items[name], item) || !b.sshKeyMatches(name, pub) {
 			b.mu.Unlock()
-			return nil, "locked"
+			return sshAuthorization{}, "locked"
 		}
 	}
 	defer b.mu.Unlock()
 	defer b.lockIdle()
-	if item.Mode != "per-use" && !b.grants.ItemUnlocked(name) {
-		return nil, "locked"
+	auth := sshAuthorization{cfg: b.cfg, lease: b.grants.Lease(grants.Item(name)), once: once}
+	if once != nil {
+		auth.lease.Expiry = b.onceKeys[once.key]
 	}
-	key, err := b.sshSigner(item)
+	if !auth.valid(b, name, item, pub) {
+		return sshAuthorization{}, "locked"
+	}
+	ctx, cancel := context.WithDeadline(b.ctx, auth.lease.Expiry)
+	defer cancel()
+	key, err := b.sshSigner(ctx, item)
 	if err != nil {
-		return nil, "key-unavailable"
+		return sshAuthorization{}, "key-unavailable"
+	}
+	if !auth.valid(b, name, item, pub) {
+		return sshAuthorization{}, "locked"
 	}
 	if !bytes.Equal(key.PublicKey().Marshal(), pub.Marshal()) {
-		return nil, "key-unavailable"
+		return sshAuthorization{}, "key-unavailable"
 	}
-	switch item.Mode {
-	case "per-use":
-		if !b.grants.UseOnce(once.key) {
-			return nil, "expired"
-		}
-		delete(b.onceKeys, once.key)
-	case "budget":
-		if !b.grants.UseBudget(name) {
-			return nil, "locked"
-		}
-	default:
-		if !b.grants.ItemUnlocked(name) {
-			return nil, "expired"
-		}
-	}
-	return key, ""
+	keepOnce = true
+	auth.key = key
+	return auth, ""
 }
 
 func sshWaitContext(ctx context.Context, c *net.UnixConn) (context.Context, context.CancelFunc) {
@@ -292,9 +340,14 @@ func sshWaitContext(ctx context.Context, c *net.UnixConn) (context.Context, cont
 }
 
 func (b *broker) publicKey(name string) ssh.PublicKey {
-	p, err := os.ReadFile(filepath.Join(b.stateDir, "ssh-"+name+".pub"))
-	if err != nil {
-		return nil
+	item := b.items.Items[name]
+	p := []byte(item.PublicKey)
+	if item.Storage != "vault" {
+		var err error
+		p, err = os.ReadFile(filepath.Join(b.stateDir, "ssh-"+name+".pub"))
+		if err != nil {
+			return nil
+		}
 	}
 	key, _, _, _, err := ssh.ParseAuthorizedKey(p)
 	if err != nil {
@@ -303,7 +356,7 @@ func (b *broker) publicKey(name string) ssh.PublicKey {
 	return key
 }
 
-func (b *broker) sshSigner(item config.Item) (ssh.Signer, error) {
+func (b *broker) sshSigner(ctx context.Context, item config.Item) (ssh.Signer, error) {
 	var data []byte
 	var err error
 	if item.Storage == "vault" {
@@ -320,7 +373,10 @@ func (b *broker) sshSigner(item config.Item) (ssh.Signer, error) {
 			return nil, getErr
 		}
 		defer clear(token)
-		data, err = b.runner(b.cfg).Read(b.ctx, token, item.Ref)
+		runner := b.runner(b.cfg)
+		b.mu.Unlock()
+		data, err = runner.Read(ctx, token, item.Ref)
+		b.mu.Lock()
 	} else {
 		data, err = b.seal.Get(sealedSSHName(item.Name))
 	}
@@ -374,7 +430,12 @@ func (b *broker) enrollSSH(req AdminRequest) (string, error) {
 	if err = b.writeSSHKey(name, pub); err != nil {
 		return "", err
 	}
-	b.grants.Lock(name)
+	b.grants.Lock(grants.Item(name))
+	for _, row := range b.store.Pending() {
+		if row.Action == "ssh-sign "+name {
+			b.answer(row.ID, "locked", false)
+		}
+	}
 	b.log(audit.Event{Type: map[bool]string{true: "key-generate", false: "key-import"}[req.Op == "ssh-new"], Item: name, Result: "ok"})
 	if req.Op == "ssh-new" {
 		return string(pub), nil

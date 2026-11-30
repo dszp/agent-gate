@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
@@ -16,6 +18,7 @@ import (
 type openCommand struct {
 	args       []string
 	vault, set string
+	target     string
 	write      bool
 }
 type opShape struct {
@@ -147,8 +150,28 @@ func parseOpen(req rpc.Req) (openCommand, error) {
 			}
 		}
 	}
+	if req.Op != "item.create" && req.Op != "document.create" && len(pos) > 0 {
+		cmd.target = pos[0]
+	}
 	cmd.args = append(cmd.args, pos...)
 	return cmd, nil
+}
+
+type openInvocation struct {
+	lease  grants.Lease
+	cfg    *config.Config
+	cancel context.CancelFunc
+}
+
+// cancelOpenIfChanged is called with the broker mutex held after any change
+// that may revoke or replace the open grant.
+func (b *broker) cancelOpenIfChanged() {
+	lease := b.grants.Lease(grants.Tier("open"))
+	for work := range b.openWork {
+		if work.cfg != b.cfg || work.lease != lease || !time.Now().Before(lease.Expiry) {
+			work.cancel()
+		}
+	}
 }
 
 func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) rpc.Resp {
@@ -167,7 +190,7 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	var err error
 	var vaultID string
 	var idRef manifest.Ref
-	v := vaults{b.names}
+	v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
 	switch req.Op {
 	case "whoami":
 		if len(req.Args) != 0 {
@@ -250,7 +273,7 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 		return failure("locked", "service account token unavailable")
 	}
 	defer clear(secret)
-	event := audit.Event{Type: "served", Result: "served", Tier: "open", Ref: vaultID, Account: token.Account, Caller: &caller, Detail: req.Op}
+	event := audit.Event{Type: "served", Result: "served", Tier: "open", Ref: vaultID, Account: token.Account, Item: cmd.target, Caller: &caller, Detail: req.Op}
 	// A storage mutation starts only after its authorization has been logged.
 	if cmd.write {
 		authorized := event
@@ -261,30 +284,59 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	}
 	cfg := b.cfg
 	runner := b.runner(cfg)
-	expiry := b.grants.Snapshot().Open
-	if !time.Now().Before(expiry) {
+	lease := b.grants.Lease(grants.Tier("open"))
+	if !time.Now().Before(lease.Expiry) {
 		return failure("expired", "open access expired")
 	}
+	workCtx, cancel := context.WithDeadline(ctx, lease.Expiry)
+	defer cancel()
+	work := &openInvocation{lease: lease, cfg: cfg, cancel: cancel}
+	if b.openWork == nil {
+		b.openWork = make(map[*openInvocation]struct{})
+	}
+	b.openWork[work] = struct{}{}
 	b.mu.Unlock()
 	locked = false
 	var out []byte
 	if req.Op == "ref-id" {
 		var ref string
 		idRef.Vault = vaultID
-		ref, err = runner.ToIDRef(ctx, secret, idRef.String())
+		ref, err = runner.ToIDRef(workCtx, secret, idRef.String())
 		out = []byte(ref + "\n")
 	} else {
-		out, err = runner.Run(ctx, secret, cmd.args, req.Stdin)
-	}
-	if err != nil {
-		return failure("not_found", "1Password command failed")
-	}
-	if ctx.Err() != nil {
-		return failure("unavailable", "connection closed")
+		out, err = runner.Run(workCtx, secret, cmd.args, req.Stdin)
 	}
 	b.mu.Lock()
 	locked = true
-	if b.cfg != cfg || !time.Now().Before(expiry) || !b.grants.OpenFor(token.Set) {
+	delete(b.openWork, work)
+	if cmd.write {
+		result := event
+		result.Type, result.Result = "write-outcome", "completed"
+		if errors.Is(err, opcli.ErrNotFound) {
+			result.Result = "rejected"
+		} else if err != nil {
+			result.Result = "uncertain"
+		}
+		auditErr := b.writeAudit(result)
+		if result.Result == "rejected" {
+			return opFailure(err)
+		}
+		if err != nil {
+			return failure("unavailable", "write outcome uncertain: "+err.Error())
+		}
+		if auditErr != nil {
+			return failure("unavailable", "1Password completed the write, but the completion audit failed")
+		}
+		b.markUse("open")
+		return rpc.Resp{OK: true, Out: out}
+	}
+	if err != nil {
+		return opFailure(err)
+	}
+	if workCtx.Err() != nil {
+		return opFailure(workCtx.Err())
+	}
+	if b.cfg != cfg || b.grants.Lease(grants.Tier("open")) != lease || !b.grants.OpenFor(token.Set) {
 		return failure("expired", "open access expired")
 	}
 	if b.writeAudit(event) != nil {

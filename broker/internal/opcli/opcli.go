@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -33,6 +34,7 @@ const (
 
 // Runner invokes the op binary. The zero value is usable.
 type Runner struct {
+	Trusted bool          // open and execute a verified inode
 	Bin     string        // absolute path to op; default /usr/bin/op
 	Timeout time.Duration // per-call cap; 0 means the context alone governs
 	Home    string        // HOME for the child; default /var/lib/opgate/ophome
@@ -111,6 +113,15 @@ func (r Runner) Run(ctx context.Context, token []byte, args []string, stdin []by
 		return nil, errors.New("op: binary path must be absolute")
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if r.Trusted {
+		f, err := OpenTrusted(bin)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		cmd.Path = "/proc/self/fd/3"
+		cmd.ExtraFiles = []*os.File{f}
+	}
 	cmd.Env = r.env(token)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -135,6 +146,10 @@ func (r Runner) Run(ctx context.Context, token []byte, args []string, stdin []by
 	msg := firstLine(stderr.Bytes(), token)
 	if msg == "" {
 		msg = scrub(err.Error(), token)
+	}
+	line := strings.ToLower(msg)
+	if strings.Contains(line, "does not have a field") || strings.Contains(line, "isn't an item in") || strings.Contains(line, "could not find an item") {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
 	}
 	return nil, fmt.Errorf("%s: %s", scrub(sub, token), msg)
 }
@@ -228,11 +243,11 @@ func (d *itemDoc) findField(section, name string) (id, secID, label string, err 
 	}
 	switch len(hits) {
 	case 0:
-		return "", "", "", fmt.Errorf("field %q not found", name)
+		return "", "", "", fmt.Errorf("%w: field %q", ErrNotFound, name)
 	case 1:
 		return hits[0].id, hits[0].sec, hits[0].label, nil
 	}
-	return "", "", "", fmt.Errorf("field %q is ambiguous (%d matches); use a section or the field ID", name, len(hits))
+	return "", "", "", fmt.Errorf("%w: field %q (%d matches); use a section or the field ID", ErrAmbiguous, name, len(hits))
 }
 
 // Describe returns display names for an approval page: the vault name, the

@@ -30,8 +30,8 @@
 <main>
   <section id="enroll" hidden>
     <h2>Register the first passkey</h2>
-    <p class="hint">Run <code>opgate passkey-enroll-code</code> as root on the server and enter the code it prints.</p>
-    <label class="field">Enrolment code <input id="enroll-code" inputmode="numeric" autocomplete="one-time-code"></label>
+    <p class="hint">Run <code>opgate-admin enroll-code</code> as root on the server and enter the code it prints.</p>
+    <label class="field">Enrolment code <input id="enroll-code" inputmode="text" autocomplete="one-time-code"></label>
     <label class="field">Passkey name <input id="enroll-label" maxlength="64" placeholder="iPhone"></label>
     <button type="button" id="enroll-go" class="primary">Register passkey</button>
   </section>

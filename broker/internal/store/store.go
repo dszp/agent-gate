@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/seal"
 )
 
@@ -57,7 +58,8 @@ type Passkey struct {
 	Alg                      int
 	Created, LastUsed        time.Time
 	// PRF records, per platform, whether a PRF unlock has worked.
-	PRF map[string]bool
+	PRF          map[string]bool
+	VerifiedWrap string `json:",omitempty"`
 }
 
 // Pending is a request waiting for a human decision. Kind is "ref" (Project and
@@ -68,6 +70,7 @@ type Pending struct {
 	First, Last                            time.Time
 	Count, Waiting                         int
 	Admin                                  *AdminApproval `json:",omitempty"`
+	Account                                string         `json:",omitempty"`
 	DenyKey                                string         `json:",omitempty"`
 }
 
@@ -104,10 +107,12 @@ type TokenRef struct{ Account, Set string }
 // NameCache holds non-secret display names so the approval UI can show
 // something readable. Keys are IDs; values are names.
 type NameCache struct {
-	Vaults          map[string]string   // vault id -> name
-	Accounts        map[string]TokenRef // account id -> token reference
-	Items           map[string]string   // vault/item[/field] id path -> display
-	SensitiveVaults map[string]bool     `json:",omitempty"`
+	Vaults          map[string]string                // vault id -> name
+	Accounts        map[string]TokenRef              // account id -> token reference
+	Items           map[string]string                // vault/item[/field] id path -> display
+	Routes          map[string]map[string][]TokenRef `json:",omitempty"`
+	AccountVaults   map[string]map[string]string     `json:",omitempty"` // account -> vault ID -> name
+	SensitiveVaults map[string]bool                  `json:",omitempty"`
 }
 
 type deny struct {
@@ -117,7 +122,8 @@ type deny struct {
 
 // Store is the persistent state. It is safe for concurrent use.
 type Store struct {
-	dir string
+	dir           string
+	syncDirectory func(*os.File) error
 
 	mu        sync.Mutex
 	approvals []Approval
@@ -125,6 +131,7 @@ type Store struct {
 	pending   []Pending
 	denies    []deny
 	names     NameCache
+	displays  map[string]string
 }
 
 // Open loads (creating if needed) the state directory. Leftover *.tmp files
@@ -149,7 +156,7 @@ func Open(dir string) (*Store, error) {
 			}
 		}
 	}
-	s := &Store{dir: dir}
+	s := &Store{dir: dir, syncDirectory: (*os.File).Sync}
 	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &s.names}
 	var snapshot decisionState
 	switch _, err := os.Stat(filepath.Join(dir, fileDecisions)); {
@@ -171,6 +178,12 @@ func Open(dir string) (*Store, error) {
 	// Pending requests survive a restart, but their live connections do not.
 	for i := range s.pending {
 		s.pending[i].Waiting = 0
+		p := &s.pending[i]
+		if p.Kind == KindRef && p.DenyKey == "" {
+			if ref, err := manifest.ParseRef(p.Ref); err == nil && ref.IsIDOnly() {
+				p.DenyKey = ref.Vault + "/" + ref.Item
+			}
+		}
 	}
 	return s, nil
 }
@@ -190,7 +203,11 @@ func (s *Store) load(name string, into any) error {
 }
 
 // write replaces name atomically with the JSON encoding of v.
-func (s *Store) write(name string, v any) (err error) {
+func (s *Store) write(name string, v any) error {
+	return s.writeSnapshot(name, v, nil)
+}
+
+func (s *Store) writeSnapshot(name string, v any, publish func()) (err error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return fmt.Errorf("store: encode %s: %w", name, err)
@@ -226,7 +243,13 @@ func (s *Store) write(name string, v any) (err error) {
 	if err = os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
 		return fmt.Errorf("store: rename %s: %w", name, err)
 	}
-	if syncErr := d.Sync(); syncErr != nil {
+	if publish != nil {
+		publish()
+	}
+	if syncErr := s.syncDirectory(d); syncErr != nil {
+		if publish != nil {
+			return fmt.Errorf("store: durability uncertain for %s: %w", name, syncErr)
+		}
 		// Rename already published the entire transaction. Keep memory
 		// consistent with the published snapshot and report the lost
 		// durability guarantee to the operator.
@@ -245,13 +268,13 @@ func (s *Store) Approvals() []Approval {
 }
 
 // Approve records an approval, replacing any existing one for the same
-// project and ref.
+// project, ref and account.
 func (s *Store) Approve(a Approval) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := make([]Approval, 0, len(s.approvals)+1)
 	for _, x := range s.approvals {
-		if x.Project != a.Project || x.Ref != a.Ref {
+		if x.Project != a.Project || x.Ref != a.Ref || x.Account != a.Account {
 			next = append(next, x)
 		}
 	}
@@ -285,10 +308,14 @@ func (s *Store) Revoke(project, ref string) error {
 
 // IsApproved reports whether project holds an approval for ref.
 func (s *Store) IsApproved(project, ref string) bool {
+	return s.IsApprovedAccount(project, ref, "")
+}
+
+func (s *Store) IsApprovedAccount(project, ref, account string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, x := range s.approvals {
-		if x.Project == project && x.Ref == ref {
+		if x.Project == project && x.Ref == ref && x.Account == account {
 			return true
 		}
 	}
@@ -368,15 +395,17 @@ func (s *Store) RemovePasskey(id string) error {
 	if len(next) == len(s.passkeys) {
 		return nil
 	}
-	if err := s.write(filePasskeys, next); err != nil {
-		return err
-	}
-	s.passkeys = next
-	return nil
+	return s.writeSnapshot(filePasskeys, next, func() { s.passkeys = next })
 }
 
 // RecordPRF records whether a PRF unlock succeeded on platform for passkey id.
 func (s *Store) RecordPRF(id, platform string, ok bool) error {
+	return s.RecordPRFWrap(id, platform, ok, "")
+}
+
+// RecordPRFWrap remembers the last proven ciphertext independently of
+// the latest assertion outcome shown for each platform.
+func (s *Store) RecordPRFWrap(id, platform string, ok bool, fingerprint string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := clonePasskeys(s.passkeys)
@@ -390,6 +419,9 @@ func (s *Store) RecordPRF(id, platform string, ok bool) error {
 			next[i].PRF = map[string]bool{}
 		}
 		next[i].PRF[platform] = ok
+		if ok && fingerprint != "" {
+			next[i].VerifiedWrap = fingerprint
+		}
 	}
 	if !found {
 		return fmt.Errorf("store: passkey %q not found", id)
@@ -442,11 +474,11 @@ func (s *Store) AdminRequests() []Pending {
 }
 
 func samePending(a, b Pending) bool {
-	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project {
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account {
 		return false
 	}
 	if a.Kind == KindAction {
-		return a.Action == b.Action
+		return a.Action == b.Action && a.Ref == b.Ref
 	}
 	return a.Ref == b.Ref
 }
@@ -459,10 +491,12 @@ func newID() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
+var ErrPendingFull = errors.New("pending queue is full")
+
 // AddPending records a request. A request matching an existing one (same kind,
 // project and ref, or same kind, project and action) is merged into it: the ID,
-// First is kept, the newest Last and Reason are retained, and Count is
-// incremented. A caller-supplied ID inserts a distinct row.
+// First is kept, Last advances, and Count is incremented. An action with a
+// live waiter preserves its reason. A caller-supplied ID inserts a distinct row.
 func (s *Store) AddPending(p Pending) (Pending, error) {
 	if p.Kind != KindRef && p.Kind != KindAction {
 		return Pending{}, fmt.Errorf("store: pending kind %q must be %q or %q", p.Kind, KindRef, KindAction)
@@ -482,7 +516,7 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 			if err != nil {
 				return Pending{}, err
 			}
-			next[i].ID = id
+			next[i].ID, next[i].Reason = id, p.Reason
 		}
 		next[i].Count++
 		next[i].Sensitive = next[i].Sensitive || p.Sensitive
@@ -490,10 +524,10 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 			p.Last = now
 		}
 		if !p.Last.Before(next[i].Last) {
-			next[i].Last, next[i].Reason = p.Last, p.Reason
-		}
-		if p.DenyKey != "" {
-			next[i].DenyKey = p.DenyKey
+			next[i].Last = p.Last
+			if p.Kind != KindAction || next[i].Waiting == 0 {
+				next[i].Reason = p.Reason
+			}
 		}
 		next[i].Waiting += p.Waiting
 		if err := s.writeDecisions(s.approvals, next, s.denies); err != nil {
@@ -501,6 +535,15 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 		}
 		s.pending = next
 		return next[i], nil
+	}
+	projectCount := 0
+	for _, row := range next {
+		if row.Project == p.Project {
+			projectCount++
+		}
+	}
+	if len(next) >= 200 || projectCount >= 20 {
+		return Pending{}, ErrPendingFull
 	}
 	id := p.ID
 	if id == "" {
@@ -604,14 +647,39 @@ func cloneMap[V any](m map[string]V) map[string]V {
 }
 
 func cloneNames(n NameCache) NameCache {
-	return NameCache{Vaults: cloneMap(n.Vaults), Accounts: cloneMap(n.Accounts), Items: cloneMap(n.Items), SensitiveVaults: cloneMap(n.SensitiveVaults)}
+	accountVaults := cloneMap(n.AccountVaults)
+	for account, vaults := range accountVaults {
+		accountVaults[account] = cloneMap(vaults)
+	}
+	routes := cloneMap(n.Routes)
+	for vault, bySet := range routes {
+		routes[vault] = cloneMap(bySet)
+		for set, refs := range bySet {
+			routes[vault][set] = slices.Clone(refs)
+		}
+	}
+	return NameCache{Routes: routes, AccountVaults: accountVaults, Vaults: cloneMap(n.Vaults), Accounts: cloneMap(n.Accounts), Items: cloneMap(n.Items), SensitiveVaults: cloneMap(n.SensitiveVaults)}
 }
 
 // Names returns a copy of the names cache.
 func (s *Store) Names() NameCache {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return cloneNames(s.names)
+	n := cloneNames(s.names)
+	if len(s.displays) > 0 && n.Items == nil {
+		n.Items = make(map[string]string, len(s.displays))
+	}
+	for key, display := range s.displays {
+		n.Items[key] = display
+	}
+	return n
+}
+
+// HasDisplay reports whether this process has a display lookup result.
+func (s *Store) HasDisplay(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.displays[key] != ""
 }
 
 // SetNames replaces the names cache.
@@ -619,9 +687,29 @@ func (s *Store) SetNames(n NameCache) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n = cloneNames(n)
+	if n.Items == nil {
+		n.Items = cloneMap(s.names.Items)
+	}
 	if err := s.write(fileNames, n); err != nil {
 		return err
 	}
 	s.names = n
 	return nil
+}
+
+// SetDisplay caches a display label without writing to disk or delaying
+// persistence of the routing inventory.
+func (s *Store) SetDisplay(key, display string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.displays == nil {
+		s.displays = map[string]string{}
+	}
+	if _, exists := s.displays[key]; !exists && len(s.displays) >= 200 {
+		for old := range s.displays {
+			delete(s.displays, old)
+			break
+		}
+	}
+	s.displays[key] = display
 }

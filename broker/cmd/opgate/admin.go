@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
@@ -15,7 +16,7 @@ func admin(args []string, stdin io.Reader, stdout, stderr io.Writer, call func(d
 	if len(args) == 0 {
 		return usageError(stderr, errors.New("usage: opgate admin <operation>"))
 	}
-	if args[0] == "validate-config" {
+	if args[0] == "validate-config" && !hasLiveFlag(args[1:]) {
 		flags, err := adminFlags(args[1:], "kind", "file")
 		if err != nil {
 			return usageError(stderr, err)
@@ -44,6 +45,8 @@ func admin(args []string, stdin io.Reader, stdout, stderr io.Writer, call func(d
 	return 0
 }
 
+func hasLiveFlag(args []string) bool { return slices.Contains(args, "--live") }
+
 func adminRequest(args []string, stdin io.Reader) (daemon.AdminRequest, error) {
 	op, args := args[0], args[1:]
 	req := daemon.AdminRequest{Op: op}
@@ -52,7 +55,23 @@ func adminRequest(args []string, stdin io.Reader) (daemon.AdminRequest, error) {
 		p, err := parseAdminPayload(args)
 		req.Payload = p
 		return req, err
-	case "consume":
+	case "validate-config":
+		args = slices.DeleteFunc(slices.Clone(args), func(s string) bool { return s == "--live" })
+		flags, err := adminFlags(args, "kind", "file")
+		if err != nil {
+			return req, err
+		}
+		data, err := daemon.ReadAdminFile(flags["file"], 64<<10)
+		req.Args, req.Input = []string{flags["kind"]}, []byte(data)
+		return req, err
+	case "reload":
+		if len(args) == 0 {
+			return req, nil
+		}
+		flags, err := adminFlags(args, "kind", "sha256")
+		req.Args = []string{flags["kind"], flags["sha256"]}
+		return req, err
+	case "consume", "approval-status":
 		if len(args) < 1 {
 			return req, errors.New("consume needs a request ID")
 		}
@@ -68,10 +87,24 @@ func adminRequest(args []string, stdin io.Reader) (daemon.AdminRequest, error) {
 		return req, nil
 	default:
 		count, ok := map[string]int{"status": 0, "cancel": 1, "enroll-code": 0, "enroll-token": 2, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
-		if !ok || len(args) != count {
+		if !ok || len(args) < count {
 			return req, errors.New("invalid admin operation or arguments")
 		}
-		req.Args = args
+		req.Args = args[:count]
+		if len(args) > count {
+			if op == "status" || op == "cancel" {
+				return req, errors.New("unexpected admin options")
+			}
+			flags, err := adminFlags(args[count:], "request", "token-file")
+			if err != nil {
+				return req, err
+			}
+			req.RequestID = flags["request"]
+			req.Token, err = daemon.TokenFromFile(flags["token-file"])
+			if err != nil {
+				return req, err
+			}
+		}
 		switch op {
 		case "enroll-token", "enroll-pushover", "ssh-import":
 			var err error
@@ -136,11 +169,14 @@ func parseAdminPayload(args []string) (approve.Payload, error) {
 		}
 		p.Config = &approve.ConfigChange{File: f["file"], Diff: diff, NewSHA256: f["sha256"]}
 	case "admin":
-		f, err := adminFlags(args, "op")
+		if len(args) < 2 {
+			return p, errors.New("admin request needs --op")
+		}
+		f, err := adminFlags(args[:2], "op")
 		if err != nil {
 			return p, err
 		}
-		p.Admin = f["op"]
+		p.Admin = strings.Join(append([]string{f["op"]}, args[2:]...), " ")
 	default:
 		return p, errors.New("unknown admin approval kind")
 	}

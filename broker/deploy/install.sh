@@ -377,6 +377,7 @@ steps() {
     trusted_path "$R/usr/local/libexec/opgate/opgate" file optional
     ensure_symlink /usr/local/bin/opgate /usr/local/libexec/opgate/opgate
     ensure_config_file "$EXAMPLES/opgate.toml" /etc/opgate/opgate.toml
+    # The seed enables only items that can start with an empty vault inventory.
     ensure_config_file "$EXAMPLES/items.toml"  /etc/opgate/items.toml
 
     trusted_path "$R/etc/systemd/system/multi-user.target.wants/opgate.service" link optional

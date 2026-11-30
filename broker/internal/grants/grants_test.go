@@ -130,14 +130,14 @@ func TestLockAll(t *testing.T) {
 	must(t, s.Apply(Unlock{Arm: time.Hour, Open: time.Hour, OpenSets: []string{"shared"}, Items: map[string]time.Duration{"a": time.Hour, "bud": time.Hour}}, tiers, items))
 	s.GrantOnce("k")
 	before := atomic.LoadInt32(n)
-	s.Lock("")
+	s.Lock(LockTarget(""))
 	if s.Armed() || s.OpenFor("shared") || s.ItemUnlocked("a") || s.ItemUnlocked("bud") || s.BudgetLeft("bud") != 0 || s.UseOnce("k") {
 		t.Fatal("not fully locked")
 	}
 	if atomic.LoadInt32(n) != before+1 {
 		t.Fatal("Lock should fire onChange once")
 	}
-	s.Lock("")
+	s.Lock(LockTarget(""))
 	if atomic.LoadInt32(n) != before+1 {
 		t.Fatal("no-op Lock must not fire onChange")
 	}
@@ -146,15 +146,15 @@ func TestLockAll(t *testing.T) {
 func TestLockSelective(t *testing.T) {
 	s, _, _ := newState()
 	must(t, s.Apply(Unlock{Arm: time.Hour, Open: time.Hour, OpenSets: []string{"shared"}, Items: map[string]time.Duration{"a": time.Hour, "b": time.Hour}}, tiers, items))
-	s.Lock("arm")
+	s.Lock(LockTarget("arm"))
 	if s.Armed() || !s.OpenFor("shared") || !s.ItemUnlocked("a") {
 		t.Fatal("arm lock leaked")
 	}
-	s.Lock("a")
+	s.Lock(LockTarget("a"))
 	if s.ItemUnlocked("a") || !s.ItemUnlocked("b") {
 		t.Fatal("item lock wrong")
 	}
-	s.Lock("open")
+	s.Lock(LockTarget("open"))
 	if s.OpenFor("shared") || len(s.Snapshot().OpenSets) != 0 {
 		t.Fatal("open lock wrong")
 	}
@@ -312,7 +312,7 @@ func TestOnChangeCanCallSnapshot(t *testing.T) {
 		_ = s.Apply(Unlock{Arm: time.Hour, Items: map[string]time.Duration{"bud": time.Hour}}, tiers, items)
 		s.UseBudget("bud")
 		s.UseBudget("bud")
-		s.Lock("arm")
+		s.Lock(LockTarget("arm"))
 		c.Advance(2 * time.Hour)
 		s.Sweep()
 	}()
@@ -339,7 +339,7 @@ func TestSnapshotZeroWhenLocked(t *testing.T) {
 func TestNilOnChange(t *testing.T) {
 	s := New(&fakeClock{t: t0}, nil)
 	must(t, s.Apply(Unlock{Arm: time.Hour}, tiers, items))
-	s.Lock("")
+	s.Lock(LockTarget(""))
 }
 
 func must(t *testing.T, err error) {
@@ -361,5 +361,17 @@ func TestApplyRejectsPerUseItem(t *testing.T) {
 	s.GrantOnce("once:r1")
 	if !s.UseOnce("once:r1") {
 		t.Fatal("per-use path is GrantOnce/UseOnce")
+	}
+}
+
+func TestTypedLocksDoNotConfuseItemAndTier(t *testing.T) {
+	s, _, _ := newState()
+	items := map[string]config.Item{"arm": {Name: "arm", Mode: "window", Max: time.Hour}}
+	if err := s.Apply(Unlock{Arm: time.Hour, Items: map[string]time.Duration{"arm": time.Hour}}, tiers, items); err != nil {
+		t.Fatal(err)
+	}
+	s.Lock(Item("arm"))
+	if !s.Armed() || s.ItemUnlocked("arm") {
+		t.Fatal("item lock affected the arm tier")
 	}
 }

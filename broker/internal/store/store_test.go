@@ -31,7 +31,7 @@ func TestApproveRevokePersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2 := open(t, dir)
-	if !s2.IsApproved("proj", "ref1") || !s2.IsApproved("proj", "ref2") {
+	if !s2.IsApprovedAccount("proj", "ref1", "acct") || !s2.IsApprovedAccount("proj", "ref2", "acct") {
 		t.Fatal("approvals lost on reopen")
 	}
 	if s2.IsApproved("other", "ref1") {
@@ -41,7 +41,7 @@ func TestApproveRevokePersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	s3 := open(t, dir)
-	if s3.IsApproved("proj", "ref1") || !s3.IsApproved("proj", "ref2") {
+	if s3.IsApprovedAccount("proj", "ref1", "acct") || !s3.IsApprovedAccount("proj", "ref2", "acct") {
 		t.Fatal("revoke did not persist correctly")
 	}
 	if got := s3.Approvals(); len(got) != 1 || got[0].Ref != "ref2" {
@@ -49,12 +49,12 @@ func TestApproveRevokePersists(t *testing.T) {
 	}
 }
 
-func TestApproveReplacesSameKey(t *testing.T) {
+func TestApprovalsSeparateAccounts(t *testing.T) {
 	s := open(t, t.TempDir())
 	_ = s.Approve(Approval{Project: "p", Ref: "r", Account: "one"})
 	_ = s.Approve(Approval{Project: "p", Ref: "r", Account: "two"})
 	got := s.Approvals()
-	if len(got) != 1 || got[0].Account != "two" {
+	if len(got) != 2 || !s.IsApprovedAccount("p", "r", "one") || !s.IsApprovedAccount("p", "r", "two") {
 		t.Fatalf("Approvals() = %+v", got)
 	}
 }
@@ -147,7 +147,7 @@ func TestPendingIDsAreURLSafe(t *testing.T) {
 	s := open(t, t.TempDir())
 	seen := map[string]bool{}
 	for i := 0; i < 50; i++ {
-		p, err := s.AddPending(Pending{Kind: "action", Project: "p", Action: string(rune('a'+i%26)) + string(rune('a'+i/26))})
+		p, err := s.AddPending(Pending{Kind: "action", Project: string(rune('a' + i/10)), Action: string(rune('a'+i%26)) + string(rune('a'+i/26))})
 		if err != nil {
 			t.Fatal(err)
 		}

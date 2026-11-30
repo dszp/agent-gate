@@ -5,10 +5,8 @@ import (
 
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/ssh"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/config"
@@ -22,23 +20,68 @@ import (
 // The same routing is available while locked and across restarts.
 type vaults struct{ store.NameCache }
 
+type accountVaults struct {
+	vaults
+	account string
+	routes  map[string]map[string][]store.TokenRef
+}
+
 func (v vaults) ByID(id string) (opcli.TokenKey, bool) {
 	key, ok := v.Accounts[id]
 	return opcli.TokenKey{Account: key.Account, Set: key.Set}, ok
 }
 
+func (v accountVaults) ByID(id string) (opcli.TokenKey, bool) {
+	if v.account == "" {
+		return v.vaults.ByID(id)
+	}
+	// Matches discovery's sorted set order.
+	for _, set := range []string{"project", "sensitive", "shared"} {
+		for _, r := range v.routes[id][set] {
+			if r.Account == v.account {
+				return opcli.TokenKey{Account: r.Account, Set: r.Set}, true
+			}
+		}
+	}
+	key, ok := v.vaults.ByID(id)
+	return key, ok && key.Account == v.account
+}
+
 func (v vaults) ByName(name, account string) (string, opcli.TokenKey, error) {
+	return (accountVaults{vaults: v, account: account}).ByName(name, account)
+}
+
+func (v accountVaults) ByName(name, account string) (string, opcli.TokenKey, error) {
 	var id string
 	var token opcli.TokenKey
-	for candidate, label := range v.Vaults {
-		key, ok := v.ByID(candidate)
-		if !ok || label != name || (account != "" && key.Account != account) {
+	for a, vaults := range v.AccountVaults {
+		if account != "" && account != a {
 			continue
 		}
-		if id != "" {
-			return "", opcli.TokenKey{}, opcli.ErrAmbiguous
+		for candidate, label := range vaults {
+			if label != name {
+				continue
+			}
+			if id != "" {
+				return "", opcli.TokenKey{}, opcli.ErrAmbiguous
+			}
+			key, ok := (accountVaults{v.vaults, a, v.routes}).ByID(candidate)
+			if ok {
+				id, token = candidate, key
+			}
 		}
-		id, token = candidate, key
+	}
+	if v.AccountVaults == nil {
+		for candidate, label := range v.Vaults {
+			key, ok := v.ByID(candidate)
+			if !ok || label != name || (account != "" && key.Account != account) {
+				continue
+			}
+			if id != "" {
+				return "", opcli.TokenKey{}, opcli.ErrAmbiguous
+			}
+			id, token = candidate, key
+		}
 	}
 	if id == "" {
 		return "", opcli.TokenKey{}, opcli.ErrNotFound
@@ -79,7 +122,7 @@ func sameItem(a, b string) bool {
 }
 
 func (b *broker) runner(cfg *config.Config) opcli.Runner {
-	return opcli.Runner{Bin: cfg.OpBin, Timeout: 10 * time.Second, Home: filepath.Join(b.stateDir, "ophome")}
+	return opcli.Runner{Trusted: b.pinOpBin, Bin: cfg.OpBin, Timeout: 10 * time.Second, Home: filepath.Join(b.stateDir, "ophome")}
 }
 
 func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config.Items) error {
@@ -102,7 +145,7 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 		}
 	}
 
-	names := store.NameCache{Vaults: map[string]string{}, Accounts: map[string]store.TokenRef{}, Items: map[string]string{}, SensitiveVaults: map[string]bool{}}
+	names := store.NameCache{AccountVaults: map[string]map[string]string{}, Vaults: map[string]string{}, Accounts: map[string]store.TokenRef{}, SensitiveVaults: map[string]bool{}}
 	routes := map[string]map[string][]store.TokenRef{}
 	keys := make([]opcli.TokenKey, 0, len(tokens))
 	for key := range tokens {
@@ -121,6 +164,10 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 			return err
 		}
 		for _, id := range vm.IDs() {
+			if names.AccountVaults[key.Account] == nil {
+				names.AccountVaults[key.Account] = map[string]string{}
+			}
+			names.AccountVaults[key.Account][id] = vm.Name(id)
 			k := store.TokenRef{Account: key.Account, Set: key.Set}
 			if routes[id] == nil {
 				routes[id] = map[string][]store.TokenRef{}
@@ -138,66 +185,10 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 	if err := validateSensitive(cfg, items, names); err != nil {
 		return err
 	}
-	refs := map[string]bool{}
-	for _, p := range b.store.Pending() {
-		refs[p.Ref] = true
-	}
-	for _, a := range b.store.Approvals() {
-		refs[a.Ref] = true
-	}
-	for _, item := range items.Items {
-		if item.Kind == "op-ref" {
-			refs[item.Ref] = true
-		}
-	}
-	for s := range refs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		ref, err := manifest.ParseRef(s)
-		if err != nil {
-			continue
-		}
-		key, ok := (vaults{names}).ByID(ref.Vault)
-		if !ok {
-			_, key, err = (vaults{names}).ByName(ref.Vault, "")
-			if err != nil {
-				continue
-			}
-		}
-		_, item, field, err := runner.Describe(ctx, tokens[key], ref)
-		if err == nil {
-			display := item
-			if field != "" {
-				display += " / " + field
-			}
-			names.Items[strings.TrimPrefix(s, "op://")] = display
-		} else if cached := b.names.Items[strings.TrimPrefix(s, "op://")]; cached != "" {
-			names.Items[strings.TrimPrefix(s, "op://")] = cached
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for name, item := range items.Items {
-		if item.Kind != "ssh-group" || item.Storage != "vault" {
-			continue
-		}
-		ref, _ := manifest.ParseRef(item.Ref)
-		key, _ := (vaults{names}).ByID(ref.Vault)
-		data, err := runner.Read(ctx, tokens[key], item.Ref)
-		if err != nil {
-			return fmt.Errorf("SSH group %q: cannot read vault key", name)
-		}
-		signer, err := ssh.ParsePrivateKey(data)
-		clear(data)
-		if err != nil {
-			return fmt.Errorf("SSH group %q: cannot parse vault key", name)
-		}
-		if err := b.writeSSHKey(name, ssh.MarshalAuthorizedKey(signer.PublicKey())); err != nil {
-			return err
-		}
-	}
+	names.Routes = routes
 	if err := b.store.SetNames(names); err != nil {
 		return err
 	}

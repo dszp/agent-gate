@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -25,7 +26,9 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/notify"
+	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -52,40 +55,45 @@ type clock struct{}
 func (clock) Now() time.Time { return time.Now() }
 
 type broker struct {
-	webMu         sync.RWMutex
-	ctx           context.Context
-	mu            sync.Mutex
-	cfg           *config.Config
-	items         *config.Items
-	store         *store.Store
-	seal          *seal.Store
-	grants        *grants.State
-	audit         *audit.Log
-	writeAudit    func(audit.Event) error
-	salt          []byte
-	stateDir      string
-	page          http.Handler
-	whoIs         func(string) (string, error)
-	names         store.NameCache
-	writeRoutes   map[string]map[string][]store.TokenRef
-	pusher        *notify.Pushover
-	changed       chan struct{}
-	recentUse     map[string]time.Time
-	warned        map[string]time.Time
-	waiters       map[string][]*waiter
-	nwait         int
-	onceKeys      map[string]time.Time
-	waitOwners    map[string]*waiter
-	admin         map[string]*adminApproval
-	adminTickets  map[string][]time.Time
-	codeHash      [32]byte
-	codeExpiry    time.Time
-	sshSockets    map[string]*net.UnixListener
-	runDir        string
-	gid           int
-	logLimit      rateLimit
-	manifestSlots chan struct{}
-	notifySlots   chan struct{}
+	displaySlots       chan struct{}
+	openWork           map[*openInvocation]struct{}
+	budgetReservations map[budgetReservation]int
+	webMu              sync.RWMutex
+	ctx                context.Context
+	mu                 sync.Mutex
+	cfg                *config.Config
+	items              *config.Items
+	store              *store.Store
+	seal               *seal.Store
+	grants             *grants.State
+	audit              *audit.Log
+	writeAudit         func(audit.Event) error
+	salt               []byte
+	stateDir           string
+	pinOpBin           bool
+	page               http.Handler
+	whoIs              func(string) (string, error)
+	names              store.NameCache
+	writeRoutes        map[string]map[string][]store.TokenRef
+	pusher             *notify.Pushover
+	changed            chan struct{}
+	recentUse          map[string]time.Time
+	warned             map[string]time.Time
+	waiters            map[string][]*waiter
+	nwait              int
+	onceKeys           map[string]time.Time
+	waitOwners         map[string]*waiter
+	admin              map[string]*adminApproval
+	cfgPath, itemsPath string
+	checkBin           func(string) error
+	codeHash           [32]byte
+	codeExpiry         time.Time
+	sshSockets         map[string]*net.UnixListener
+	runDir             string
+	gid                int
+	logLimit           rateLimit
+	manifestSlots      chan struct{}
+	notifySlots        chan struct{}
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -113,6 +121,13 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 			return nil, errors.New("require_prf needs successful iOS and macOS assertions")
 		}
 	}
+	var credentialIDs []string
+	for _, pk := range st.Passkeys() {
+		credentialIDs = append(credentialIDs, pk.ID)
+	}
+	if err := ss.SweepPRFWraps(credentialIDs); err != nil {
+		return nil, err
+	}
 	salt, err := ss.PRFSalt()
 	if err != nil {
 		return nil, err
@@ -123,8 +138,9 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	}
 	b := &broker{ctx: ctx, cfg: cfg, items: items, store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
 		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]time.Time{}, waitOwners: map[string]*waiter{},
-		admin: map[string]*adminApproval{}, adminTickets: map[string][]time.Time{}, sshSockets: map[string]*net.UnixListener{},
-		manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
+		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
+		displaySlots: make(chan struct{}, 2), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
+	b.writeRoutes = b.names.Routes
 	b.grants = grants.New(clock{}, b.wake)
 	if err = b.restoreAdmin(); err != nil {
 		al.Close()
@@ -140,18 +156,11 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 }
 
 func validateOpBin(path string) error {
-	if !filepath.IsAbs(path) {
-		return errors.New("op_bin must be an absolute path")
-	}
-	info, err := os.Stat(path)
+	f, err := opcli.OpenTrusted(path)
 	if err != nil {
 		return fmt.Errorf("op_bin: %w", err)
 	}
-	st := info.Sys().(*syscall.Stat_t)
-	if st.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Mode().Perm()&0o111 == 0 {
-		return errors.New("op_bin must be a root-owned executable regular file and must not be group/world-writable")
-	}
-	return nil
+	return f.Close()
 }
 
 func (b *broker) wake() {
@@ -176,10 +185,20 @@ const maxRPCWait = time.Duration(1<<63-1) - 25*time.Second
 func (b *broker) maintenance() {
 	for {
 		b.mu.Lock()
-		b.grants.Sweep()
+		for _, target := range b.grants.Sweep() {
+			e := audit.Event{Type: "grant-expire", Result: "expired"}
+			if target.Kind == "tier" {
+				e.Tier = target.Name
+			} else {
+				e.Item = target.Name
+			}
+			b.log(e)
+		}
+		b.cancelOpenIfChanged()
 		for key, expiry := range b.onceKeys {
 			if !time.Now().Before(expiry) {
 				delete(b.onceKeys, key)
+				b.log(audit.Event{Type: "grant-expire", Tier: "once", Result: "expired"})
 			}
 		}
 		b.expireAdmin()
@@ -243,10 +262,10 @@ func devListener(l Listener) (Local, bool) {
 
 // Run serves until ctx is cancelled or one of the required listeners fails.
 func Run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, listen Listener) error {
-	return run(ctx, cfgPath, itemsPath, stateDir, runDir, listen, validateOpBin)
+	return run(ctx, cfgPath, itemsPath, stateDir, runDir, listen, validateOpBin, true)
 }
 
-func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, listen Listener, checkBin func(string) error) error {
+func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, listen Listener, checkBin func(string) error, pinOpBin bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	dev, isDev := devListener(listen)
@@ -273,6 +292,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	if err != nil {
 		return err
 	}
+	b.pinOpBin = pinOpBin
 	defer b.audit.Close()
 	b.runDir, b.gid = runDir, gid
 	if gid >= 0 {
@@ -356,7 +376,8 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		b.webMu.Lock()
 		defer b.webMu.Unlock()
 		b.mu.Lock()
-		b.grants.Lock("")
+		b.grants.Lock(grants.All())
+		b.cancelOpenIfChanged()
 		b.clearOnce()
 		b.seal.Lock()
 		b.mu.Unlock()
@@ -412,19 +433,34 @@ func listenUnix(path string, gid int, mode os.FileMode) (*net.UnixListener, erro
 	return l, nil
 }
 
-func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) error) error {
-	cfg, items, err := config.Load(cfgPath, itemsPath)
-	if err != nil {
-		return err
-	}
-	if err = check(cfg.OpBin); err != nil {
-		return err
-	}
+func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) error, expected ...string) error {
 	b.webMu.Lock()
 	defer b.webMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err = validateSensitive(cfg, items, b.names); err != nil {
+	var cfg *config.Config
+	var items *config.Items
+	var err error
+	if len(expected) != 0 {
+		path := cfgPath
+		if expected[0] == "items" {
+			path = itemsPath
+		}
+		file, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(file)) != expected[1] {
+			return errors.New("installed config digest differs from the approved digest")
+		}
+		cfg, items, err = config.LoadCandidate(cfgPath, itemsPath, expected[0], file)
+	} else {
+		cfg, items, err = config.Load(cfgPath, itemsPath)
+	}
+	if err != nil {
+		return err
+	}
+	if err = b.validateReload(cfg, items, check); err != nil {
 		return err
 	}
 	h, err := b.makePage(cfg, items)
@@ -440,14 +476,15 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		return err
 	}
 	if !reflect.DeepEqual(b.cfg.Accounts, cfg.Accounts) || b.cfg.OpBin != cfg.OpBin || b.cfg.RequirePRF != cfg.RequirePRF {
-		b.grants.Lock("")
+		b.grants.Lock(grants.All())
+		b.cancelOpenIfChanged()
 		b.clearOnce()
 		b.seal.Lock()
 		b.writeRoutes = nil
 	}
 	for name, item := range b.items.Items {
 		if next, ok := items.Items[name]; !ok || !reflect.DeepEqual(item, next) {
-			b.grants.Lock(name)
+			b.grants.Lock(grants.Item(name))
 			for _, p := range b.store.Pending() {
 				if p.Action == "ssh-sign "+name || (item.Ref != "" && sameItem(item.Ref, p.Ref)) {
 					b.answer(p.ID, "locked", false)
@@ -457,7 +494,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	for _, tier := range []string{"arm", "open"} {
 		if b.cfg.Tiers[tier] != cfg.Tiers[tier] {
-			b.grants.Lock(tier)
+			b.grants.Lock(grants.Tier(tier))
 		}
 	}
 	if b.cfg.PushoverUser != cfg.PushoverUser || b.cfg.NotifyMax != cfg.NotifyMax || b.cfg.NotifyWindow != cfg.NotifyWindow {
@@ -465,14 +502,48 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	b.clearOnce()
 	b.cfg, b.items, b.page = cfg, items, h
+	b.cancelOpenIfChanged()
 	b.lockIdle()
 	b.log(audit.Event{Type: "config-reload", Result: "ok"})
 	return nil
 }
 
+func (b *broker) validateReload(cfg *config.Config, items *config.Items, check func(string) error) error {
+	if err := check(cfg.OpBin); err != nil {
+		return err
+	}
+	if err := validateSensitive(cfg, items, b.names); err != nil {
+		return err
+	}
+	for _, item := range items.Items {
+		if item.Kind != "op-ref" && (item.Kind != "ssh-group" || item.Storage != "vault") {
+			continue
+		}
+		ref, _ := manifest.ParseRef(item.Ref) // checked by validateSensitive
+		key, _ := (vaults{b.names}).ByID(ref.Vault)
+		if tokenName(cfg, key) != tokenName(b.cfg, key) {
+			return fmt.Errorf("item %q: vault inventory belongs to the currently enrolled sensitive token", item.Name)
+		}
+	}
+	if cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
+		ev := b.store.PRFEvidence()
+		if !ev.IOS || !ev.MacOS || !b.seal.PRFUnlocked() {
+			return errors.New("require_prf needs successful iOS and macOS assertions and an active PRF unlock")
+		}
+	}
+	return nil
+}
+
 func (b *broker) newPusher(cfg *config.Config) *notify.Pushover {
 	return &notify.Pushover{Token: func() ([]byte, error) { return b.seal.GetAlways("pushover") }, User: cfg.PushoverUser, Clock: clock{},
-		NotifyMax: min(10, cfg.NotifyMax), NotifyWindow: max(10*time.Minute, cfg.NotifyWindow)}
+		NotifyMax: min(10, cfg.NotifyMax), NotifyWindow: max(10*time.Minute, cfg.NotifyWindow),
+		OnSent: func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.ctx.Err() == nil {
+				b.log(audit.Event{Type: "notify-sent", Result: "ok"})
+			}
+		}}
 }
 
 func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {

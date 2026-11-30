@@ -457,21 +457,25 @@ func TestAdminOpNeedsGrantOncePasskeyExists(t *testing.T) {
 	if r.Code != 0 || len(parts) != 2 {
 		t.Fatalf("request: %#v", r)
 	}
-	consume := AdminRequest{Op: "consume", Args: parts}
-	if r := f.adminRPC(0, consume); r.Code != 77 {
+	poll := AdminRequest{Op: "approval-status", Args: parts}
+	if r := f.adminRPC(0, poll); r.Code != 77 {
 		t.Fatalf("pending: %#v", r)
 	}
 	f.approve(key, map[string]any{"approve": []string{parts[0]}}, nil)
-	if r := f.adminRPC(0, consume); r.Code != 0 {
-		t.Fatalf("consume: %#v", r)
+	if r := f.adminRPC(0, poll); r.Code != 0 {
+		t.Fatalf("poll: %#v", r)
 	}
-	if r := f.adminRPC(0, consume); r.Code == 0 {
-		t.Fatal("granted twice")
-	}
-	if r := f.adminRPC(0, AdminRequest{Op: "enroll-code"}); r.Code != 0 || r.Out == "" {
-		t.Fatalf("enroll: %#v", r)
+	if r := f.adminRPC(0, AdminRequest{Op: "consume", Args: parts}); r.Code != 78 {
+		t.Fatalf("standalone consumption must be refused: %#v", r)
 	}
 	if r := f.adminRPC(0, AdminRequest{Op: "enroll-code"}); r.Code != 78 {
+		t.Fatal("accepting an approval did not require the request credential")
+	}
+	redeem := AdminRequest{Op: "enroll-code", RequestID: parts[0], Token: parts[1]}
+	if r := f.adminRPC(0, redeem); r.Code != 0 || r.Out == "" {
+		t.Fatalf("enroll: %#v", r)
+	}
+	if r := f.adminRPC(0, redeem); r.Code == 0 {
 		t.Fatal("enrolled twice")
 	}
 }
@@ -501,6 +505,8 @@ func TestWaitExpiresAndReleasesSlot(t *testing.T) {
 	if f.b.nwait != 0 || len(f.b.waiters) != 0 || f.b.store.Pending()[0].ID != id || f.b.store.Pending()[0].Waiting != 0 {
 		t.Fatal("the expired connection did not release its wait slot")
 	}
+	assertAudit(t, f, func(e audit.Event) bool { return e.Type == "wait-start" && e.Detail == id })
+	assertAudit(t, f, func(e audit.Event) bool { return e.Type == "wait-end" && e.Detail == id && e.Word == "not_approved" })
 }
 
 func TestOnceDoesNotTransferToAnotherWaiter(t *testing.T) {
@@ -542,6 +548,7 @@ func TestGrantExpiryLocksSeal(t *testing.T) {
 	if f.b.seal.Unlocked() {
 		t.Fatal("data key stayed loaded after expiry")
 	}
+	assertAudit(t, f, func(e audit.Event) bool { return e.Type == "grant-expire" && e.Tier == "arm" })
 }
 
 func TestAdminBindingDenialCancellationAndExpiry(t *testing.T) {
@@ -652,7 +659,7 @@ max = "1h"
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, cfg, items, filepath.Join(dir, "state"), runtime, Local{Addr: "127.0.0.1:0", AdminPath: admin}, func(string) error { return nil })
+		done <- run(ctx, cfg, items, filepath.Join(dir, "state"), runtime, Local{Addr: "127.0.0.1:0", AdminPath: admin}, func(string) error { return nil }, false)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -709,12 +716,12 @@ max = "1h"
 
 func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 	f := newFixture(t)
-	links := make(chan string, 1)
+	messages := make(chan [2]string, 1)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			t.Error(err)
 		}
-		links <- r.Form.Get("url")
+		messages <- [2]string{r.Form.Get("url"), r.Form.Get("message")}
 		_, _ = w.Write([]byte(`{"status":1}`))
 	}))
 	defer httpServer.Close()
@@ -729,13 +736,27 @@ func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 	}
 	r := <-f.request(testRef, 0)
 	select {
-	case link := <-links:
-		if link != "https://"+testHost+"/r/"+r.RequestID {
-			t.Fatalf("unexpected link %q", link)
+	case message := <-messages:
+		if message[0] != "https://"+testHost+"/r/"+r.RequestID || !strings.Contains(message[1], "Account example") {
+			t.Fatalf("unexpected notification %q", message)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no Pushover notification")
 	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		events, err := f.b.audit.Tail(10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range events {
+			if e.Type == "notify-sent" {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("successful notification had no audit event")
 }
 
 func TestPRFEvidenceRequiresVerifiedAssertion(t *testing.T) {
@@ -822,8 +843,8 @@ storage = "sealed"
 		t.Fatal("signature was served with an audit failure")
 	}
 	ks, err = ac.List()
-	if err != nil || len(ks) != 0 {
-		t.Fatalf("exhausted budget still listed: %v, %v", ks, err)
+	if err != nil || len(ks) != 1 {
+		t.Fatalf("failed audit spent a budget use: %v, %v", ks, err)
 	}
 }
 

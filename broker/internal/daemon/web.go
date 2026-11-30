@@ -15,6 +15,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/store"
 	"github.com/dszp/agent-gate/broker/internal/web"
 )
@@ -33,7 +34,7 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
 			Apply: b.apply, Deny: b.deny, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload,
-			Lock: func(what string) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what) },
+			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what) },
 		})
 	}
 	if len(pages) == 0 {
@@ -105,11 +106,20 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 			if len(b.store.Passkeys()) < 2 || !b.hasPasskey(id) {
 				return errors.New("cannot remove this passkey")
 			}
-			if err := b.seal.RemovePRFWrap(id); err != nil {
-				return err
+			if b.seal.RequirePRFEnabled() || b.cfg.RequirePRF {
+				remaining := slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool {
+					return pk.ID != id && pk.VerifiedWrap != "" && pk.VerifiedWrap == b.seal.PRFWrapFingerprint(pk.ID)
+				})
+				if !remaining {
+					return errors.New("removing this passkey would leave no usable PRF wrap")
+				}
 			}
 			if err := b.store.RemovePasskey(id); err != nil {
 				return err
+			}
+			if err := b.seal.RemovePRFWrap(id); err != nil {
+				// Registration is already revoked. Startup will remove the orphan.
+				b.log(audit.Event{Type: "prf-wrap-remove", Result: "failed", Detail: id})
 			}
 			b.log(audit.Event{Type: "passkey-remove", Passkey: pk.ID, Detail: id, Result: "ok"})
 			return nil
@@ -127,8 +137,15 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 	}
 	ids := slices.Concat(p.Pending, p.Once)
 	for _, id := range ids {
-		if rows[id].ID == "" || b.admin[id] != nil {
+		row := rows[id]
+		if row.ID == "" || b.admin[id] != nil {
 			return errors.New("a request is no longer pending")
+		}
+		if row.Ref != "" {
+			ref, err := manifest.ParseRef(row.Ref)
+			if row.Account == "" || err != nil || !ref.IsIDOnly() {
+				return errors.New("request predates resolved identities; submit it again")
+			}
 		}
 	}
 	p.Approvals = slices.Clone(p.Approvals)
@@ -138,6 +155,9 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 	needKey := p.Unlock != nil
 	for _, id := range p.Once {
 		row := rows[id]
+		if row.Account != "" && p.OnceTargets[id] != (store.Approval{Project: row.Project, Ref: row.Ref, Account: row.Account}) {
+			return errors.New("one-time target changed")
+		}
 		if strings.HasPrefix(row.Action, "ssh-sign ") && b.items.Items[strings.TrimPrefix(row.Action, "ssh-sign ")].Kind != "ssh-group" {
 			return errors.New("SSH group was removed")
 		}
@@ -153,6 +173,15 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		}
 	}
 	defer b.lockIdle()
+	if p.PRFRequested && !needKey {
+		if len(prf) == 0 {
+			if err := b.store.RecordPRF(pk.ID, platform, false); err != nil {
+				return err
+			}
+		} else if err := b.unlockVerified(pk, prf, platform); err != nil {
+			return err
+		}
+	}
 	if needKey {
 		if err := b.unlockVerified(pk, prf, platform); err != nil {
 			return err
@@ -163,6 +192,11 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 			return err
 		}
 	}
+	if needKey {
+		for _, row := range b.store.Pending() {
+			b.scheduleDisplay(row)
+		}
+	}
 	if err := b.store.ResolvePending(ids, p.Approvals, 0); err != nil {
 		return err
 	}
@@ -170,6 +204,7 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		if err := b.grants.Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
 			return err
 		}
+		b.cancelOpenIfChanged()
 		b.log(audit.Event{Type: "unlock", Passkey: pk.ID, Result: "ok"})
 	}
 	for _, id := range p.Pending {
@@ -188,13 +223,29 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) error {
 	required := b.cfg.RequirePRF || b.seal.RequirePRFEnabled()
 	if len(prf) == 0 {
+		if err := b.store.RecordPRF(pk.ID, platform, false); err != nil {
+			return err
+		}
 		if required {
 			return errors.New("a PRF-capable passkey is necessary")
 		}
 		return b.seal.Unlock(nil, "")
 	}
+	hadWrap := b.seal.PRFWrapFingerprint(pk.ID) != ""
+	if !hadWrap && b.seal.PRFUnlocked() {
+		if err := b.seal.AddPRFWrap(pk.ID, prf); err != nil {
+			return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
+		}
+	}
 	err := b.seal.UnlockWithPRF(prf, pk.ID, !required)
-	if recordErr := b.store.RecordPRF(pk.ID, platform, err == nil); recordErr != nil {
+	if err == nil && !hadWrap {
+		b.log(audit.Event{Type: "prf-wrap-add", Passkey: pk.ID, Result: "ok"})
+	}
+	fingerprint := ""
+	if err == nil {
+		fingerprint = b.seal.PRFWrapFingerprint(pk.ID)
+	}
+	if recordErr := b.store.RecordPRFWrap(pk.ID, platform, err == nil, fingerprint); recordErr != nil {
 		return recordErr
 	}
 	if err != nil {

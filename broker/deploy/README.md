@@ -59,7 +59,7 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
    Configure the effective `sshd` policy for `deploy` with `AuthenticationMethods publickey` and only this root-controlled key file. Disable password and keyboard-interactive authentication, additional `AuthorizedKeysFile` paths, `AuthorizedKeysCommand`, and trusted user CAs for this account. Keep user-controlled login environments and SSH rc files disabled. If `sshd` uses `AllowUsers` or `AllowGroups`, include `deploy`.
 
-6. Bootstrap from a root terminal with `opgate-admin install <commit>`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`.
+6. Bootstrap from a root terminal with `opgate-admin install <commit>`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`. The installed `items.toml` starts with the sealed SSH example. Its vault references and their preset are commented out so the daemon can start with an empty vault inventory.
 
 ## What install.sh creates
 
@@ -115,7 +115,7 @@ Installs and config updates share a lock. The install reads `build_source` after
 
 ### config
 
-`opgate-admin config opgate|items` reads at most 64 KiB from stdin into a private directory under `/var/lib/opgate-build/staged/`. The upload has 30 seconds to finish and happens before the shared lock is acquired. With the lock held, the installed binary validates the staged file, and the admin tool requests approval of the unified diff against the current config. After approval it verifies the approved digest and atomically replaces the target as root 0644. It reloads opgate if running. A `SIGHUP` reloads the file already in `/etc/opgate`.
+`opgate-admin config opgate|items` reads at most 64 KiB from stdin into a private directory under `/var/lib/opgate-build/staged/`. The upload has 30 seconds to finish before the tool acquires the shared lock. With the lock held, the live daemon validates the staged file together with the other installed file and the broker's current state. The tool requests approval of the unified diff and SHA-256, validates the candidate again, and atomically replaces the target as root 0644. It reports success only after the daemon confirms the applied digest. If activation fails, it restores the previous file and exits nonzero. Offline bootstrap uses local validation and owner confirmation. A manual `SIGHUP` still reloads the installed files.
 
 ## Admin socket protocol
 
@@ -128,25 +128,29 @@ Installs and config updates share a lock. The install reads `build_source` after
 | `status` | | Daemon status on stdout. |
 | `request install --commit <40hex> --subject-file <f> --diffstat-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the install payload, including the commit and binary SHA-256. |
 | `request config --file opgate\|items --diff-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the config kind, diff and config SHA-256. |
-| `request admin --op <name>` | | `<id> <redeem-token>` on stdout, or `not-required` for the first passkey enrolment. Binds the approval to the requested operation. |
-| `consume <id> --token-file <f>` | Token file contains one redeem token followed by a newline. | Exit 0 atomically redeems the approved request once. Exit 77 indicates the request is still pending. Exit 78 indicates denial. Any other exit stops polling. |
+| `request admin --op <name> [target args]` | | `<id> <redeem-token>` on stdout, or `not-required` for the first passkey enrolment. Binds the approval to the requested operation. |
+| `consume <id> --token-file <f>` | Token file contains one redeem token followed by a newline. | Exit 0 durably redeems an approved install, config, restart or reload request once. Exit 77 indicates the request is still pending. Exit 78 indicates denial. Any other exit stops polling. |
+| `approval-status <id> --token-file <f>` | | Reports approval status using codes 0, 77 and 78. Leaves the request available for the enrollment operation. |
 | `cancel <id>` | | Cancels an unredeemed request, including an approved request. Already expired, redeemed or cancelled requests need no further action. |
-| `validate-config --file <f> --kind opgate\|items` | | Validates the supplied file locally and exits 0 if valid. |
-| `enroll-code` | | Prints a one-time passkey enrolment code. |
-| `enroll-token <account> <set>` | token on stdin | |
-| `enroll-pushover` | token on stdin | |
-| `ssh-import <group>` | PEM key, a newline, then the passphrase, on stdin | |
-| `ssh-new <group>` | | |
+| `validate-config --file <f> --kind opgate\|items [--live]` | | Validates the file locally or, with `--live`, against the other installed config and current daemon state. |
+| `reload [--kind opgate\|items --sha256 <64hex>]` | | Applies the installed config and returns the result. When a digest is supplied, prints it only after applying those exact bytes. |
+| `enroll-code [--request <id> --token-file <f>]` | | Prints a one-time passkey enrolment code. |
+| `enroll-token <account> <set> --request <id> --token-file <f>` | token on stdin | |
+| `enroll-pushover --request <id> --token-file <f>` | token on stdin | |
+| `ssh-import <group> --request <id> --token-file <f>` | PEM key, a newline, then the passphrase, on stdin | |
+| `ssh-new <group> --request <id> --token-file <f>` | | |
 
 The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes encoded as unpadded base64url (43 characters). The admin tool displays only the ID and passes the credential to the CLI through a private mode-0600 file. The daemon matches the ID and token to the original approval payload and consumes the grant atomically. The client attempts `cancel <id>` on exit or a trapped signal if redemption has not succeeded. The daemon expires unredeemed requests 10 minutes after creation, including approved requests left behind by a disconnected client.
 
-`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Only the first `enroll-code` can receive `not-required`, before any passkey is registered. The daemon enforces that condition and enforces approval for the enrolment operations itself.
+`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Supply the destination account and set for `enroll-token` and the group for `ssh-import` and `ssh-new` as positional target arguments when requesting approval. The enrollment operation verifies that destination and redeems the credential before performing enrollment. Only the first `enroll-code` can receive `not-required`, before any passkey is registered.
 
 ## First start and sensitive items
 
-On a fresh state directory, start with the configured account token sets and no `op-ref` items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock refreshes the inventory before activating grants.
+On a fresh state directory, start with the configured account token sets and the installed seed items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock refreshes the inventory before activating grants.
 
-For open-access item and document commands, specify the target vault with `--vault` after the subcommand. Writes also take `--set shared` or `--set project`. Supply document contents over stdin using `-`. The Ansible helper uses the configured `ansible-vault` op-ref, which must be covered by the working project's manifest.
+For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request. Item and group names reserve `arm`, `open` and `all`.
+
+For open-access item and document commands, specify the target vault with `--vault` after the subcommand. Writes also take `--set shared` or `--set project`. Supply document contents over stdin using `-`. If an interrupted write reports an uncertain outcome, check the target before retrying. The Ansible helper uses the configured `ansible-vault` op-ref, which must be covered by the working project's manifest.
 
 ## Sandboxing
 

@@ -28,18 +28,20 @@ var actions = map[string]bool{
 
 // Payload is the exact content an assertion approves.
 type Payload struct {
-	Action     string
-	Approvals  []store.Approval
-	Unlock     *grants.Unlock
-	Pending    []string // pending request IDs being approved
-	Once       []string // pending request IDs granted once
-	Deny       []string // pending request IDs denied
-	Install    *Install
-	Config     *ConfigChange
-	NewPasskey *NewPasskey // required for add-passkey, rejected otherwise
-	Admin      string
-	Exp        time.Time
-	Nonce      []byte // Challenges.Issue overwrites this with 32 random bytes
+	Action       string
+	Approvals    []store.Approval
+	Unlock       *grants.Unlock
+	Pending      []string                  // pending request IDs being approved
+	Once         []string                  // pending request IDs granted once
+	OnceTargets  map[string]store.Approval // resolved ref actions, indexed by pending ID
+	Deny         []string                  // pending request IDs denied
+	Install      *Install
+	Config       *ConfigChange
+	NewPasskey   *NewPasskey // required for add-passkey, rejected otherwise
+	Admin        string
+	PRFRequested bool
+	Exp          time.Time
+	Nonce        []byte // Challenges.Issue overwrites this with 32 random bytes
 }
 
 // NewPasskey names the credential an add-passkey approval authorizes: its
@@ -82,6 +84,12 @@ func (p Payload) Validate() error {
 	ident = append(ident, p.Deny...)
 	for _, a := range p.Approvals {
 		ident = append(ident, a.Project, a.Ref, a.Account, a.Passkey)
+	}
+	for id, target := range p.OnceTargets {
+		ident = append(ident, id, target.Project, target.Ref, target.Account)
+		if target.ApprovedAt != (time.Time{}) || target.Passkey != "" {
+			return ErrInvalidPayload
+		}
 	}
 	if u := p.Unlock; u != nil {
 		ident = append(ident, u.OpenSets...)
@@ -160,18 +168,20 @@ type canonNewPasskey struct {
 }
 
 type canonPayload struct {
-	Action     string           `json:"action"`
-	Approvals  []canonApproval  `json:"approvals"`
-	Unlock     *canonUnlock     `json:"unlock"`
-	Pending    []string         `json:"pending"`
-	Once       []string         `json:"once"`
-	Deny       []string         `json:"deny"`
-	Install    *canonInstall    `json:"install"`
-	Config     *canonConfig     `json:"config"`
-	NewPasskey *canonNewPasskey `json:"new_passkey"`
-	Admin      string           `json:"admin"`
-	Exp        string           `json:"exp"`
-	Nonce      string           `json:"nonce"`
+	Action       string                   `json:"action"`
+	Approvals    []canonApproval          `json:"approvals"`
+	Unlock       *canonUnlock             `json:"unlock"`
+	Pending      []string                 `json:"pending"`
+	Once         []string                 `json:"once"`
+	OnceTargets  map[string]canonApproval `json:"once_targets,omitempty"`
+	Deny         []string                 `json:"deny"`
+	Install      *canonInstall            `json:"install"`
+	Config       *canonConfig             `json:"config"`
+	NewPasskey   *canonNewPasskey         `json:"new_passkey"`
+	Admin        string                   `json:"admin"`
+	PRFRequested bool                     `json:"prf_requested,omitempty"`
+	Exp          string                   `json:"exp"`
+	Nonce        string                   `json:"nonce"`
 }
 
 func utc(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -187,14 +197,21 @@ func sortedCopy(in []string) []string {
 // logical payloads yield identical bytes.
 func Canonical(p Payload) []byte {
 	c := canonPayload{
-		Action:    p.Action,
-		Approvals: make([]canonApproval, 0, len(p.Approvals)),
-		Pending:   sortedCopy(p.Pending),
-		Once:      sortedCopy(p.Once),
-		Deny:      sortedCopy(p.Deny),
-		Admin:     p.Admin,
-		Exp:       utc(p.Exp),
-		Nonce:     base64.RawURLEncoding.EncodeToString(p.Nonce),
+		Action:       p.Action,
+		Approvals:    make([]canonApproval, 0, len(p.Approvals)),
+		Pending:      sortedCopy(p.Pending),
+		Once:         sortedCopy(p.Once),
+		Deny:         sortedCopy(p.Deny),
+		Admin:        p.Admin,
+		PRFRequested: p.PRFRequested,
+		Exp:          utc(p.Exp),
+		Nonce:        base64.RawURLEncoding.EncodeToString(p.Nonce),
+	}
+	if len(p.OnceTargets) > 0 {
+		c.OnceTargets = make(map[string]canonApproval, len(p.OnceTargets))
+		for id, a := range p.OnceTargets {
+			c.OnceTargets[id] = canonApproval{Project: a.Project, Ref: a.Ref, Account: a.Account}
+		}
 	}
 	for _, a := range p.Approvals {
 		c.Approvals = append(c.Approvals, canonApproval{a.Project, a.Ref, a.Account, utc(a.ApprovedAt), a.Passkey})

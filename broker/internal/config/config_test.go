@@ -49,18 +49,13 @@ func TestLoadExamples(t *testing.T) {
 	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Sets["sensitive"] != "example-sensitive-token" {
 		t.Errorf("Accounts = %+v", cfg.Accounts)
 	}
-	if len(items.Items) != 3 || len(items.Presets) != 1 {
+	if len(items.Items) != 1 || len(items.Presets) != 0 {
 		t.Fatalf("items=%d presets=%d", len(items.Items), len(items.Presets))
-	}
-	if it := items.Items["example-api-token"]; it.Mode != "budget" || it.Uses != 3 || it.Name != "example-api-token" {
-		t.Errorf("budget item = %+v", it)
 	}
 	if it := items.Items["ssh-example"]; it.Mode != "window" || it.Default != 4*h || it.Max != 12*h {
 		t.Errorf("window item = %+v", it)
 	}
-	if p := items.Presets["deploy"]; p.Name != "deploy" || len(p.Items) != 2 {
-		t.Errorf("preset = %+v", p)
-	}
+
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -212,5 +207,31 @@ func TestChips(t *testing.T) {
 		if got := Chips(c.def, c.max); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("Chips(%v, %v) = %v, want %v", c.def, c.max, got, c.want)
 		}
+	}
+}
+
+func TestReservedItemAndGroupNames(t *testing.T) {
+	for _, name := range []string{"arm", "open", "all"} {
+		for _, kind := range []string{"ssh-group", "op-ref"} {
+			items := write(t, "items.toml", "[item."+name+"]\nkind = \""+kind+"\"\n"+
+				"ref = \"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password\"\n"+
+				"default = \"1h\"\nmax = \"1h\"\n")
+			if _, err := loadItems(items); err == nil || !strings.Contains(err.Error(), "reserved item name") {
+				t.Errorf("%s %s: %v", name, kind, err)
+			}
+		}
+	}
+}
+
+func TestVaultSSHConfigRequiresTrustedPublicKey(t *testing.T) {
+	items := write(t, "items.toml", `[item.example]
+kind = "ssh-group"
+storage = "vault"
+ref = "op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password"
+default = "1h"
+max = "1h"
+`)
+	if _, err := loadItems(items); err == nil || !strings.Contains(err.Error(), "public_key") {
+		t.Fatalf("missing vault SSH public key: %v", err)
 	}
 }

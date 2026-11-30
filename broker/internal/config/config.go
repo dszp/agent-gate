@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"golang.org/x/crypto/ssh"
 )
 
 type Origin struct{ Origin, RPID string }
@@ -35,10 +37,10 @@ type Config struct {
 }
 
 type Item struct {
-	Name, Kind, Label, Ref, Storage, Mode string
-	Uses                                  int
-	Default, Max                          time.Duration
-	Projects                              []string
+	Name, Kind, Label, Ref, Storage, Mode, PublicKey string
+	Uses                                             int
+	Default, Max                                     time.Duration
+	Projects                                         []string
 }
 
 type Preset struct {
@@ -94,15 +96,16 @@ type rawItems struct {
 }
 
 type rawItem struct {
-	Kind     string   `toml:"kind"`
-	Label    string   `toml:"label"`
-	Ref      string   `toml:"ref"`
-	Storage  string   `toml:"storage"`
-	Mode     string   `toml:"mode"`
-	Uses     int      `toml:"uses"`
-	Default  string   `toml:"default"`
-	Max      string   `toml:"max"`
-	Projects []string `toml:"projects"`
+	Kind      string   `toml:"kind"`
+	Label     string   `toml:"label"`
+	Ref       string   `toml:"ref"`
+	Storage   string   `toml:"storage"`
+	PublicKey string   `toml:"public_key"`
+	Mode      string   `toml:"mode"`
+	Uses      int      `toml:"uses"`
+	Default   string   `toml:"default"`
+	Max       string   `toml:"max"`
+	Projects  []string `toml:"projects"`
 }
 
 type rawPreset struct {
@@ -138,8 +141,36 @@ func Load(opgatePath, itemsPath string) (*Config, *Items, error) {
 	return cfg, items, nil
 }
 
-func decodeStrict(path string, v any) error {
-	md, err := toml.DecodeFile(path, v)
+// LoadCandidate overlays a single file snapshot on the installed configuration.
+func LoadCandidate(opgatePath, itemsPath, kind string, data []byte) (*Config, *Items, error) {
+	var cfg *Config
+	var items *Items
+	var err error
+	switch kind {
+	case "opgate":
+		cfg, err = loadConfig(opgatePath, data)
+		if err == nil {
+			items, err = loadItems(itemsPath)
+		}
+	case "items":
+		cfg, err = loadConfig(opgatePath)
+		if err == nil {
+			items, err = loadItems(itemsPath, data)
+		}
+	default:
+		err = fmt.Errorf("unknown config kind %q", kind)
+	}
+	return cfg, items, err
+}
+
+func decodeStrict(path string, v any, snapshot ...[]byte) error {
+	var md toml.MetaData
+	var err error
+	if len(snapshot) != 0 {
+		md, err = toml.Decode(string(snapshot[0]), v)
+	} else {
+		md, err = toml.DecodeFile(path, v)
+	}
 	if err != nil {
 		return err
 	}
@@ -161,9 +192,9 @@ func durOr(key, s string, def time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
-func loadConfig(path string) (*Config, error) {
+func loadConfig(path string, snapshot ...[]byte) (*Config, error) {
 	var r rawConfig
-	if err := decodeStrict(path, &r); err != nil {
+	if err := decodeStrict(path, &r, snapshot...); err != nil {
 		return nil, err
 	}
 	c := &Config{
@@ -236,25 +267,27 @@ func loadConfig(path string) (*Config, error) {
 		}
 		c.Tiers[name] = t
 	}
+	accounts := map[string]bool{}
 	for _, a := range r.Account {
-		if a.Name == "" {
-			return nil, fmt.Errorf("account without a name")
+		if !accountName.MatchString(a.Name) || accounts[a.Name] {
+			return nil, fmt.Errorf("invalid or duplicate account name %q", a.Name)
 		}
+		accounts[a.Name] = true
 		c.Accounts = append(c.Accounts, Account{a.Name, a.Sets})
 	}
 	return c, nil
 }
 
-func loadItems(path string) (*Items, error) {
+func loadItems(path string, snapshot ...[]byte) (*Items, error) {
 	var r rawItems
-	if err := decodeStrict(path, &r); err != nil {
+	if err := decodeStrict(path, &r, snapshot...); err != nil {
 		return nil, err
 	}
 	out := &Items{Items: map[string]Item{}, Presets: map[string]Preset{}}
 	for name, ri := range r.Item {
 		it := Item{
 			Name: name, Kind: ri.Kind, Label: ri.Label, Ref: ri.Ref,
-			Storage: ri.Storage, Mode: ri.Mode, Uses: ri.Uses, Projects: ri.Projects,
+			Storage: ri.Storage, PublicKey: ri.PublicKey, Mode: ri.Mode, Uses: ri.Uses, Projects: ri.Projects,
 		}
 		if it.Mode == "" {
 			it.Mode = "window"
@@ -302,9 +335,15 @@ func loadItems(path string) (*Items, error) {
 	return out, nil
 }
 
+var accountName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
 var sshGroupName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 
 func validateItem(it Item) error {
+	switch it.Name {
+	case "arm", "open", "all":
+		return fmt.Errorf("reserved item name")
+	}
 	switch it.Kind {
 	case "ssh-group":
 		if !sshGroupName.MatchString(it.Name) {
@@ -316,6 +355,9 @@ func validateItem(it Item) error {
 			ref, err := manifest.ParseRef(it.Ref)
 			if err != nil || !ref.IsIDOnly() {
 				return fmt.Errorf("SSH group needs an ID-only vault reference")
+			}
+			if _, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(it.PublicKey)); err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+				return fmt.Errorf("vault-backed SSH group needs one public_key")
 			}
 		default:
 			return fmt.Errorf("unknown SSH group storage %q", it.Storage)

@@ -118,7 +118,7 @@ type Deps struct {
 	// AdminPayload returns the immutable request fields to sign for an admin row.
 	AdminPayload func(id string) (approve.Payload, bool)
 	// Lock serializes locking with authorization and secret release.
-	Lock func(what string) error
+	Lock func(what grants.Target) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -463,7 +463,18 @@ func label(s string) string {
 }
 
 // displayName looks a ref up in the non-secret names cache.
-func displayName(ref string, names store.NameCache) string {
+func displayName(account, ref string, names store.NameCache) string {
+	if account != "" {
+		if label := names.Items[account+"\x00"+ref]; label != "" {
+			if r, err := manifest.ParseRef(ref); err == nil {
+				if vault := names.AccountVaults[account][r.Vault]; vault != "" {
+					return vault + " / " + label
+				}
+			}
+			return label
+		}
+		return unresolved
+	}
 	r, err := manifest.ParseRef(ref)
 	if err != nil {
 		return unresolved
@@ -548,7 +559,7 @@ func chips(def, max time.Duration) []chip {
 }
 
 func approvalID(a store.Approval) string {
-	h := sha256.Sum256([]byte(a.Project + "\x00" + a.Ref))
+	h := sha256.Sum256([]byte(a.Project + "\x00" + a.Ref + "\x00" + a.Account))
 	return base64.RawURLEncoding.EncodeToString(h[:12])
 }
 
@@ -706,7 +717,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	v.PRF = map[string]bool{"ios": ev.IOS, "macos": ev.MacOS}
 
 	for _, p := range sortedPending(s.d.Store.Pending()) {
-		fields, cut := refText(p.Project, p.Ref, displayName(p.Ref, names))
+		fields, cut := refText(p.Project, p.Ref, accountDisplay(p.Account, displayName(p.Account, p.Ref, names)))
 		v.Pending = append(v.Pending, pendingView{
 			refFields: fields,
 			ID:        p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
@@ -738,7 +749,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	byProject := map[string][]refView{}
 	for _, a := range s.d.Store.Approvals() {
-		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), visible(displayName(a.Ref, names)), stamp(a.ApprovedAt)})
+		byProject[a.Project] = append(byProject[a.Project], refView{approvalID(a), visible(a.Ref), visible(accountDisplay(a.Account, displayName(a.Account, a.Ref, names))), stamp(a.ApprovedAt)})
 	}
 	for _, p := range sortedKeys(byProject) {
 		refs := byProject[p]
@@ -875,6 +886,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	p.PRFRequested = needsSealed(p, extra) && len(s.d.PRFSalt) > 0
 	challenge, stored, err := s.d.Challenges.Issue(p)
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "the selection cannot be approved: "+err.Error())
@@ -892,7 +904,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		"allow":     allow,
 		"expires":   stamp(stored.Exp),
 	}
-	if needsSealed(stored, extra) && len(s.d.PRFSalt) > 0 {
+	if stored.PRFRequested {
 		resp["prfSalt"] = base64.RawURLEncoding.EncodeToString(s.d.PRFSalt)
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -1010,9 +1022,15 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		}
 		if pe.Kind == store.KindAction {
 			p.Once = append(p.Once, id)
+			if pe.Account != "" {
+				if p.OnceTargets == nil {
+					p.OnceTargets = map[string]store.Approval{}
+				}
+				p.OnceTargets[id] = store.Approval{Project: pe.Project, Ref: pe.Ref, Account: pe.Account}
+			}
 			continue
 		}
-		p.Approvals = append(p.Approvals, store.Approval{Project: pe.Project, Ref: pe.Ref, ApprovedAt: now})
+		p.Approvals = append(p.Approvals, store.Approval{Project: pe.Project, Ref: pe.Ref, Account: pe.Account, ApprovedAt: now})
 		p.Pending = append(p.Pending, id)
 	}
 
@@ -1171,18 +1189,18 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 	sensitiveRef := map[string]bool{}
 	for _, id := range p.Pending {
 		pe := x.pending[id]
-		sensitiveRef[pe.Project+"\x00"+pe.Ref] = pe.Sensitive
+		sensitiveRef[pe.Project+"\x00"+pe.Ref+"\x00"+pe.Account] = pe.Sensitive
 	}
 	kind := "Approve"
 	if p.Action == "revoke" {
 		kind = "Revoke"
 	}
 	for _, a := range p.Approvals {
-		add(kind, sensitiveRef[a.Project+"\x00"+a.Ref], a.Project, a.Ref, displayName(a.Ref, names))
+		add(kind, sensitiveRef[a.Project+"\x00"+a.Ref+"\x00"+a.Account], a.Project, a.Ref, accountDisplay(a.Account, displayName(a.Account, a.Ref, names)))
 	}
 	for _, id := range p.Once {
 		pe := x.pending[id]
-		name := displayName(pe.Ref, names)
+		name := accountDisplay(pe.Account, displayName(pe.Account, pe.Ref, names))
 		if pe.Action != "" {
 			name = pe.Action + " · " + name
 		}
@@ -1410,33 +1428,47 @@ func (s *server) deny(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		Kind string `json:"kind"`
 		What string `json:"what"`
 	}
 	if !decode(w, r, &req, true) {
 		return
 	}
+	target := grants.Target{Kind: req.Kind, Name: req.What}
+	if req.Kind == "" {
+		target = grants.LockTarget(req.What)
+	}
 	ev := audit.Event{Type: "web-lock", Result: "ok"}
-	what := req.What
-	switch what {
+	switch target.Kind {
 	case "all":
-		what = ""
-		ev.Tier = "all"
-	case "arm", "open":
-		ev.Tier = what
-	default:
-		if _, ok := s.d.Items.Items[what]; !ok {
+		if target.Name != "" {
 			apiError(w, http.StatusBadRequest, "unknown lock target")
 			return
 		}
-		ev.Item = what
+		ev.Tier = "all"
+	case "tier":
+		if target.Name != "arm" && target.Name != "open" {
+			apiError(w, http.StatusBadRequest, "unknown lock target")
+			return
+		}
+		ev.Tier = target.Name
+	case "item":
+		if _, ok := s.d.Items.Items[target.Name]; !ok {
+			apiError(w, http.StatusBadRequest, "unknown lock target")
+			return
+		}
+		ev.Item = target.Name
+	default:
+		apiError(w, http.StatusBadRequest, "unknown lock target")
+		return
 	}
 	if s.d.Lock != nil {
-		if err := s.d.Lock(what); err != nil {
+		if err := s.d.Lock(target); err != nil {
 			apiError(w, http.StatusConflict, "lock target changed")
 			return
 		}
 	} else {
-		s.d.Grants.Lock(what)
+		s.d.Grants.Lock(target)
 	}
 	s.audit(ev)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1476,7 +1508,7 @@ func (s *server) registerBegin(w http.ResponseWriter, r *http.Request) {
 	// the code is neither needed nor consumed then.
 	if enrol && (req.EnrollCode == "" || !s.d.EnrollCode(req.EnrollCode)) {
 		s.audit(audit.Event{Type: "passkey-enroll", Result: "refused", Detail: "missing or wrong enrolment code"})
-		apiError(w, http.StatusForbidden, "enter the enrolment code from opgate passkey-enroll-code")
+		apiError(w, http.StatusForbidden, "enter the enrolment code from opgate-admin enroll-code")
 		return
 	}
 	ch, err := s.d.Challenges.IssueRegistration()
@@ -1580,4 +1612,11 @@ func (s *server) registerFinish(w http.ResponseWriter, r *http.Request) {
 		"held": true, "registration": req.Challenge,
 		"newPasskey": map[string]string{"id": pk.ID, "spkiSha256": spkiHash(pk.PublicKeySPKI)},
 	})
+}
+
+func accountDisplay(account, label string) string {
+	if account == "" {
+		return label
+	}
+	return "Account " + account + " · " + label
 }

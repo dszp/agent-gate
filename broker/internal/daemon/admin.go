@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -33,10 +36,11 @@ const (
 )
 
 type AdminRequest struct {
-	Op      string
-	Args    []string
-	Input   []byte
-	Payload approve.Payload
+	Op               string
+	Args             []string
+	Input            []byte
+	Payload          approve.Payload
+	RequestID, Token string
 }
 
 type AdminResponse struct {
@@ -155,16 +159,20 @@ func (b *broker) adminConn(c *net.UnixConn, peerUID func(*net.UnixConn) (int, er
 	_ = json.NewEncoder(c).Encode(resp)
 }
 
-func isAdminOp(op string) bool {
-	switch op {
-	case "restart", "reload", "enroll-code", "enroll-token", "enroll-pushover", "ssh-import", "ssh-new":
-		return true
-	default:
-		return false
-	}
-}
-
 func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
+	if req.Op == "reload" {
+		if len(req.Args) != 0 && (len(req.Args) != 2 || !configKind(req.Args[0]) || !hash64.MatchString(req.Args[1])) {
+			return adminError(64, "reload takes an optional config kind and digest")
+		}
+		if err := b.reloadChecked(b.cfgPath, b.itemsPath, b.checkBin, req.Args...); err != nil {
+			b.log(audit.Event{Type: "config-reload", Result: "refused", Detail: err.Error()})
+			return adminError(78, err.Error())
+		}
+		if len(req.Args) != 0 {
+			return AdminResponse{Out: req.Args[1] + "\n"}
+		}
+		return AdminResponse{}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.ctx.Err() != nil {
@@ -187,11 +195,19 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 			return adminError(64, "invalid admin request")
 		}
 		return b.requestAdmin(req.Payload)
-	case "consume":
+	case "validate-config":
+		if len(req.Args) != 1 || !configKind(req.Args[0]) {
+			return adminError(64, "invalid config kind")
+		}
+		if err := b.validateCandidate(req.Args[0], req.Input); err != nil {
+			return adminError(78, err.Error())
+		}
+		return AdminResponse{}
+	case "consume", "approval-status":
 		if len(req.Args) != 2 || !validID.MatchString(req.Args[0]) {
 			return adminError(64, "invalid consume arguments")
 		}
-		return b.consumeAdmin(req.Args[0], req.Args[1])
+		return b.redeemAdmin(req.Args[0], req.Args[1], "", req.Op == "consume")
 	case "cancel":
 		if len(req.Args) != 1 || !validID.MatchString(req.Args[0]) {
 			return adminError(64, "invalid cancel arguments")
@@ -205,10 +221,14 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 		}
 		return AdminResponse{}
 	case "enroll-code", "enroll-token", "enroll-pushover", "ssh-import", "ssh-new":
-		if req.Op != "enroll-code" || len(b.store.Passkeys()) != 0 {
-			if !b.takeAdminTicket(req.Op) {
+		target, ok := enrollmentTarget(req.Op, req.Args)
+		if !ok || len(req.Input) > adminMaxSecret {
+			return adminError(64, "invalid enrollment arguments")
+		}
+		if req.Op != "enroll-code" || len(b.store.Passkeys()) != 0 || req.RequestID != "" {
+			if r := b.redeemAdmin(req.RequestID, req.Token, target, true); r.Code != 0 {
 				b.log(audit.Event{Type: "admin-refused", Result: "refused", Word: "denied", Detail: req.Op})
-				return adminError(78, "operation requires a consumed approval")
+				return r
 			}
 		}
 		return b.enroll(req)
@@ -218,8 +238,8 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 }
 
 func validAdminPayload(p approve.Payload) bool {
-	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.Approvals)+len(p.Deny)+len(p.Nonce) != 0 ||
-		p.Unlock != nil || p.NewPasskey != nil || !p.Exp.IsZero() {
+	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce) != 0 ||
+		p.Unlock != nil || p.NewPasskey != nil || p.PRFRequested || !p.Exp.IsZero() {
 		return false
 	}
 	switch p.Action {
@@ -228,7 +248,7 @@ func validAdminPayload(p approve.Payload) bool {
 	case "config":
 		return p.Admin == "" && p.Install == nil && p.Config != nil && (p.Config.File == "opgate" || p.Config.File == "items") && hash64.MatchString(p.Config.NewSHA256)
 	case "admin":
-		return p.Install == nil && p.Config == nil && isAdminOp(p.Admin)
+		return p.Install == nil && p.Config == nil && validAdminTarget(p.Admin)
 	default:
 		return false
 	}
@@ -257,6 +277,9 @@ func (b *broker) requestAdmin(p approve.Payload) AdminResponse {
 	row, err := b.store.AddPending(store.Pending{ID: id, Kind: store.KindAction, Action: what,
 		Admin: &store.AdminApproval{Payload: raw, TokenHash: a.digest, Expires: a.expires}})
 	if err != nil {
+		if errors.Is(err, store.ErrPendingFull) {
+			return adminError(71, "approval queue is full")
+		}
 		return adminError(70, "could not queue admin approval")
 	}
 	b.admin[id] = a
@@ -317,7 +340,29 @@ func (b *broker) approveAdmin(p approve.Payload, pk string) error {
 	return nil
 }
 
-func (b *broker) consumeAdmin(id, tok string) AdminResponse {
+func enrollmentTarget(op string, args []string) (string, bool) {
+	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
+	if !ok || len(args) != count || slices.ContainsFunc(args, func(s string) bool { return !enrollmentName.MatchString(s) }) {
+		return "", false
+	}
+	return strings.Join(append([]string{op}, args...), " "), true
+}
+
+var enrollmentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+func validAdminTarget(target string) bool {
+	if target == "restart" || target == "reload" {
+		return true
+	}
+	parts := strings.Split(target, " ")
+	_, ok := enrollmentTarget(parts[0], parts[1:])
+	return ok
+}
+
+func (b *broker) redeemAdmin(id, tok, target string, consume bool) AdminResponse {
+	if id == "" || tok == "" {
+		return adminError(78, "operation requires a request credential")
+	}
 	a := b.admin[id]
 	digest := sha256.Sum256([]byte(tok))
 	if a == nil || subtle.ConstantTimeCompare(digest[:], a.digest[:]) != 1 || !time.Now().Before(a.expires) {
@@ -329,29 +374,25 @@ func (b *broker) consumeAdmin(id, tok string) AdminResponse {
 	case store.AdminPending:
 		return adminError(77, "approval pending")
 	}
-	if err := b.store.RemovePending(id); err != nil {
-		return adminError(70, "could not consume approval")
+	if !consume {
+		return AdminResponse{}
 	}
-	delete(b.admin, id)
-	switch a.payload.Admin {
-	case "enroll-code", "enroll-token", "enroll-pushover", "ssh-import", "ssh-new":
-		b.adminTickets[a.payload.Admin] = append(b.adminTickets[a.payload.Admin], a.expires)
+	if target == "" {
+		if a.payload.Action == "admin" && a.payload.Admin != "restart" && a.payload.Admin != "reload" {
+			return adminError(78, "redeem enrollment with the enrollment operation")
+		}
+	} else if a.payload.Action != "admin" || a.payload.Admin != target {
+		return adminError(78, "enrollment target does not match the approval")
+	}
+	published, err := b.store.ConsumeAdmin(id)
+	if published {
+		delete(b.admin, id)
+	}
+	if err != nil {
+		return adminError(70, "could not durably consume approval")
 	}
 	b.log(audit.Event{Type: "admin-consume", Result: "ok", Detail: a.payload.Action + " " + id})
 	return AdminResponse{}
-}
-
-func (b *broker) takeAdminTicket(op string) bool {
-	tickets := b.adminTickets[op]
-	if len(tickets) == 0 {
-		return false
-	}
-	if len(tickets) == 1 {
-		delete(b.adminTickets, op)
-	} else {
-		b.adminTickets[op] = tickets[1:]
-	}
-	return true
 }
 
 func (b *broker) expireAdmin() {
@@ -366,19 +407,7 @@ func (b *broker) expireAdmin() {
 		}
 		delete(b.admin, id)
 	}
-	for op, ts := range b.adminTickets {
-		var live []time.Time
-		for _, t := range ts {
-			if now.Before(t) {
-				live = append(live, t)
-			}
-		}
-		if len(live) == 0 {
-			delete(b.adminTickets, op)
-		} else {
-			b.adminTickets[op] = live
-		}
-	}
+
 }
 
 func (b *broker) enroll(req AdminRequest) AdminResponse {
@@ -422,7 +451,8 @@ func (b *broker) enroll(req AdminRequest) AdminResponse {
 				// fails, drop the previous unlocks and require a fresh discovery.
 				err = b.discover(ctx, b.cfg, b.items)
 				if err != nil {
-					b.grants.Lock("")
+					b.grants.Lock(grants.All())
+					b.cancelOpenIfChanged()
 					b.clearOnce()
 				}
 			}
@@ -436,6 +466,23 @@ func (b *broker) enroll(req AdminRequest) AdminResponse {
 	}
 	b.log(audit.Event{Type: "admin-operation", Result: "ok", Detail: req.Op})
 	return AdminResponse{Out: out}
+}
+
+func configKind(kind string) bool { return kind == "opgate" || kind == "items" }
+
+func (b *broker) validateCandidate(kind string, data []byte) error {
+	if len(data) > adminMaxSecret {
+		return errors.New("config candidate is too large")
+	}
+	cfg, items, err := config.LoadCandidate(b.cfgPath, b.itemsPath, kind, data)
+	if err != nil {
+		return err
+	}
+	if err = b.validateReload(cfg, items, b.checkBin); err != nil {
+		return err
+	}
+	_, err = b.makePage(cfg, items)
+	return err
 }
 
 func (b *broker) enrollmentKey() error {

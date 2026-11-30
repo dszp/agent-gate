@@ -42,6 +42,7 @@ type Pushover struct {
 	Token        func() ([]byte, error)
 	User         string
 	Clock        grants.Clock
+	OnSent       func()
 	NotifyMax    int
 	NotifyWindow time.Duration
 
@@ -135,6 +136,9 @@ func (p *Pushover) notify(key, title, msg, link string, priority1 bool) error {
 		p.dropped += pending
 		p.mu.Unlock()
 		return err
+	}
+	if p.OnSent != nil {
+		p.OnSent()
 	}
 	return nil
 }

@@ -86,6 +86,14 @@ func (r Ref) Covers(o Ref) bool {
 	return r == o
 }
 
+// Identity normalizes the optional section for globally identified fields.
+func (r Ref) Identity() Ref {
+	if idRe.MatchString(r.Field) {
+		r.Section = ""
+	}
+	return r
+}
+
 // String returns the canonical op:// text for r. It is the key approvals are
 // recorded under, so it must not vary for equal refs.
 func (r Ref) String() string {

@@ -101,7 +101,7 @@ case "\$2" in
            if [[ -e "$TMP/reply" ]]; then cat "$TMP/reply"; else
                printf '%s %s\\n' req-42 "$TOKEN"
            fi;;
-  consume) [[ \$3 == req-42 && \$4 == --token-file && \$(stat -c '%a' "\$5") == 600 &&
+  consume|approval-status) [[ \$3 == req-42 && \$4 == --token-file && \$(stat -c '%a' "\$5") == 600 &&
                 \$(cat "\$5") == "$TOKEN" ]] || exit 79
            if [[ -e "$TMP/hold_consume" ]]; then
                touch "$TMP/consuming"
@@ -112,6 +112,10 @@ case "\$2" in
            fi
            exit "\$(cat "$TMP/consume_rc" 2>/dev/null || echo 77)";;
   cancel) exit 0;;
+  reload) if [[ \$3 == --kind ]]; then
+              [[ ! -e "$TMP/reload_refused" ]] || exit 78
+              printf '%s\n' "\$6"
+          fi;;
   validate-config) exit "\$(cat "$TMP/validate_rc" 2>/dev/null || echo 0)";;
   *) cat > "$TMP/admin_stdin.\$2"; echo "ran \$2";;
 esac
@@ -502,7 +506,13 @@ test_config() {
     assert_eq "config mode" "$(stat -c '%a' "$R/etc/opgate/items.toml")" "644"
     assert_contains "config request" "$(stub_log)" "admin request config --file items --diff-file"
     assert_contains "config validated by installed binary" "$(stub_log)" "admin validate-config --file"
-    assert_contains "config reload" "$(stub_log)" "systemctl reload opgate"
+    assert_contains "config reload" "$(stub_log)" "opgate admin reload --kind items --sha256"
+    assert_contains "config validation checks live state" "$(stub_log)" "--kind items --live"
+    touch "$TMP/reload_refused"
+    rc=0; out="$(printf 'next = 2\n' | bash "$ADMIN" config items 2>&1)" || rc=$?
+    assert_exit "reload refusal fails config command" "$rc" "1"
+    assert_eq "reload refusal restores original config" "$(cat "$R/etc/opgate/items.toml")" "new = 1"
+    assert_contains "reload refusal reports rollback" "$out" "restored previous file"
     teardown
 }
 
@@ -517,7 +527,7 @@ test_restart_reload_need_grant() {
     assert_exit "reload approved" "$rc" "0"
     assert_contains "reload request" "$(stub_log)" "admin request admin --op reload"
     assert_contains "reload consume" "$(stub_log)" "admin consume req-42 --token-file"
-    assert_contains "reloaded" "$(stub_log)" "systemctl reload opgate"
+    assert_contains "reloaded" "$(stub_log)" "opgate admin reload"
     teardown
 }
 
@@ -535,8 +545,10 @@ test_enrolment_local_only() {
     printf 'tok-secret\n' > "$TMP/tok"
     rc=0; out="$(script -qec "bash '$ADMIN' enroll-token acct set1 < '$TMP/tok'" /dev/null </dev/null 2>&1)" || rc=$?
     assert_exit "enroll-token ok" "$rc" "0"
-    assert_contains "enroll grant requested" "$(stub_log)" "admin request admin --op enroll-token"
-    assert_contains "enroll ran" "$(stub_log)" "opgate admin enroll-token acct set1"
+    assert_contains "enroll grant requested" "$(stub_log)" "admin request admin --op enroll-token acct set1"
+    assert_contains "enroll ran" "$(stub_log)" "opgate admin enroll-token acct set1 --request req-42 --token-file"
+    assert_contains "enrollment polls without consuming" "$(stub_log)" "admin approval-status req-42"
+    assert_not_contains "enrollment has no standalone consume" "$(stub_log)" "admin consume req-42"
     assert_not_contains "token never in argv" "$(stub_log)" "tok-secret"
     assert_eq "token on stdin" "$(cat "$TMP/admin_stdin.enroll-token" 2>/dev/null)" "tok-secret"
     teardown
@@ -636,6 +648,8 @@ test_install_sh_apply() {
     assert_eq "state 0700"   "$(stat -c '%a' "$R/var/lib/opgate")" "700"
     assert_eq "log 0750"     "$(stat -c '%a' "$R/var/log/opgate")" "750"
     assert_eq "build 0710"   "$(stat -c '%a' "$R/var/lib/opgate-build")" "710"
+    assert_contains "fresh install has the sealed SSH example" "$(cat "$R/etc/opgate/items.toml")" "[item.ssh-example]"
+    assert_not_contains "fresh install leaves vault refs and preset disabled" "$(grep -E '^\[(item\.(ansible-vault|example-api-token)|preset\.deploy)\]' "$R/etc/opgate/items.toml" || true)" "["
     assert_eq "etc 0755"     "$(stat -c '%a' "$R/etc/opgate")" "755"
     assert_eq "admin 0755"   "$(stat -c '%a' "$R/usr/local/sbin/opgate-admin")" "755"
     assert_eq "sudoers 0440" "$(stat -c '%a' "$R/etc/sudoers.d/opgate")" "440"

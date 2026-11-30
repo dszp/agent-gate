@@ -34,6 +34,7 @@ type Group struct {
 	key        func() (ssh.Signer, error)
 	log        func(audit.Event)
 	serveAudit func(audit.Event) error
+	signGuard  func() (check func() error, done func(), err error)
 }
 
 var _ agent.ExtendedAgent = (*Group)(nil)
@@ -62,6 +63,11 @@ func (g *Group) SetServeAudit(write func(audit.Event) error) {
 	g.serveAudit = write
 }
 
+// SetSignGuard protects both signing and the served audit with one authorization.
+func (g *Group) SetSignGuard(guard func() (check func() error, done func(), err error)) {
+	g.signGuard = guard
+}
+
 // List advertises the group's public key, or nothing while not listable so
 // ssh moves on to its next identity instead of failing.
 func (g *Group) List() ([]*agent.Key, error) {
@@ -83,7 +89,7 @@ func (g *Group) refuse(word string, err error) (*ssh.Signature, error) {
 
 // SignWithFlags signs an SSH userauth request, honoring rsa-sha2-256/512
 // flags for RSA keys. Order: key match, payload check, acquire, key fetch.
-func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (result *ssh.Signature, resultErr error) {
 	if g.pub == nil || !bytes.Equal(key.Marshal(), g.pub.Marshal()) {
 		return g.refuse("unknown-key", errors.New("unknown key"))
 	}
@@ -98,9 +104,28 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if err != nil {
 		return g.refuse("key-unavailable", err)
 	}
+	check, release := func() error { return nil }, func() {}
+	if g.signGuard != nil {
+		check, release, err = g.signGuard()
+		if err != nil {
+			return g.refuse("locked", err)
+		}
+	}
+	defer func() {
+		release()
+		if resultErr != nil {
+			g.log(audit.Event{Type: "ssh-sign", Item: g.name, Result: "refused", Word: "sign-failed"})
+		}
+	}()
+	if err := check(); err != nil {
+		return nil, err
+	}
 	sig, err := signWith(s, data, flags)
 	if err != nil {
-		return g.refuse("sign-failed", err)
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err
 	}
 	detail := fmt.Sprintf("fp=%s alg=%s data=%d bytes user=%q", ssh.FingerprintSHA256(g.pub), sig.Format, len(data), user)
 	if host != "" {
@@ -113,6 +138,9 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		}
 	} else {
 		g.log(event)
+	}
+	if err := check(); err != nil {
+		return nil, err
 	}
 	return sig, nil
 }

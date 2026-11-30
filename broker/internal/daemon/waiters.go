@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -54,9 +55,13 @@ func (b *broker) releaseWaiter(id string, w *waiter) {
 		b.store.AdjustWaiting(id, -1)
 		break
 	}
+	b.discardOnce(w)
+	b.lockIdle()
+}
+
+func (b *broker) discardOnce(w *waiter) {
 	delete(b.onceKeys, w.key)
 	b.grants.UseOnce(w.key)
-	b.lockIdle()
 }
 
 func (b *broker) answer(id, word string, once bool) {
@@ -92,7 +97,20 @@ func (b *broker) clearOnce() {
 	clear(b.onceKeys)
 }
 
-func waitFor(ctx context.Context, timeout time.Duration, w *waiter) rpc.Resp {
+func (b *broker) waitFor(ctx context.Context, timeout time.Duration, row store.Pending, w *waiter) (res rpc.Resp) {
+	b.mu.Lock()
+	e := audit.Event{Type: "wait-start", Result: "pending", Project: row.Project, Ref: row.Ref, Account: row.Account, Detail: row.ID}
+	b.log(e)
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		e.Type, e.Result, e.Word = "wait-end", "ok", res.Word
+		if res.Word != "" {
+			e.Result = "refused"
+		}
+		b.log(e)
+	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {

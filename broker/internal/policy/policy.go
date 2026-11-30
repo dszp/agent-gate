@@ -103,7 +103,8 @@ type Request struct {
 	// OnceAvailable: the daemon holds an unredeemed one-time grant bound to
 	// this request. Decide never consumes it; see Decision.NeedsOnce.
 	OnceAvailable bool
-	Account       string // optional: restrict vault resolution to this account
+	Resolved      *manifest.Ref // canonical target resolved by the daemon for this request
+	Account       string        // optional: restrict vault resolution to this account
 }
 
 type Decision struct {
@@ -134,7 +135,7 @@ type resolved struct {
 }
 
 func (r resolved) refuse(word, detail string) Decision {
-	return Decision{Word: word, Detail: detail, Key: r.key, DenyKey: r.denyKey}
+	return Decision{Word: word, Detail: detail, Token: r.tok, Key: r.key, DenyKey: r.denyKey}
 }
 
 func (r resolved) pend(kind, detail string, sensitive bool) Decision {
@@ -187,7 +188,11 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 		}
 	}
 
-	res, rerr := resolve(d.Vaults, *req.Ref, req.Account)
+	target := *req.Ref
+	if req.Resolved != nil {
+		target = *req.Resolved
+	}
+	res, rerr := resolve(d.Vaults, target, req.Account)
 	if rerr != nil {
 		return *rerr
 	}
@@ -198,7 +203,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 		return res.refuse(WordNameRef, "use IDs, not names")
 	}
 
-	item := idx.lookup(res.vaultID, req.Ref.Item)
+	item := idx.lookup(res.vaultID, target.Item)
 	if item == nil && res.tok.Set == setSensitive {
 		return res.refuse(WordLocked, detailLocked)
 	}
@@ -286,9 +291,6 @@ func sensitiveChain(req Request, d Deps, res resolved, item config.Item, listed 
 	}
 	if !d.Approvals.IsApproved(req.Project.Root, res.key) {
 		return res.pend(PendRef, "reference awaits approval", true)
-	}
-	if !d.Grants.Armed() {
-		return res.refuse(WordLocked, detailLocked)
 	}
 	out := res.allow(ModeSensitive, true)
 	switch item.Mode {

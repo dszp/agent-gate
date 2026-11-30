@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/policy"
@@ -71,8 +73,10 @@ func (b *broker) loadManifest(ctx context.Context, f *os.File, label string, uid
 }
 
 type refRequest struct {
-	raw string
-	ref manifest.Ref
+	raw     string
+	ref     manifest.Ref
+	target  manifest.Ref
+	account string
 }
 
 var templateRef = regexp.MustCompile(`\{\{[ \t]*(op://[^{}\r\n]+?)[ \t]*\}\}`)
@@ -122,7 +126,7 @@ func requestedRefs(req rpc.Req, p *manifest.Project, vaultPassword string) ([]re
 		if strings.ContainsAny(s, "\x00\r\n") {
 			return nil, failure(rpc.WordBadRequest, "invalid reference characters")
 		}
-		out = append(out, refRequest{s, r})
+		out = append(out, refRequest{raw: s, ref: r})
 	}
 	return out, rpc.Resp{}
 }
@@ -168,7 +172,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		if len(req.Args) > 0 {
 			what = req.Args[0]
 		}
-		err := b.lock(what)
+		err := b.lock(grants.LockTarget(what))
 		b.mu.Unlock()
 		if err != nil {
 			return failure("not_found", err.Error()), nil
@@ -202,6 +206,9 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		return rpc.Resp{OK: true, Out: req.Stdin, Values: map[string]string{}}, nil
 	}
 
+	if res := b.resolveRefs(ctx, req, p, refs); res.Word != "" {
+		return res, nil
+	}
 	end := time.Now().Add(wait)
 	held := map[string]*waiter{}
 	holding := false
@@ -230,7 +237,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		var refused rpc.Resp
 		decisions := make([]policy.Decision, len(refs))
 		for i, r := range refs {
-			d := b.decide(req, p, r, b.onceAvailable(once[r.raw]))
+			d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.Identity().String())]))
 			decisions[i] = d
 			if d.Allow {
 				continue
@@ -240,9 +247,9 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 				break
 			}
 			if pending == nil {
-				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive}
+				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive}
 				if row.Kind == store.KindAction {
-					row.Action = req.Op + " " + r.raw
+					row.Action = req.Op + " " + d.Key
 				}
 				pending = &row
 			}
@@ -256,7 +263,8 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 				b.mu.Unlock()
 				return rpc.Resp{OK: true, Out: []byte("available\n")}, nil
 			}
-			return b.serveRefs(ctx, req, p, refs, decisions, once, event), nil // releases b.mu
+			res := b.serveRefs(ctx, req, p, refs, decisions, once, event, &commit) // releases b.mu
+			return res, commit
 		}
 		if wait > 0 && !holding && b.nwait >= min(3, b.cfg.MaxWaiters) {
 			b.mu.Unlock()
@@ -272,8 +280,12 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		row, err := b.store.AddPending(*pending)
 		if err != nil {
 			b.mu.Unlock()
+			if errors.Is(err, store.ErrPendingFull) {
+				return failure("unavailable", "approval queue is full"), nil
+			}
 			return internal(), nil
 		}
+		b.scheduleDisplay(row)
 		b.notify(row, wait > 0)
 		if wait <= 0 {
 			b.mu.Unlock()
@@ -286,11 +298,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		w := b.addWaiter(row)
 		held[row.ID] = w
 		b.mu.Unlock()
-		if r := waitFor(ctx, time.Until(end), w); r.Word != "" {
+		if r := b.waitFor(ctx, time.Until(end), row, w); r.Word != "" {
 			return r, nil
 		}
 		if w.once {
-			once[row.Ref] = w
+			once[refIdentity(row.Account, row.Ref)] = w
 		} else {
 			b.releaseWaiter(row.ID, w)
 			delete(held, row.ID)
@@ -299,22 +311,20 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 }
 
 func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once bool) policy.Decision {
-	q := policy.Request{Verb: req.Op, Project: p, Ref: &r.ref, Reason: req.Reason, Account: req.Account, OnceAvailable: once}
+	target := r.target.Identity()
+	q := policy.Request{Verb: req.Op, Project: p, Ref: &r.ref, Resolved: &target, Reason: req.Reason, Account: r.account, OnceAvailable: once}
 	if req.Op == "check" || req.Op == "vault-pass" {
 		q.Verb = "read"
 	}
 	if req.Op == "check" {
 		q.Reason = "availability check"
 	}
-	deps := policy.Deps{Grants: b.grants, Approvals: b.store, Denies: b.store, Vaults: vaults{b.names}}
+	v := accountVaults{vaults{b.names}, r.account, b.writeRoutes}
+	deps := policy.Deps{Grants: b.grants, Approvals: accountApprovals{b.store, r.account}, Denies: accountDenies{b.store, r.account, target}, Vaults: v}
 	// A duplicate still routes to its first sorted token. Membership in the
 	// sensitive set prevents a non-sensitive route from serving that vault.
-	v := vaults{b.names}
-	id := r.ref.Vault
-	key, ok := v.ByID(id)
-	if !ok && !r.ref.IsIDOnly() {
-		id, key, _ = v.ByName(r.ref.Vault, req.Account)
-	}
+	id := r.target.Vault
+	key, _ := v.ByID(id)
 	if b.names.SensitiveVaults[id] && key.Set != "sensitive" {
 		return policy.Decision{Word: "locked", Detail: "sensitive vault"}
 	}
@@ -323,16 +333,31 @@ func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once boo
 		q.OnceAvailable = true
 		if candidate := policy.Decide(q, deps, *b.items, b.cfg, time.Now()); candidate.Allow && candidate.NeedsOnce {
 			candidate.Allow, candidate.NeedsOnce, candidate.Pend = false, false, true
+			candidate.DenyKey = refIdentity(r.account, target.String())
 			candidate.PendKind, candidate.Word, candidate.Detail = policy.PendAction, "not_approved", "one-time approval requested"
 			return candidate
 		}
 	}
+	d.DenyKey = target.String()
+	if r.account != "" {
+		d.DenyKey = refIdentity(r.account, d.DenyKey)
+	}
 	return d
 }
 
-// serveRefs reserves no grant during op I/O. It rechecks the policy and
-// consumes budgets/once grants atomically before releasing the response.
-func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project, refs []refRequest, ds []policy.Decision, once map[string]*waiter, event audit.Event) rpc.Resp {
+type budgetReservation struct {
+	item  string
+	lease grants.Lease
+}
+
+// availableBudget excludes responses whose delivery is still being settled.
+func (b *broker) availableBudget(item string, lease grants.Lease) int {
+	return b.grants.BudgetLeft(item) - b.budgetReservations[budgetReservation{item, lease}]
+}
+
+// serveRefs rechecks authorization after backend I/O. Only audited reads
+// reserve budget before handing the response to the transport.
+func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project, refs []refRequest, ds []policy.Decision, once map[string]*waiter, event audit.Event, commit *func(bool)) rpc.Resp {
 	cfg := b.cfg
 	workCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -357,11 +382,9 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	b.mu.Unlock()
 	values := make(map[string]string, len(refs))
 	for i, r := range refs {
-		target := r.ref
-		target.Vault, _, _ = strings.Cut(ds[i].DenyKey, "/")
-		value, err := runner.Read(workCtx, tokens[ds[i].Token], target.String())
+		value, err := runner.Read(workCtx, tokens[ds[i].Token], r.target.Identity().String())
 		if err != nil {
-			return failure("not_found", "1Password read failed")
+			return opFailure(err)
 		}
 		values[r.raw] = string(value)
 		clear(value)
@@ -374,9 +397,9 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	if b.cfg != cfg {
 		return failure("locked", "configuration changed")
 	}
-	budgets := map[string]int{}
+	budgets := map[budgetReservation]int{}
 	for i, r := range refs {
-		d := b.decide(req, p, r, b.onceAvailable(once[r.raw]))
+		d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.Identity().String())]))
 		if !d.Allow || d.Token != ds[i].Token {
 			if d.Word == "locked" {
 				return failure("expired", "unlock ended while serving")
@@ -385,30 +408,17 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 		}
 		ds[i] = d
 		if d.UseBudget != "" {
-			budgets[d.UseBudget]++
+			budgets[budgetReservation{d.UseBudget, b.grants.Lease(grants.Item(d.UseBudget))}]++
 		}
 	}
-	for item, n := range budgets {
-		if b.grants.BudgetLeft(item) < n {
+	for reservation, n := range budgets {
+		if b.availableBudget(reservation.item, reservation.lease) < n {
 			return failure("locked", "budget exhausted")
 		}
 	}
-	for i, d := range ds {
-		if d.NeedsOnce {
-			w := once[refs[i].raw]
-			if w == nil || !b.grants.UseOnce(w.key) {
-				return failure("expired", "one-time approval expired")
-			}
-			delete(b.onceKeys, w.key)
-		}
-		if d.UseBudget != "" && !b.grants.UseBudget(d.UseBudget) {
-			return failure("expired", "unlock expired")
-		}
-	}
-	defer b.lockIdle()
 	for i, r := range refs {
 		e := event
-		e.Type, e.Result, e.Ref, e.Tier, e.Account = "served", "served", r.raw, ds[i].Mode, ds[i].Token.Account
+		e.Type, e.Result, e.Ref, e.Tier, e.Account = "served", "served", r.target.Identity().String(), ds[i].Mode, ds[i].Token.Account
 		// A failed append/rotation is ambiguous. Never retry the event or
 		// return a secret unless this call confirmed the audit write.
 		if err := b.writeAudit(e); err != nil {
@@ -421,11 +431,64 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 			b.markUse("open")
 		case policy.ModeSensitive:
 			for name, item := range b.items.Items {
-				if item.Kind == "op-ref" && sameItem(item.Ref, r.raw) {
+				if item.Kind == "op-ref" && sameItem(item.Ref, r.target.String()) {
 					b.markUse(name)
 					break
 				}
 			}
+		}
+	}
+	if ctx.Err() != nil {
+		return failure("unavailable", "connection closed")
+	}
+	for i, d := range ds {
+		ref := refs[i]
+		final := b.decide(req, p, ref, b.onceAvailable(once[refIdentity(ref.account, ref.target.Identity().String())]))
+		if !final.Allow || final.Mode != d.Mode || final.Token != d.Token {
+			return failure("expired", "authorization ended while serving")
+		}
+	}
+
+	if b.budgetReservations == nil {
+		b.budgetReservations = map[budgetReservation]int{}
+	}
+	for reservation, n := range budgets {
+		b.budgetReservations[reservation] += n
+	}
+	issued := map[*waiter]bool{}
+	for i, d := range ds {
+		if d.NeedsOnce {
+			w := once[refIdentity(refs[i].account, refs[i].target.Identity().String())]
+			if !issued[w] {
+				b.grants.UseOnce(w.key)
+				delete(b.onceKeys, w.key)
+				issued[w] = true
+			}
+		}
+	}
+	*commit = func(mayHaveDelivered bool) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		defer b.lockIdle()
+		for reservation, n := range budgets {
+			b.budgetReservations[reservation] -= n
+			if b.budgetReservations[reservation] == 0 {
+				delete(b.budgetReservations, reservation)
+			}
+			if mayHaveDelivered && b.grants.Lease(grants.Item(reservation.item)) == reservation.lease {
+				for range n {
+					b.grants.UseBudget(reservation.item)
+				}
+			}
+		}
+		for i, d := range ds {
+			e := event
+			e.Type, e.Result = "grant-use", "ok"
+			if !mayHaveDelivered {
+				e.Type, e.Result = "delivery-failed", "failed"
+			}
+			e.Ref, e.Account, e.Tier = refs[i].target.Identity().String(), d.Token.Account, d.Mode
+			b.log(e)
 		}
 	}
 	switch req.Op {
@@ -453,18 +516,22 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	if row.Action != "" {
 		what = row.Action
 	}
+	if row.Account != "" {
+		what = "Account " + row.Account + " · " + what
+	}
 	b.sendNotification(func() error { return p.Pending(row.Project, what, row.Reason, link, waiting) })
 }
 
-func (b *broker) lock(what string) error {
-	if what != "" && what != "arm" && what != "open" {
-		if _, ok := b.items.Items[what]; !ok {
+func (b *broker) lock(target grants.Target) error {
+	if target.Kind == "item" {
+		if _, ok := b.items.Items[target.Name]; !ok {
 			return fmt.Errorf("unknown lock target")
 		}
 	}
-	b.grants.Lock(what)
+	b.grants.Lock(target)
+	b.cancelOpenIfChanged()
 	b.clearOnce()
 	b.lockIdle()
-	b.log(audit.Event{Type: "lock", Item: what, Result: "ok"})
+	b.log(audit.Event{Type: "lock", Item: target.Name, Result: "ok"})
 	return nil
 }

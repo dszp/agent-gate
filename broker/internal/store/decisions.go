@@ -53,7 +53,7 @@ func (s *Store) ResolvePending(ids []string, approvals []Approval, cooldown time
 	nextApprovals := slices.Clone(s.approvals)
 	for _, a := range approvals {
 		nextApprovals = slices.DeleteFunc(nextApprovals, func(x Approval) bool {
-			return x.Project == a.Project && x.Ref == a.Ref
+			return x.Project == a.Project && x.Ref == a.Ref && x.Account == a.Account
 		})
 		nextApprovals = append(nextApprovals, a)
 	}
@@ -101,6 +101,26 @@ func (s *Store) RevokeApprovals(approvals []Approval) error {
 	}
 	s.approvals = next
 	return nil
+}
+
+// ConsumeAdmin removes an approved row and requires durable publication.
+// published reports whether memory and the current directory entry have changed.
+func (s *Store) ConsumeAdmin(id string) (published bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := slices.Clone(s.pending)
+	i := slices.IndexFunc(next, func(row Pending) bool {
+		return row.ID == id && row.Admin != nil && row.Admin.Status == AdminApproved
+	})
+	if i < 0 {
+		return false, fmt.Errorf("store: no approved admin request")
+	}
+	next = slices.Delete(next, i, i+1)
+	err = s.writeSnapshot(fileDecisions, decisionState{s.approvals, next, s.denies}, func() {
+		s.pending = next
+		published = true
+	})
+	return published, err
 }
 
 // AdjustWaiting changes a live count without requiring a disk write. Open

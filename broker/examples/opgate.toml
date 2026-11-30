@@ -1,9 +1,11 @@
 # opgate.toml: broker settings. Durations are "30m", "4h", "1d"; a bare number is hours.
+# Use a root-owned executable on a root-controlled path. The broker also checks symlink targets.
 op_bin = "/usr/bin/op"
 ts_hostname = "opgate"
 ts_state_dir = "/var/lib/opgate/tsnet"
 pushover_user = "<pushover-user-key>"
 
+# Named refs require an unlock to resolve IDs. Select an account when a vault name is ambiguous.
 require_id_refs = true
 require_prf = false
 wait_max = "10m"

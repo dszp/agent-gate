@@ -132,19 +132,19 @@ function renderStatus() {
   const b = section('status');
   const st = S.status;
   const rows = [];
-  if (st.arm) rows.push(['Daily arm', until(st.arm), 'arm']);
-  if (st.open) rows.push([`Open access (${(st.openSets || []).join(' and ')})`, until(st.open), 'open']);
+  if (st.arm) rows.push(['Daily arm', until(st.arm), 'tier', 'arm']);
+  if (st.open) rows.push([`Open access (${(st.openSets || []).join(' and ')})`, until(st.open), 'tier', 'open']);
   for (const it of st.items) {
-    rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), it.name]);
+    rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), 'item', it.name]);
   }
   if (!rows.length) {
     b.append(el('p', { class: 'empty' }, 'Everything is locked.'));
     return;
   }
-  for (const [name, text, what] of rows) {
+  for (const [name, text, kind, what] of rows) {
     b.append(el('div', { class: 'card spread' },
       el('div', {}, el('div', { class: 'title' }, name), el('div', { class: 'meta' }, text)),
-      el('button', { type: 'button', onclick: () => lock(what) }, 'Lock')));
+      el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
   }
   b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
 }
@@ -405,10 +405,10 @@ async function deny(id) {
   refresh();
 }
 
-async function lock(what) {
+async function lock(kind, what = '') {
   try {
-    await api('/api/lock', { what });
-    notice('ok', what === 'all' ? 'Everything locked.' : 'Locked.');
+    await api('/api/lock', { kind, what });
+    notice('ok', kind === 'all' ? 'Everything locked.' : 'Locked.');
   } catch (e) { notice('bad', e.message); }
   refresh();
 }

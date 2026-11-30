@@ -575,6 +575,56 @@ func (s *Store) UnlockWithPRF(prf []byte, credID string, provision bool) error {
 	return s.Unlock(prf, credID)
 }
 
+func (s *Store) PRFUnlocked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.prfUnlock && s.dataKey != nil
+}
+
+// PRFWrapFingerprint identifies the exact ciphertext a verified assertion opened.
+func (s *Store) PRFWrapFingerprint(id string) string {
+	if !credIDRE.MatchString(id) {
+		return ""
+	}
+	path := s.wrapPath(prfWrapName(id))
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != 12+keyLen+16 {
+		return ""
+	}
+	content, err := os.ReadFile(path)
+	if err != nil || len(content) != 12+keyLen+16 {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(content))
+}
+
+// SweepPRFWraps removes wraps left after a persisted credential revocation.
+func (s *Store) SweepPRFWraps(registered []string) error {
+	keep := make(map[string]bool, len(registered))
+	for _, id := range registered {
+		keep[prfWrapName(id)+".bin"] = true
+	}
+	dir := s.path("wraps")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, e := range entries {
+		name := e.Name()
+		if !keep[name] && strings.HasPrefix(name, prfWrapPrefix) && strings.HasSuffix(name, ".bin") {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+			changed = true
+		}
+	}
+	if changed {
+		return syncDir(dir)
+	}
+	return nil
+}
+
 // RemovePRFWrap deletes the key wrap for a revoked credential.
 func (s *Store) RemovePRFWrap(credID string) error {
 	if !credIDRE.MatchString(credID) {
