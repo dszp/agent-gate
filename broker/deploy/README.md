@@ -14,9 +14,48 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
 `install.sh` also creates the symlink `/usr/local/bin/opgate` to `/usr/local/libexec/opgate/opgate`, and copies `../examples/opgate.toml` and `../examples/items.toml` to `/etc/opgate/` when those files are absent. Existing configs must be regular root-owned files with mode 0644.
 
-## First install
+## Before you start
 
 Run every root command on this page from a root login that does not descend from the owner's account: the VM console, or SSH as root from another machine with a key that is not forwarded into the host. Don't use `sudo` from the owner's shell, and don't keep a root shell in the owner's tmux server or editor terminal: an agent running as the owner can record a typed password, type into a tmux pane, or inject terminal input, and so can type the `yes` these scripts ask for. Set `dev.tty.legacy_tiocsti = 0` in `/etc/sysctl.d/` before you start. [The root prerequisite](../../docs/security-model.md#the-root-prerequisite) explains each path.
+
+The setup below runs in this order. Each step depends on the ones before it.
+
+1. [Create the vaults and service accounts](#1-create-the-vaults-and-service-accounts)
+2. [Install opgate](#2-install-opgate)
+3. [Join the tailnet and register the first passkey](#3-join-the-tailnet-and-register-the-first-passkey)
+4. [Enrol the service-account tokens](#4-enrol-the-service-account-tokens)
+5. [Add sensitive items, SSH groups and presets](#5-add-sensitive-items-ssh-groups-and-presets)
+6. [Enrol Pushover (optional)](#6-enrol-pushover-optional)
+7. [Turn on require_prf](#7-turn-on-require_prf)
+8. [Connect the owner's account](#8-connect-the-owners-account)
+9. [Set up projects](#9-set-up-projects)
+
+## 1. Create the vaults and service accounts
+
+opgate reaches 1Password only through service accounts. For each 1Password account it serves, it uses up to three vault sets, each through its own service account: `shared` (the account's existing agent vaults), `project` (secrets for pre-approved projects) and `sensitive` (items only opgate itself serves). The [README](../../README.md#how-opgate-works) explains what each set is for.
+
+In each 1Password account:
+
+1. Create the vaults for the sets you will use, for example `Agents-Projects` and `Agents-Sensitive`. The `shared` set can use the vaults your agents already use, for example `Agents-Shared`.
+2. Create one service account per set, with access only to that set's vaults. Give the `shared` and `project` service accounts write access if agents should create and edit items under open access. The `sensitive` service account needs read access only.
+3. Keep the tokens out of the owner's Unix account. You enrol them in step 4.
+
+opgate treats every vault that a `sensitive` token can list as sensitive, even if another set's token can also list it. Move anything that can administer the tailnet, its DNS or the 1Password accounts into a `sensitive` vault before opgate goes live: open access reads whole items in `shared` and `project` vaults.
+
+Then describe the accounts in `/etc/opgate/opgate.toml` (installed in step 2). Each `[[account]]` names the account, and `[account.sets]` maps each set to a name for its sealed token. The token names are labels; pick any.
+
+```toml
+[[account]]
+name = "example-account"
+[account.sets]
+shared = "example-account-shared"
+project = "example-account-project"
+sensitive = "example-account-sensitive"
+```
+
+Leave out a set you don't use yet. You can [add the shared set later](#add-the-shared-set-to-an-account). If you use `1p -p <profile>`, name each account after the matching `1p` profile. To enrol a token over deploy SSH (step 4), use an account name with only lowercase letters, digits and inner hyphens.
+
+## 2. Install opgate
 
 1. As root, clone the repository to a root-owned directory and check out the reviewed commit.
 
@@ -63,24 +102,128 @@ Run every root command on this page from a root login that does not descend from
 
 6. Bootstrap from a root terminal with `opgate-admin install <commit>`. `deploy` cannot bootstrap: while opgate is not running, `opgate-admin` refuses requests that come through `deploy`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`. The installed `items.toml` starts with the sealed SSH example. Its vault references and their preset are commented out so the daemon can start with an empty vault inventory.
 
-## Tailnet, approval origin and first passkey
+## 3. Join the tailnet and register the first passkey
 
 The daemon joins the tailnet as its own node with the name in `ts_hostname`, and serves the approval page only there.
 
 1. Before the first start, edit `/etc/opgate/opgate.toml` as root (keep it root-owned, mode 0644):
    - Put the stable node ID of each approval device in `allowed_nodes`. `tailscale status --json` on any node of the tailnet lists it as `ID`, under `Self` for that device and under `Peer` for the others. The page refuses every other node, even one the tailnet policy lets through.
-   - Set the `[[origin]]` entry to the HTTPS name the node will get, `ts_hostname` plus the tailnet's DNS name, for example `origin = "https://opgate.<tailnet>.ts.net"` and `rp_id = "opgate.<tailnet>.ts.net"`. Passkeys are bound to `rp_id`, so changing it later means registering them again.
+   - Set the `[[origin]]` entry to the HTTPS name the node will get, `ts_hostname` plus the tailnet's DNS name, for example `origin = "https://opgate.example.ts.net"` and `rp_id = "opgate.example.ts.net"`. Passkeys are bound to `rp_id`, so changing it later means registering them again.
+   - Add the `[[account]]` entries from step 1.
 
-   The page needs both before a passkey exists, and later changes to the file need a passkey's approval (`opgate-admin config opgate`).
+   The page needs `allowed_nodes` and the origin before a passkey exists. Later changes to the file need a passkey's approval (see [Change the configuration](#change-the-configuration)).
 2. Start opgate (`systemctl start opgate`). On first start it prints a Tailscale login URL to its journal: `journalctl -u opgate`. Open the URL and authorize the node.
 3. In the tailnet's admin console, tag the node `tag:opgate`. Change the tailnet policy so only the approval devices can reach `tag:opgate` on port 443. Agents on this host must not be able to reach it.
 4. Run `opgate-admin enroll-code`. It prints a one-time code valid for 10 minutes. Open the page on the first approval device, enter the code and register a passkey. Add further devices from the page; an existing passkey approves each one.
-5. To sign SSH logins through a group, point `ssh` at the group's socket, `/run/opgate/ssh-<group>.sock`, for the hosts that use it:
+
+## 4. Enrol the service-account tokens
+
+Enrol one token for each set in each `[[account]]`, in any order. Each enrolment waits for an approval on the opgate page that names the account and set. The approval opens opgate's sealed store for that one enrolment, so you don't unlock anything first.
+
+If the token is not already in an agent's reach, enrol it as root on a terminal. The command asks for the token without echoing it; you can also pipe it in on stdin.
+
+```bash
+opgate-admin enroll-token example-account shared
+```
+
+If an agent already holds the token, it can send the token over deploy SSH instead, with the token on stdin:
+
+```bash
+<command that prints the token> | ssh deploy@<host> enroll-token example-account project
+```
+
+The page labels such a request "via deploy SSH". Approve it only if you expected it. A request without that label was started as root on the host.
+
+Each enrolment that prints `token saved` has stored its token, even if more lines follow. Enrolment also lists the vaults the new token can see. Until every configured token is enrolled, the output may include lines that start with `pending:`, such as `pending: token for set example-account/project not enrolled`. These lines are work still to do, not a failure: don't repeat an enrolment that printed `token saved`. When you have enrolled every token, run `opgate-admin status` and confirm that no `pending:` lines remain. A `pending: vault discovery ... failed` line also means the token was saved; discovery runs again at the next unlock.
+
+In PRF-only mode (step 7), approve an enrolment with a passkey that has a PRF wrap. [Admin socket protocol](#admin-socket-protocol) describes how the seal opens for an enrolment.
+
+## 5. Add sensitive items, SSH groups and presets
+
+`/etc/opgate/items.toml` defines what can be unlocked one item at a time. Each item has a kind, a label, a default and maximum duration, and for `op-ref` items the projects it serves. A preset unlocks several items with one tick. [`../examples/items.toml`](../examples/items.toml) has one of each.
+
+- **`op-ref`:** one ID-only ref in a `sensitive` vault, such as a vault password or an API token. Enrol the account's `sensitive` token first (step 4): the item's vault must be in the vault list that enrolment builds. List the projects that may read it in `projects`, or `["*"]` for any project that has the ref in its manifest and approved. Optional `mode = "budget"` with `uses = N` locks the item after N reads; `mode = "per-use"` needs an approval for every read.
+- **`ssh-group` with `storage = "sealed"`:** opgate keeps the key in its sealed store. Add the group to `items.toml` first, then, as root on a terminal, either import an existing key with `opgate-admin ssh-import <group>` (the private key on stdin, the passphrase from the terminal) or create one with `opgate-admin ssh-new <group>`, which prints the public key. Each needs a page approval.
+- **`ssh-group` with `storage = "vault"`:** the key stays in a `sensitive` vault item. For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request. Item and group names reserve `arm`, `open` and `all`.
+
+Item and group names can't be `arm`, `open` or `all`.
+
+To apply the file, edit a copy and install the complete file with a page approval:
+
+```bash
+cp /etc/opgate/items.toml /root/items.toml
+# edit /root/items.toml
+opgate-admin config items < /root/items.toml
+```
+
+## 6. Enrol Pushover (optional)
+
+opgate sends push notifications through a Pushover application of its own. Don't reuse an application token that agents can read.
+
+1. Create a Pushover application for opgate.
+2. Set `pushover_user` in `opgate.toml` to your Pushover user key (see [Change the configuration](#change-the-configuration)).
+3. As root on a terminal, run `opgate-admin enroll-pushover` and give it the application token. It needs a page approval.
+
+The application token is sealed under a separate permanent key, so notifications work while opgate is locked.
+
+## 7. Turn on require_prf
+
+Until you turn it on, opgate's sealed store can be opened with a machine key in `/var/lib/opgate` as well as with each passkey's PRF output. `require_prf = true` removes the machine key, so the store opens only with a passkey. Read [require_prf does not rotate the data key](../../docs/security-model.md#require_prf-does-not-rotate-the-data-key) first.
+
+`require_prf = true` is accepted only when every registered passkey has a PRF wrap that an unlock with that passkey has proven, and unlocks have succeeded on both iOS and macOS. The iOS and macOS results count only for the wrap file they were proven against; results recorded before this check, or for an earlier wrap, are discarded. The page shows `PRF wrap: proven`, `not yet` or `none` for each passkey. Unlock once with each passkey that shows `not yet` or `none`. If `require_prf = true` is already installed when a passkey is not ready, startup and unlocks continue with the machine wrap, the audit log records `require-prf` `deferred`, and the switch runs at the first PRF unlock after every passkey is proven. When the switch completes, the audit log records `require-prf` `ok`, whether an approval, a reload or startup (finishing a switch that was interrupted) completed it. Startup removes a revoked passkey's wrap only when the state is consistent: at least one passkey is registered, every registered wrap matches its recorded proof, no proven wrap is missing, and, once only PRF wraps can open the store, at least one registered wrap is proven. Otherwise it keeps the wraps and writes a `wrap-sweep-deferred` audit event.
+
+To turn it on, set `require_prf = true` in a copy of `opgate.toml` and install it with `opgate-admin config opgate` while a PRF unlock is active.
+
+## 8. Connect the owner's account
+
+1. `install.sh` adds the owner to `opgate-clients`. Log out and back in so new sessions have the group.
+2. To sign SSH logins through a group, point `ssh` at the group's socket for the hosts that use it:
 
    ```text
    Host <host-pattern>
        IdentityAgent /run/opgate/ssh-<group>.sock
    ```
+
+   To route `gate-ssh` to a group, set `GATE_SSH_OPGATE_GROUP=<group>` in `~/.config/agent-gate/config`.
+3. Give agents [`../skill/opgate.md`](../skill/opgate.md).
+
+## 9. Set up projects
+
+A project that should read secrets under the daily arm, without open access, needs a manifest, `.agents/vault.json`, listing ID-only refs. The agent writes it and runs the project once; each new ref queues on the page. Approve each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on. Keep the project's secrets in the account's `project` vault. The [README](../../README.md#projects) and the agent skill describe the details.
+
+## Day-to-day changes
+
+### Install a new build
+
+1. Push the reviewed commit to the `build_source` remote.
+2. Run the install over deploy SSH, or as root:
+
+   ```bash
+   ssh deploy@<host> install <40-hex commit>
+   ```
+
+3. Approve the request on the page. It shows the commit, its subject, the diff stat against the installed commit and the SHA-256 of the binary root built.
+
+opgate restarts after the install, which locks every unlock. [install](#install) describes each step.
+
+### Change the configuration
+
+Edit a copy of the file and install the complete file, not a fragment. The page shows the diff for approval, and opgate reloads after it is written.
+
+```bash
+ssh deploy@<host> config opgate < opgate.toml
+ssh deploy@<host> config items < items.toml
+```
+
+As root, use `opgate-admin config opgate < /root/opgate.toml` instead. `ssh deploy@<host> status` prints what is unlocked and any pending setup.
+
+### Add the shared set to an account
+
+1. Create the `shared` service account for the account (step 1).
+2. Add `shared = "<token name>"` to that account's `[account.sets]` in a copy of `opgate.toml`, and install it ([Change the configuration](#change-the-configuration)).
+3. Enrol the token: `opgate-admin enroll-token <account> shared`, or over deploy SSH (step 4).
+
+Until the token is enrolled, `opgate-admin status` shows a `pending:` line for it.
 
 ## What install.sh creates
 
@@ -107,7 +250,7 @@ The `*` shadow password field disables Unix password authentication and allows k
 
 ## Admin path
 
-The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@localhost <command>`. Only the unprivileged `deploy` account can use `opgate-admin --ssh`. The wrapper reads `$SSH_ORIGINAL_COMMAND`, accepts only lowercase letters, digits, hyphens inside a word and single spaces, and allows exactly these commands:
+The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@<host> <command>` (`deploy@localhost` on the same host). Only the unprivileged `deploy` account can use `opgate-admin --ssh`. The wrapper reads `$SSH_ORIGINAL_COMMAND`, accepts only lowercase letters, digits, hyphens inside a word and single spaces, and allows exactly these commands:
 
 - `status`
 - `install <40-hex commit>`
@@ -170,9 +313,7 @@ The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes 
 
 `enroll-token`, `ssh-import` and `ssh-new` write sealed data. When no unlock or grant holds the seal open, the operation opens it for itself and closes it afterwards; the audit log records `seal` `open-for <operation> <arguments>`. In PRF-only mode the page asks for PRF output when you approve one of these requests, and the broker opens the seal with that output. If the approval carries no PRF output, or the output does not open the approving passkey's wrap, the page refuses the approval with that cause and the request stays pending; approve it with a passkey that has a PRF wrap. If the seal was open when you approved and has closed since, the operation fails with the cause and writes nothing. When no registered passkey has a PRF wrap and the seal is closed, the request is refused before it is queued.
 
-## First start and sensitive items
-
-On a fresh state directory, start with the configured account token sets and the installed seed items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock that reads 1Password (the daily arm, open access, an `op-ref` item or a vault-backed SSH group) refreshes the inventory before activating grants, listing up to four tokens at a time. An unlock of locally sealed SSH groups only does not list vaults.
+## Vault discovery and references
 
 If one token's listing fails, the unlock still applies. That token keeps its earlier inventory, and `opgate-admin status` shows a `pending: vault discovery failed` entry until a later unlock lists it. A vault never stops counting as sensitive because a listing failed. If the sensitive token's listing fails and there is no earlier inventory for it, none of that account's vaults is served through the shared or project sets, and the daily arm and open access are refused until the listing succeeds. The refused unlock closes the seal again. To re-enrol the sensitive token, run `opgate-admin enroll-token`: its page approval opens the seal for that enrolment alone (in PRF-only mode, approve with a passkey that has a PRF wrap).
 
@@ -181,10 +322,6 @@ If one token's listing fails, the unlock still applies. That token keeps its ear
 Named references return `locked` while the broker is sealed. With `require_id_refs = false`, the broker can resolve names while the daily arm is active for project requests or while the corresponding set is open for open-access requests. Requests can reveal through their status whether a name exists before it is approved. Resolution failures use the fixed detail `could not verify the 1Password reference`.
 
 Built-in fields are named by their field IDs: `password`, `username`, `credential`, `notesPlain`, `private_key` and `public_key`. The SSH Key labels `private key` and `public key` are names, not IDs. `opgate ref-id` prints the canonical ID reference, including the section ID for a field stored in a section.
-
-`require_prf = true` is accepted only when every registered passkey has a PRF wrap that an unlock with that passkey has proven, and unlocks have succeeded on both iOS and macOS. The iOS and macOS results count only for the wrap file they were proven against; results recorded before this check, or for an earlier wrap, are discarded. The page shows `PRF wrap: proven`, `not yet` or `none` for each passkey. Unlock once with each passkey that shows `not yet` or `none`. If `require_prf = true` is already installed when a passkey is not ready, startup and unlocks continue with the machine wrap, the audit log records `require-prf` `deferred`, and the switch runs at the first PRF unlock after every passkey is proven. When the switch completes, the audit log records `require-prf` `ok`, whether an approval, a reload or startup (finishing a switch that was interrupted) completed it. Startup removes a revoked passkey's wrap only when the state is consistent: at least one passkey is registered, every registered wrap matches its recorded proof, no proven wrap is missing, and, once only PRF wraps can open the store, at least one registered wrap is proven. Otherwise it keeps the wraps and writes a `wrap-sweep-deferred` audit event.
-
-For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request. Item and group names reserve `arm`, `open` and `all`.
 
 For open-access item and document commands, specify the target vault with `--vault` after the subcommand. Writes also take `--set shared` or `--set project`. Supply document contents over stdin using `-`. If an interrupted write reports an uncertain outcome, check the target before retrying. The Ansible helper uses the configured `ansible-vault` op-ref, which must be covered by the working project's manifest.
 
