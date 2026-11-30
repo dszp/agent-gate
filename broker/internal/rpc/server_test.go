@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
@@ -531,5 +532,22 @@ func TestAdmitInFlightCap(t *testing.T) {
 	_ = held
 	for admitInFlight.Load() != 0 {
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Final review I5: the caller's cwd label reaches the audit event capped,
+// so a 60 KiB label cannot fill the log.
+func TestCwdLabelCappedForAudit(t *testing.T) {
+	c := dial(t, start(t, &fakeHandler{}))
+	if err := peer.SendNoFD(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(c).Encode(Req{Op: "whoami", CwdLabel: "/" + strings.Repeat("é", 30000)}); err != nil {
+		t.Fatal(err)
+	}
+	r := readResp(t, c)
+	_, cwd, _ := strings.Cut(string(r.Out), ":")
+	if !r.OK || len(cwd) > cwdMax+len("…") || !strings.HasSuffix(cwd, "…") || !utf8.ValidString(cwd) {
+		t.Fatalf("cwd label %d bytes: %q", len(cwd), cwd)
 	}
 }

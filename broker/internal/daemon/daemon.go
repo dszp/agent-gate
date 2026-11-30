@@ -99,6 +99,8 @@ type broker struct {
 	notifySlots        chan struct{}
 	// missing caches refs 1Password reported absent, by account and ref.
 	missing map[string]time.Time
+	// refusals rate-limits refused-request events per caller UID.
+	refusals map[int]*refusalWindow
 	// discoveryPending explains routing a token enrolment could not finish.
 	discoveryPending string
 }
@@ -321,8 +323,10 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	}()
 	b.runDir, b.gid = runDir, gid
 	if gid >= 0 {
-		if err := os.Chown(filepath.Join(auditDir, "audit.jsonl"), -1, gid); err != nil {
-			return err
+		for _, path := range b.audit.Paths() {
+			if err := os.Chown(path, -1, gid); err != nil {
+				return err
+			}
 		}
 	}
 	if listen == nil {

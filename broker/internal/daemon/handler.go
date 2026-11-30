@@ -154,7 +154,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			event.Type, event.Result, event.Word = "refused", "refused", resp.Word
-			b.log(event)
+			b.logRefusal(event)
 		}
 	}()
 	if res.Word != "" {
@@ -311,6 +311,51 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			delete(held, row.ID)
 		}
 	}
+}
+
+// refusalsPerMinute bounds refused-request events per caller UID. Any local
+// agent can cause refusals at no cost; past the bound they are counted and
+// the count is written as one refused-summary event when that UID's next
+// window opens.
+const refusalsPerMinute = 30
+
+type refusalWindow struct {
+	start             time.Time
+	count, suppressed int
+}
+
+// logRefusal needs b.mu.
+func (b *broker) logRefusal(e audit.Event) {
+	uid := -1
+	if e.Caller != nil {
+		uid = e.Caller.UID
+	}
+	if b.refusals == nil {
+		b.refusals = map[int]*refusalWindow{}
+	}
+	now := time.Now()
+	w := b.refusals[uid]
+	if w == nil || now.Sub(w.start) >= time.Minute {
+		if w != nil && w.suppressed > 0 {
+			b.log(audit.Event{Type: "refused-summary", Result: "refused", Caller: &audit.Caller{UID: uid},
+				Detail: fmt.Sprintf("%d similar refusals suppressed since %s", w.suppressed, w.start.UTC().Format(time.RFC3339))})
+		}
+		if len(b.refusals) >= 1024 {
+			for k, old := range b.refusals {
+				if now.Sub(old.start) >= time.Minute && old.suppressed == 0 {
+					delete(b.refusals, k)
+				}
+			}
+		}
+		w = &refusalWindow{start: now}
+		b.refusals[uid] = w
+	}
+	if w.count >= refusalsPerMinute {
+		w.suppressed++
+		return
+	}
+	w.count++
+	b.log(e)
 }
 
 func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once bool) policy.Decision {

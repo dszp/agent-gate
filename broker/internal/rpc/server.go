@@ -20,6 +20,24 @@ import (
 // MaxRequest caps the encoded request line, newline included.
 const MaxRequest = 64 << 10
 
+// cwdMax caps the client's working-directory label in audit events. The
+// request line may be 64 KiB; an uncapped label would let a caller fill the
+// log with a few hundred requests.
+const cwdMax = 256
+
+// capLabel cuts s to at most max bytes without splitting a UTF-8 sequence
+// and marks the cut.
+func capLabel(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
+}
+
 const (
 	// handleBase is the handler's budget beyond Wait. It is deliberately
 	// shorter than the client's (30s + Wait) so the server always answers, or
@@ -211,7 +229,7 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 		reply(c, Resp{Word: WordBadRequest, Detail: "project label exceeds 64 runes"})
 		return
 	}
-	caller.Cwd = req.CwdLabel
+	caller.Cwd = capLabel(req.CwdLabel, cwdMax)
 	c.SetReadDeadline(time.Time{})
 
 	switch {

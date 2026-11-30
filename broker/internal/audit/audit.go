@@ -7,6 +7,7 @@ package audit
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,8 +19,28 @@ const (
 	dirMode  = 0o750
 	fileMode = 0o640
 	baseName = "audit"
-	ext      = ".jsonl"
+	// decisionsName holds a second copy of every decision event. Refusals
+	// never go there, so a flood of refused requests (which any local agent
+	// can cause) cannot rotate the record of what the owner decided and
+	// what was served off disk.
+	decisionsName = "decisions"
+	ext           = ".jsonl"
 )
+
+// decisionTypes are the event types copied to decisions.jsonl when their
+// result is not "refused".
+var decisionTypes = map[string]bool{
+	"served": true, "grant-use": true, "delivery-failed": true, "grant": true, "grant-expire": true,
+	"unlock": true, "approve": true, "revoke": true, "deny": true, "lock": true,
+	"web-approve": true, "web-deny": true, "web-lock": true,
+	"admin-request": true, "admin-consume": true, "admin-operation": true,
+	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
+	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true,
+	"config-reload": true, "ssh-sign": true, "startup": true, "shutdown": true,
+}
+
+// IsDecision reports whether e is copied to the decisions file.
+func IsDecision(e Event) bool { return decisionTypes[e.Type] && e.Result != "refused" }
 
 // Caller identifies the process that made a request.
 type Caller struct {
@@ -101,20 +122,28 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Log is a size-rotated JSON Lines file. It is safe for concurrent use.
+// Log is the audit log: dir/audit.jsonl with every event, and
+// dir/decisions.jsonl with a copy of every decision event (IsDecision). Each
+// file rotates on its own. It is safe for concurrent use.
 type Log struct {
+	main, decisions *stream
+}
+
+// stream is one size-rotated JSON Lines file.
+type stream struct {
 	mu       sync.Mutex
 	dir      string
+	base     string
 	maxBytes int64
 	keep     int
 	f        *os.File
 	size     int64
 }
 
-// Open creates dir (0750) if needed and opens dir/audit.jsonl (0640) for
-// appending. When a write would take the file past maxBytes, the file is
-// rotated to audit.1.jsonl, shifting older ones up and dropping any beyond
-// keep.
+// Open creates dir (0750) if needed and opens dir/audit.jsonl and
+// dir/decisions.jsonl (0640) for appending. When a write would take a file
+// past maxBytes, it is rotated to <name>.1.jsonl, shifting older ones up and
+// dropping any beyond keep.
 func Open(dir string, maxBytes int64, keep int) (*Log, error) {
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, fmt.Errorf("audit: create dir: %w", err)
@@ -127,21 +156,31 @@ func Open(dir string, maxBytes int64, keep int) (*Log, error) {
 	if err := os.Chmod(dir, dirMode|info.Mode()&os.ModeSetgid); err != nil {
 		return nil, fmt.Errorf("audit: chmod dir: %w", err)
 	}
-	l := &Log{dir: dir, maxBytes: maxBytes, keep: keep}
-	if err := l.openActive(); err != nil {
+	l := &Log{
+		main:      &stream{dir: dir, base: baseName, maxBytes: maxBytes, keep: keep},
+		decisions: &stream{dir: dir, base: decisionsName, maxBytes: maxBytes, keep: keep},
+	}
+	if err := l.main.openActive(); err != nil {
+		return nil, err
+	}
+	if err := l.decisions.openActive(); err != nil {
+		l.main.close()
 		return nil, err
 	}
 	return l, nil
 }
 
-func (l *Log) path(n int) string {
+// Paths returns the active files, for setting their group.
+func (l *Log) Paths() []string { return []string{l.main.path(0), l.decisions.path(0)} }
+
+func (l *stream) path(n int) string {
 	if n == 0 {
-		return filepath.Join(l.dir, baseName+ext)
+		return filepath.Join(l.dir, l.base+ext)
 	}
-	return filepath.Join(l.dir, fmt.Sprintf("%s.%d%s", baseName, n, ext))
+	return filepath.Join(l.dir, fmt.Sprintf("%s.%d%s", l.base, n, ext))
 }
 
-func (l *Log) openActive() error {
+func (l *stream) openActive() error {
 	f, err := os.OpenFile(l.path(0), os.O_WRONLY|os.O_APPEND|os.O_CREATE, fileMode)
 	if err != nil {
 		return fmt.Errorf("audit: open log: %w", err)
@@ -163,7 +202,7 @@ func (l *Log) openActive() error {
 // audit.1.jsonl, and reopens the active file. It always attempts the reopen,
 // even after a failed rename, so a failed rotation falls back to appending to
 // the existing file instead of leaving the log closed. Caller holds l.mu.
-func (l *Log) rotate() error {
+func (l *stream) rotate() error {
 	l.f.Close()
 	l.f = nil
 	var rerr error
@@ -187,7 +226,9 @@ func (l *Log) rotate() error {
 	return oerr
 }
 
-// Write appends e as one JSON line. A zero Time is set to the current UTC time.
+// Write appends e as one JSON line to audit.jsonl and, for a decision
+// event, to decisions.jsonl. A zero Time is set to the current UTC time. An
+// error from either file is returned.
 func (l *Log) Write(e Event) error {
 	if e.Time.IsZero() {
 		e.Time = time.Now().UTC()
@@ -197,7 +238,14 @@ func (l *Log) Write(e Event) error {
 		return fmt.Errorf("audit: marshal: %w", err)
 	}
 	b = append(b, '\n')
+	err = l.main.write(b)
+	if IsDecision(e) {
+		err = errors.Join(err, l.decisions.write(b))
+	}
+	return err
+}
 
+func (l *stream) write(b []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// A previous rotation or reopen may have failed; retry rather than stay dead.
@@ -222,8 +270,12 @@ func (l *Log) Write(e Event) error {
 	return rotErr
 }
 
-// Close releases the active log file after its writers have stopped.
+// Close releases the active log files after their writers have stopped.
 func (l *Log) Close() error {
+	return errors.Join(l.main.close(), l.decisions.close())
+}
+
+func (l *stream) close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.f == nil {
@@ -237,7 +289,12 @@ func (l *Log) Close() error {
 // Tail returns the newest n events, oldest first, reading across rotated
 // files. Lines that do not parse (for example one cut short by a crash) are
 // skipped.
-func (l *Log) Tail(n int) ([]Event, error) {
+func (l *Log) Tail(n int) ([]Event, error) { return l.main.tail(n) }
+
+// TailDecisions is Tail over decisions.jsonl.
+func (l *Log) TailDecisions(n int) ([]Event, error) { return l.decisions.tail(n) }
+
+func (l *stream) tail(n int) ([]Event, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []Event // newest file's events first, per-file order preserved

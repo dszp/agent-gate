@@ -251,3 +251,46 @@ func TestWriteSurvivesFailedRotation(t *testing.T) {
 		t.Errorf("lines on disk = %d, want 9", total)
 	}
 }
+
+// Final review I5: refusal noise rotates audit.jsonl but never the copy of
+// decision events in decisions.jsonl.
+func TestRefusalFloodKeepsDecisions(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, 400, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Write(Event{Type: "unlock", Tier: "arm", Result: "ok", Duration: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Write(Event{Type: "served", Result: "served", Ref: "op://v/i/f"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		if err := l.Write(Event{Type: "refused", Result: "refused", Word: "not_found"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Write(Event{Type: "ssh-sign", Result: "refused"}); err != nil {
+		t.Fatal(err)
+	}
+	main, err := l.Tail(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range main {
+		if e.Type == "unlock" {
+			t.Fatal("test premise: the flood should have rotated the unlock out of audit.jsonl")
+		}
+	}
+	got, err := l.TailDecisions(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Type != "unlock" || got[0].Duration != time.Hour || got[1].Type != "served" {
+		t.Fatalf("decisions = %+v", got)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "decisions.jsonl")); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("decisions.jsonl: %v %v", fi, err)
+	}
+}
