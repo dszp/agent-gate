@@ -948,7 +948,7 @@ test_systemd_active_cutover() {
     rc=0; out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
     assert_exit "installer succeeds when the retried status responds" "$rc" "0"
     assert_contains "retry cutover is confirmed" "$out" "$cutover"
-    commands="$(rg '^(systemctl (daemon-reload|enable|start|stop)|opgate admin status)' "$L")"
+    commands="$(grep -E '^(systemctl (daemon-reload|enable|start|stop)|opgate admin status)' "$L")"
     assert_eq "controlled cutover sequence" "$commands" \
         $'systemctl daemon-reload\nsystemctl enable opgate.service opgate-admin.socket\nsystemctl stop opgate.service\nsystemctl start opgate-admin.socket\nsystemctl start opgate.service\nopgate admin status\nopgate admin status'
     assert_eq "socket-activated service is running" "$(test -e "$TMP/active" && printf active)" "active"
