@@ -43,7 +43,7 @@ The agent never runs `unlock`. It calls the gated wrappers, which work only whil
 - `gate-ssh user@host 'cmd'`: SSH through the gated key. This is what serves the built-in `ssh` gate — there's no other command for it. It runs `ssh -F /dev/null`, so `~/.ssh/config` is ignored: host aliases, `ProxyJump` and per-host options don't apply. Use the full hostname.
 - `1p read op://vault/item/field`: read a 1Password secret (also `inject`, `whoami`, and `item`/`document` get/list/create/edit/delete). `run`, `signin`, and the account-admin verbs stay blocked regardless of unlock state.
 
-If opgate runs on the host, `1p` passes these verbs to it instead (see [opgate](#opgate)).
+If opgate runs on the host, `1p` passes these verbs to it instead, unless the owner set `GATE_1P_OPGATE=off` (see [opgate](#opgate)).
 
 If a gate isn't unlocked, the wrapper refuses and names who to ask:
 
@@ -53,13 +53,80 @@ LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
 
 ## opgate
 
-opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains the ones it manages. The old gates' files stay in your account until you remove them. The owner approves requests with a passkey on a web page. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
+opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user, `opgate`. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains the ones it manages. Agents ask it over a Unix socket for one secret value, one SSH signature or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet name, and opgate logs every decision. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
 
-When opgate is usable, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run the installed client, `/usr/local/bin/opgate`, with the same arguments. Usable means `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and you can write. `1p -p <profile>` becomes `--account <profile>`; don't combine `-p` with `--account`. Name your opgate accounts after your `1p` profiles if you use `-p`. opgate supports fewer item and document commands than the old gate; [`broker/skill/opgate.md`](broker/skill/opgate.md) lists them. `1p unlock` and `1p enroll` point to the opgate page and `opgate-admin`. `1p internal-token` exits 2: read secrets with `opgate read` instead. `1p status` and `1p lock` still act on the old `1p` profiles. When opgate stops, its socket goes away and `1p` uses the old gate again.
+### Which path applies
+
+- **1Password through `1p`:** while opgate is usable (see [How `1p` and `gate-ssh` reach opgate](#how-1p-and-gate-ssh-reach-opgate)), `1p` uses opgate. When opgate is not installed or not running, `1p` uses the old passphrase gate described above. To keep the old gate while opgate runs, for example for vaults opgate does not serve yet, set `GATE_1P_OPGATE=off` in `~/.config/agent-gate/config`. That setting covers `1p`, `unlock 1p` and `lock 1p` for your user only, and does not change SSH routing.
+- **SSH through `gate-ssh`:** the old `ssh` gate applies unless you set `GATE_SSH_OPGATE_GROUP` and that group's opgate socket is usable.
+- **`secret` gates and your own gates:** always the old gates. opgate does not replace them.
+
+### How opgate works
+
+#### Three vault sets per 1Password account
+
+Each 1Password account that opgate serves has up to three sets of vaults. Each set has its own service account, and opgate holds one token per (account, set). 1Password enforces the separation: a token can reach only its own set's vaults.
+
+| Set | Holds | Served by |
+|---|---|---|
+| `shared` | The account's existing agent vaults. | Open access; approved project refs under the daily arm. |
+| `project` | Secrets that pre-approved projects read on every run. | Open access; approved project refs under the daily arm. |
+| `sensitive` | High-value items: SSH keys, infrastructure API tokens, vault passwords. | Only opgate itself, through sensitive item unlocks. Open access never reaches it. |
+
+Open access reads whole items, so keep anything whose exposure would bypass a stricter unlock out of `shared` and `project`. That includes SSH private keys and any credential that can administer the tailnet, DNS or the 1Password accounts.
+
+#### Unlocks
+
+The owner unlocks on the opgate page. Each unlock is one passkey approval that names exactly what it grants and for how long. Locking never needs a passkey: use the page or `opgate lock`.
+
+| Unlock | Serves | Default / maximum |
+|---|---|---|
+| **Daily arm** | Project refs the owner has approved, read-only, from `shared` and `project` vaults. | 10h / 24h |
+| **Open access** | Reads and writes (`read`, `inject`, `item`, `document`, `whoami`) in the `shared` set, the `project` set or both, as the owner chooses. No project needed. | 2h / 12h |
+| **Sensitive items** | One item from `items.toml` each, such as a vault password or an API token. A preset unlocks several items at once. An item serves only the projects it lists, and only refs approved for them. | Per item |
+| **SSH groups** | One SSH key per group. While unlocked, opgate signs logins through `/run/opgate/ssh-<group>.sock`. The key never leaves opgate. | Per group |
+
+An item can also be set to a number of uses (`budget`) or to need an approval for every use (`per-use`). Restarting opgate locks everything.
+
+#### Projects
+
+A project lists the refs it needs in `.agents/vault.json` at its root:
+
+```json
+{ "secrets": ["op://<vault-id>/<item-id>/<field-id>"] }
+```
+
+Refs in a manifest use 1Password IDs, not names, so a committed manifest names no account, vault or item. `opgate ref-id` converts a name ref to its ID form while open access is on.
+
+The first time a project asks for a ref, opgate refuses, queues the ref for approval and lists it on the page with the agent's reason. The owner approves each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, with no further prompt.
+
+A manifest puts its whole directory tree into project mode. Inside that tree, `read`, `inject`, `run` and `check` serve only refs in the manifest, under the project rules above, even while open access is on. Item and document commands still use open access. To read a ref outside the manifest, add it to the manifest or run the command outside the tree.
+
+A project's identity is the path the client sends. Every agent runs as the same user, so any agent can claim any project. Approve a ref for a project only if you would let every agent on the host read it while the daily arm is on.
+
+#### The approval page
+
+The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.
+
+- Every pending request is pre-ticked. Untick what you don't want, one by one or with **Untick all**. Unlocks are never pre-ticked.
+- A sticky bar at the bottom shows a summary, built by opgate, of exactly what the passkey will sign. **Approve** (or Return when no field has focus) approves everything ticked with one passkey assertion.
+- When a request arrives after the page has loaded, the bar holds **Approve** and Return off for a short wait (2 seconds by default), marks the new lines "New" and opens the summary. The initial page load and your own ticks never start the wait.
+- **Deny selected** denies the ticked requests after a confirmation. Deny needs no passkey. A denied ref can't be requested again for 5 minutes.
+- The page updates itself when requests arrive. In a browser that supports notifications, **Notify me** shows a notification for each new request while the page is open in a background tab. It does nothing once the page is closed.
+- With a Pushover application enrolled, opgate also sends a push notification for new requests, linking to that request on the page.
+- Requests from `opgate-admin` (installs, config changes, token enrolment) show their operation instead of a reason. Those started through the `deploy` SSH account are labelled "via deploy SSH".
+
+#### Logs
+
+opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change. Approvals, unlocks, revokes, locks, admin actions and served secrets are also copied to `decisions.jsonl` in the same directory.
+
+### How `1p` and `gate-ssh` reach opgate
+
+When opgate is usable, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run the installed client, `/usr/local/bin/opgate`, with the same arguments. Usable means `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and you can write, and `GATE_1P_OPGATE` is not `off`. `1p -p <profile>` becomes `--account <profile>`; don't combine `-p` with `--account`. Name your opgate accounts after your `1p` profiles if you use `-p`. opgate supports fewer item and document commands than the old gate; [`broker/skill/opgate.md`](broker/skill/opgate.md) lists them. `1p unlock` and `1p enroll` point to the opgate page and `opgate-admin`. `1p internal-token` exits 2: read secrets with `opgate read` instead. `1p status` and `1p lock` still act on the old `1p` profiles; use `opgate status` and `opgate lock` for opgate. When opgate stops, its socket goes away and `1p` uses the old gate again.
 
 Your user must be in the `opgate-clients` group to reach the socket. If `/run/opgate` exists but `1p` finds no usable socket, it warns once and uses the old gate. If you were just added to the group, log out and back in. An error from opgate itself, such as `unavailable`, does not fall back.
 
-`gate-ssh` can use an opgate SSH group instead of the old `ssh` gate. Set `GATE_SSH_OPGATE_GROUP=<group>` in `~/.config/agent-gate/config`. While opgate is usable and `/run/opgate/ssh-<group>.sock` is a socket that the `opgate` user owns, `gate-ssh` uses that socket as its agent and runs `ssh` with the same options. It selects the key with `-i <GATE_SSH_KEY>.pub`, or `-i <GATE_SSH_KEY>` if no readable `.pub` file exists, so the group must hold the same key. If neither file is readable, `gate-ssh` exits 2 without running `ssh`. The group route needs the fixed `/run/opgate/opgate.sock`; an `OPGATE_SOCKET` override does not count. There is no `LOCKED` check: when the group is locked, opgate refuses to sign, `ssh` exits 255, and `gate-ssh` adds a line telling you to unlock the group on the opgate page. If the group's socket is not usable, `gate-ssh` says so in one line and uses the old gate. A group name that is not 1 to 64 letters, digits, `_`, `.` or `-`, starting with a letter or digit, is ignored with a warning.
+`gate-ssh` can use an opgate SSH group instead of the old `ssh` gate. Set `GATE_SSH_OPGATE_GROUP=<group>` in `~/.config/agent-gate/config`. While opgate is usable and `/run/opgate/ssh-<group>.sock` is a socket that the `opgate` user owns, `gate-ssh` uses that socket as its agent and runs `ssh` with the same options. It selects the key with `-i <GATE_SSH_KEY>.pub`, or `-i <GATE_SSH_KEY>` if no readable `.pub` file exists, so the group must hold the same key. If neither file is readable, `gate-ssh` exits 2 without running `ssh`. The group route needs the fixed `/run/opgate/opgate.sock`; an `OPGATE_SOCKET` override does not count. There is no `LOCKED` check: when the group is locked, opgate refuses to sign, `ssh` exits 255, and `gate-ssh` adds a line telling you to unlock the group on the opgate page. If the group's socket is not usable, `gate-ssh` says so in one line and uses the old gate. A group name that is not 1 to 64 letters, digits, `_`, `.` or `-`, starting with a letter or digit, is ignored with a warning. While the route is active, `unlock status` shows the `ssh` row as `OPGATE <group>` with the group's state.
 
 Messages that send you to the opgate page end with ` Page: <url>` when `/etc/opgate/opgate.toml` has an `origin = "https://..."` line. The first such line whose value is `https://` with a host and an optional port is used; other values are skipped. A config file that contains a NUL byte gives no URL.
 
