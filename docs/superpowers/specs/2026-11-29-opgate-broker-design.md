@@ -408,9 +408,14 @@ Removing an item locks it.
      a Lock all.
   2. **Pending:** ref requests and one-time actions waiting for approval
      (project, ref or action, reason, age, request count, and whether an
-     agent is waiting on it), with checkboxes and one Approve button. Also
-     Deny (answers a waiting agent at once and removes the request; the next
-     request re-adds it).
+     agent is waiting on it), each with a checkbox. Admin requests are titled
+     from their signed operation (for example "Enrol token · account / set",
+     "Config change · items.toml", "Install · <commit>") and show no reason;
+     SSH signature requests are titled "SSH sign · <group>". The section
+     header has "Untick all" (and "Tick all" once anything is unticked) and,
+     for a project with more than one request, "Deny all N from <project>".
+     Deny answers a waiting agent at once and removes the request; the next
+     request re-adds it after the cooldown. No Deny button sits on a card.
   3. **Unlock:** daily arm, open access (shared / project / both), sensitive
      items and presets, each with a duration control.
 
@@ -420,11 +425,50 @@ Removing an item locks it.
   request shows the reason the agent gave, in full, under its ref.
 
   Everything ticked across Pending and Unlock is submitted as one payload,
-  approved with one passkey assertion. The confirmation shown before Face ID
-  lists every item in it. A pending sensitive ref whose item is locked can be
-  approved and its item unlocked in the same submission.
+  approved with one passkey assertion. A pending sensitive ref whose item is
+  locked can be approved and its item unlocked in the same submission.
+
+  There is no separate confirmation sheet. A sticky bar at the bottom of the
+  page shows what the passkey will sign:
+  - Whenever the selection changes (after a 300 ms pause), the page calls
+    `/api/begin` and shows the summary from that response: grouped by kind,
+    sensitive first, with the account, operation, ref, credential ID, SPKI
+    hash and admin fields, and "not yet verified" where it applies. The
+    summary collapses to a one-line count and is open by default when it
+    holds anything sensitive or an admin request. Begin is not an approval;
+    the page renews the challenge 20 seconds before it expires while the
+    page is visible and discards it on any change. `/api/begin` allows 60
+    calls a minute.
+  - Approve, or Return when no text field, button or link has focus, calls
+    the passkey prompt directly with that challenge, so Safari keeps the
+    user gesture. Approve stays disabled until the summary shown matches the
+    current selection.
+  - Settle guard: a summary must be on screen for `approve_settle` (default
+    2 s, 1–5 s) before Approve or Return can sign it. When lines are added
+    to what the bar showed (a request pushed in, or a replaced summary), the
+    new lines are marked "New", the summary opens, the wait restarts, and
+    a pushed-in request adds the note "New request added — review before
+    approving." Removing lines (unticking) does not restart the wait, and
+    Deny is never held.
+  - "Deny selected" denies the ticked pending requests. It and "Deny all"
+    ask `window.confirm("Deny N request(s) from …?")` before calling
+    `/api/deny`.
+  - Revoke and passkey add or remove show their own summary in the same bar
+    with Cancel, under the same settle guard.
+
+  The page learns of changes from `GET /api/events`, a server-sent event
+  stream behind the same node check as `/api/state`. It carries only a
+  "changed" ping (and a comment every 25 seconds); the page then reads
+  `/api/state`. At most 8 streams are open, 2 per node; a reload ends them
+  so pages reconnect under the new `allowed_nodes`, and a stream checked by
+  a page that a reload replaced is refused. The 30-second poll stays as a
+  fallback. The page does not redraw while a passkey prompt is open or a
+  text field has focus; it redraws afterwards.
   4. **Approved refs:** per project, with Revoke.
-  5. **Activity:** recent log lines.
+  5. **Activity:** collapsed by default, headed "Activity — N in the last 3
+     days"; opened, it lists those decisions, newest first, at most 200.
+     `/activity` is a separate view of the same page that pages back through
+     `decisions.jsonl` and its rotated files 100 at a time with "Older".
   6. **Passkeys:** registered passkeys (label, provider, PRF yes/no, last
      used), add and remove.
 - Registration of the first passkey must not be open to anyone on the
@@ -679,10 +723,21 @@ earlier section disagree, this section wins.
    (excess waits fail at once as `not_approved`). Deny sets a 5-minute
    cooldown (`deny_cooldown`, owner chose 3–5 minutes; default 5m) per (project, ref) during which requests are refused without
    notifying. Reasons are limited to 300 characters and shown escaped. On
-   the page nothing is pre-ticked except the single request a `/r/<id>` link
-   points to; a URL never pre-ticks an unlock. Sensitive requests are listed
-   first and styled distinctly, and the confirmation before Face ID groups
-   the payload by kind with sensitive items first.
+   the page every pending request is pre-ticked, including requests that
+   arrive while the page is open (owner decision, 2026-11-30); the owner
+   unticks what they do not want, one by one or with an "Untick all"
+   control in the Pending header (for a visit that is only an unlock). Unlocks (arm, open access, items, SSH
+   groups) are never pre-ticked, by the page or by a URL. A sticky bar at
+   the bottom of the page shows the server-built summary of exactly what
+   the passkey will sign, grouped by kind with sensitive items first and
+   styled distinctly, next to the Approve button; Approve, or Return when
+   no field has focus, goes straight to the passkey prompt. There is no
+   separate confirmation step after Approve. Because a request can arrive
+   just before the owner approves, the bar's settle guard (see the page
+   section) keeps Approve and Return off until a changed summary has been
+   on screen for `approve_settle` (default 2 s), and marks the added lines
+   "New". Deny acts on the ticked requests from the same bar and asks for
+   confirmation first.
 8. **The approval passkey must not be extractable through paths agents can
    reach.** The owner's Mac `op` proxy is reachable by agents (a known
    exception). Before building, test whether `op item get <passkey item>
