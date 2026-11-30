@@ -466,27 +466,29 @@ Removing an item locks it.
     the passkey prompt directly with that challenge, so Safari keeps the
     user gesture. Approve stays disabled until the summary shown matches the
     current selection.
-  - Settle guard: a summary must be in front of the owner for
-    `approve_settle` (default 2 s, 1–5 s) before Approve or Return can sign
-    it. Any line that is new or changed in any displayed field, a change
-    to a ticked request's card (reason, title, ref), or a request pushed
-    in restarts the wait; new lines are marked "New", the summary opens,
-    and a pushed-in request adds the note "New request added — review
-    before approving." Time behind a passkey prompt, a confirm dialog or a
-    hidden tab does not count: the full wait starts again when the bar is
-    back in view, and after a prompt the wait starts when the new summary
-    is drawn, not while the bar says "Preparing…". Removing lines
-    (unticking) does not restart the wait, and Deny is never held. An agent
-    that re-requests a ticked request with a different reason changes its
-    card and so restarts the wait each time; the owner can untick or deny
-    that request, which does not restart it. The owner's own "Tick all"
-    restarts the wait without the pushed-in note.
+  - Settle guard (owner's decision, 2026-11-30): only a request that
+    arrives while the owner is working on the current selection holds
+    Approve and Return off, for `approve_settle` (default 2 s, 1–5 s).
+    The window opens at the owner's first tick, untick or duration choice
+    on the selection and closes when it is approved or the bar empties. In
+    it, a pending request that the page ticks after a refresh (pushed in)
+    or a change to a ticked request's displayed fields (reason, title, ref)
+    starts the wait; its new lines are marked "New", the summary opens,
+    and the note "New request added — review before approving." shows. The
+    owner's own ticks, unticks, "Tick all", duration choices and the
+    initial page load never start it. While a wait runs, time behind a
+    passkey prompt, a confirm dialog or a hidden tab does not count: the
+    full wait starts again when the bar is back in view, and after a prompt
+    when the new summary is drawn, not while the bar says "Preparing…".
+    Deny is never held. An agent that re-requests a ticked request with a
+    different reason changes its card and so restarts the wait each time;
+    the owner can untick or deny that request.
   - "Deny selected" denies the ticked pending requests, sent in batches of
     50 after one confirmation. It and "Deny all" ask
     `window.confirm("Deny N request(s) from …?")` before calling
     `/api/deny`.
   - Revoke and passkey add or remove show their own summary in the same bar
-    with Cancel, under the same settle guard.
+    with Cancel. They carry no pending requests, so nothing starts a wait.
 
   The page learns of changes from `GET /api/events`, a server-sent event
   stream behind the same node check as `/api/state`. It carries only a
@@ -776,9 +778,9 @@ earlier section disagree, this section wins.
    no field has focus, goes straight to the passkey prompt. There is no
    separate confirmation step after Approve. Because a request can arrive
    just before the owner approves, the bar's settle guard (see the page
-   section) keeps Approve and Return off until a changed summary has been
-   on screen for `approve_settle` (default 2 s), and marks the added lines
-   "New". Deny acts on the ticked requests from the same bar and asks for
+   section) keeps Approve and Return off for `approve_settle` (default 2 s)
+   when a request arrives after the owner started on the selection, and
+   marks the arrived lines "New". Deny acts on the ticked requests from the same bar and asks for
    confirmation first.
 8. **The approval passkey must not be extractable through paths agents can
    reach.** The owner's Mac `op` proxy is reachable by agents (a known

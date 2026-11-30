@@ -31,8 +31,8 @@ type Config struct {
 	AllowedNodes                                             []string
 	RequireIDRefs, RequirePRF                                bool
 	WaitMax, DenyCooldown, NotifyWindow                      time.Duration
-	// ApproveSettle is how long the page shows a changed approval before
-	// Approve or Return can sign it.
+	// ApproveSettle is how long the page holds Approve and Return off after
+	// a request arrives while the owner is working on the selection.
 	ApproveSettle                    time.Duration
 	MaxWaiters, NotifyMax, ReasonMax int
 	Tiers                            map[string]Tier

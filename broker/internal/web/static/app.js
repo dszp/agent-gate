@@ -135,16 +135,19 @@ function syncPending() {
   for (const id of autoTicked) {
     if (!want.has(id)) { autoTicked.delete(id); sel.approve.delete(id); }
   }
+  const added = [];
   for (const id of want) {
     if (unticked.has(id) || sel.approve.has(id)) continue;
     sel.approve.add(id);
     autoTicked.add(id);
-    pushedIn = true;
+    added.push(id);
   }
+  return added;
 }
 
 // tick records the owner's own choice for one request.
 function tick(id, on) {
+  ownerActed();
   autoTicked.delete(id);
   if (on) { unticked.delete(id); sel.approve.add(id); } else { unticked.add(id); sel.approve.delete(id); }
 }
@@ -225,9 +228,9 @@ function renderPending() {
   // while an admin request is pending, ticks only the newest admin request).
   if (ids.some((id) => unticked.has(id))) {
     controls.append(el('button', { type: 'button', onclick: () => {
+      ownerActed();
       for (const id of ids) unticked.delete(id);
-      syncPending();
-      pushedIn = false; // the owner's own action, not a pushed-in request
+      syncPending(); // the owner's own action: nothing counts as arrived
       render();
     } }, 'Tick all'));
   }
@@ -269,9 +272,10 @@ function unlockRow(title, sub, state, chips, extra) {
   if (!state.dur) state.dur = defaultChip(chips);
   const box = el('input', { type: 'checkbox', 'aria-label': title });
   box.checked = state.on;
-  box.addEventListener('change', () => { state.on = box.checked; selectionChanged(); });
+  box.addEventListener('change', () => { ownerActed(); state.on = box.checked; selectionChanged(); });
   const holder = el('div', {});
   const draw = () => holder.replaceChildren(chipRow(chips, state.dur, (v, redraw) => {
+    ownerActed();
     state.dur = v;
     state.on = true;
     box.checked = true;
@@ -293,7 +297,7 @@ function renderUnlock() {
     sets.replaceChildren();
     for (const [label, val] of [['Shared', ['shared']], ['Project', ['project']], ['Both', ['shared', 'project']]]) {
       const on = sel.open.sets.length === val.length && val.every((v) => sel.open.sets.includes(v));
-      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { sel.open.sets = val; drawSets(); selectionChanged(); } }, label));
+      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { ownerActed(); sel.open.sets = val; drawSets(); selectionChanged(); } }, label));
     }
   };
   drawSets();
@@ -411,36 +415,62 @@ let barAction = null;      // { begin, okText }: a one-off approval (revoke, pas
 let barShownKey = '';
 let passkeyOperations = 0;
 
-// Settle guard: a payload must have been in front of the owner for
-// settleMs() before Approve or Return can sign it. Any line that is new or
-// changed in any displayed field, and any request pushed in, restarts the
-// wait and is marked New; removing lines (unticks) does not. Time behind a
-// passkey prompt, a confirm dialog or a hidden tab does not count: the full
-// wait starts again when the bar is in view and usable.
+// Settle guard (owner's decision): Approve and Return wait settleMs() only
+// when a pending request arrives after the owner started working on the
+// current selection, that is between their first tick, untick or duration
+// choice and pressing Approve. "Arrives" means pushed in and ticked by the
+// page, or a ticked request whose displayed fields change. The owner's own
+// ticks, unticks and duration choices and the initial load never start it.
+// While a wait runs, time behind a passkey prompt, a confirm dialog or a
+// hidden tab does not count: the full wait starts again when the bar is
+// back in view and usable. The arrived lines are marked New.
 // approve_settle in opgate.toml (1-5 s); 2 s until the state has loaded.
 const settleMs = () => S?.approveSettleMs || 2000;
-let pushedIn = false;          // syncPending ticked a request that just arrived
-let shownLineKeys = [];        // line keys (a multiset) of the payload last shown
-let shownSource = '';          // 'selection' or 'action'
+let ownerTouched = false;      // the owner changed the current selection
+const arrived = new Set();     // requests ticked by a refresh after that
+let shownLineKeys = [];        // line keys (a multiset) of the selection last shown
+let shownRows = new Map();     // ticked request id -> displayed fields, as last shown
 let newLineKeys = new Set();
+let waitOn = false;            // a wait is running
 let shownSince = 0;
 let settleTimer = null;
 let settleNote = '';
-// restartOnShow: the summary left the screen (a prompt, a reload); its next
-// display starts the full wait even if its lines are unchanged.
-let restartOnShow = false;
+// resumeOnShow: the summary left the screen (a prompt, a reload); a wait
+// still running starts again in full at its next display.
+let resumeOnShow = false;
 
 // Every field of a line, so any change to what is displayed counts.
 const lineKey = (l) => JSON.stringify(l);
 const usable = () => !document.hidden && !passkeyOperations;
-const settled = () => usable() && Date.now() - shownSince >= settleMs();
+function settled() {
+  if (!usable()) return false;
+  if (waitOn && Date.now() - shownSince < settleMs()) return false;
+  waitOn = false;
+  return true;
+}
 
-// restartSettle starts the full wait now.
-function restartSettle() {
+function ownerActed() { ownerTouched = true; }
+
+// forgetSelection ends the owner's work on a selection (approved, or the
+// bar emptied): the next one starts without a wait.
+function forgetSelection() {
+  ownerTouched = false;
+  arrived.clear();
+  waitOn = false;
+  newLineKeys = new Set();
+  settleNote = '';
+}
+
+// startWait starts the full wait now.
+function startWait() {
+  waitOn = true;
   shownSince = Date.now();
   clearTimeout(settleTimer);
   settleTimer = setTimeout(renderBar, settleMs() + 50);
 }
+
+// resumeWait restarts a running wait after the bar was out of view.
+function resumeWait() { if (waitOn) startWait(); }
 
 // added lists keys in next beyond their count in prev (multisets).
 function addedKeys(prev, next) {
@@ -453,29 +483,31 @@ function addedKeys(prev, next) {
   });
 }
 
-// noteShown records what the bar now shows (lines plus the ticked requests'
-// own fields, such as the reason) and reports whether something was added.
-function noteShown(lines, source) {
+// noteShown records what the bar now shows and reports whether a request
+// arrived after the owner started, which starts the wait. A one-off action
+// (revoke, passkeys) carries no requests; the selection's record is kept
+// for when it returns.
+function noteShown(lines, isAction) {
+  if (resumeOnShow) {
+    resumeOnShow = false;
+    resumeWait();
+  }
+  if (isAction) return false;
   // Displayed fields only: a re-request bumping count or time must not hold
   // Approve off indefinitely.
-  const rowKey = (p) => 'row:' + JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin]);
-  const rows = source === 'selection' ? approvable().filter((p) => sel.approve.has(p.id)).map(rowKey) : [];
-  const keys = [...lines.map(lineKey), ...rows];
-  const first = source !== shownSource || !shownLineKeys.length;
-  const added = first ? keys : addedKeys(shownLineKeys, keys);
-  const pushed = pushedIn;
-  pushedIn = false;
+  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin]);
+  const rows = new Map(approvable().filter((p) => sel.approve.has(p.id)).map((p) => [p.id, rowKey(p)]));
+  const keys = lines.map(lineKey);
+  const came = ownerTouched && [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
+  const added = addedKeys(shownLineKeys, keys);
+  arrived.clear();
   shownLineKeys = keys;
-  shownSource = source;
-  if (restartOnShow) {
-    restartOnShow = false;
-    restartSettle();
-  }
-  if (!added.length && !pushed) return false;
-  newLineKeys = first ? new Set() : new Set(added);
-  settleNote = !first && pushed ? 'New request added — review before approving.' : '';
-  restartSettle();
-  return !first;
+  shownRows = rows;
+  if (!came) return false;
+  newLineKeys = new Set(added);
+  settleNote = 'New request added — review before approving.';
+  startWait();
+  return true;
 }
 
 function discardPrepared() {
@@ -611,7 +643,7 @@ function renderBar() {
   const ticked = approvable().filter((p) => sel.approve.has(p.id)).length;
   const selected = selectionKey() !== '{}';
   bar.hidden = !barAction && !selected;
-  if (bar.hidden) { barShownKey = ''; shownLineKeys = []; shownSource = ''; newLineKeys = new Set(); return; }
+  if (bar.hidden) { barShownKey = ''; shownLineKeys = []; shownRows = new Map(); forgetSelection(); return; }
 
   const list = $('bar-list');
   list.replaceChildren();
@@ -619,7 +651,7 @@ function renderBar() {
   details.hidden = !shown;
   if (shown) {
     const lines = shown.begin.summary;
-    const added = noteShown(lines, barAction ? 'action' : 'selection');
+    const added = noteShown(lines, !!barAction);
     renderSummary(list, lines, (l) => newLineKeys.has(lineKey(l)));
     const sensitive = lines.some((l) => l.sensitive || l.admin);
     $('bar-count').textContent = `${lines.length} ${lines.length === 1 ? 'item' : 'items'} to approve` + (sensitive ? ' · includes sensitive' : '');
@@ -631,7 +663,7 @@ function renderBar() {
   } else {
     barShownKey = '';
   }
-  const waiting = shown && !settled();
+  const waiting = !!shown && !settled();
   const msg = (waiting && settleNote) ||
     (barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : ''));
   $('bar-msg').hidden = !msg;
@@ -681,23 +713,24 @@ async function finishApproval(get, okText, fromSelection) {
     notice('ok', okText);
     if (fromSelection) {
       // Everything ticked was in the approval; new requests are ticked again
-      // when the refresh lists them.
+      // when the refresh lists them, as a new selection.
       sel.approve.clear();
       clearUnlocks();
+      forgetSelection();
     }
   } catch (e) {
     showError(e);
   } finally {
     passkeyOperations--;
     discardPrepared(); // a used or refused challenge is never offered again
-    restartSettle();   // the bar was behind the prompt
-    restartOnShow = true; // and the summary returns only after a new begin
+    resumeWait();        // the bar was behind the prompt
+    resumeOnShow = true; // and the summary returns only after a new begin
     refresh();
   }
 }
 
 $('approve').addEventListener('click', approveNow);
-$('bar-cancel').addEventListener('click', () => { barAction = null; restartSettle(); renderBar(); });
+$('bar-cancel').addEventListener('click', () => { barAction = null; resumeWait(); renderBar(); });
 $('bar-deny').addEventListener('click', () => deny(approvable().filter((p) => sel.approve.has(p.id))));
 
 const typingFocus = () => document.activeElement?.matches('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable=true]');
@@ -725,7 +758,7 @@ async function deny(rows) {
   const from = [...new Set(rows.map(rowName))];
   const where = from.length <= 3 ? from.join(', ') : `${from.length} sources`;
   const ok = window.confirm(`Deny ${rows.length} ${rows.length === 1 ? 'request' : 'requests'} from ${where}?`);
-  restartSettle(); // the dialog covered the bar
+  resumeWait(); // the dialog covered the bar
   renderBar();
   if (!ok) return;
   // The server takes at most DENY_BATCH IDs per call.
@@ -815,7 +848,8 @@ async function refresh() {
     if (request !== activeRefresh) return;
     if (passkeyOperations) { refreshWanted = true; return; } // redraw after the prompt
     S = state;
-    syncPending();
+    // Requests the page ticks after the owner started count as arrived.
+    for (const id of syncPending()) if (ownerTouched) arrived.add(id);
     render();
     if (linkID && !refresh.scrolled) {
       refresh.scrolled = true;
@@ -868,7 +902,7 @@ function connectEvents() {
       if (resetSeen) {
         resetSeen = false;
         discardPrepared();
-        restartOnShow = true;
+        resumeOnShow = true;
         if (barAction) { barAction = null; notice('', 'opgate reloaded; start that action again.'); }
         selectionChanged();
       }
@@ -939,7 +973,7 @@ if (historyView) {
   reload.addEventListener('click', refresh);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
-    restartSettle();
+    resumeWait();
     connectEvents();
     if (!passkeyOperations) refresh();
   });
