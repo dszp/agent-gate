@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -27,6 +29,9 @@ type Events struct {
 	subs    map[*subscriber]struct{}
 	perNode map[string]int
 	closed  bool
+	// epoch counts Reset and Close calls. A stream admitted under an older
+	// epoch was checked by a page that has since been replaced.
+	epoch uint64
 }
 
 type subscriber struct {
@@ -57,7 +62,26 @@ func (e *Events) Notify() {
 func (e *Events) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.epoch++
 	e.endLocked()
+}
+
+// Epoch is the current epoch. Read it while the page that will check the
+// request is still the current one, and pass it with WithEventsEpoch.
+func (e *Events) Epoch() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.epoch
+}
+
+type epochKey struct{}
+
+// WithEventsEpoch records the Events epoch under which the page serving r
+// was current. A stream request whose epoch is stale by the time it
+// subscribes is refused, so no stream outlives the authorization it was
+// checked against.
+func WithEventsEpoch(r *http.Request, epoch uint64) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), epochKey{}, epoch))
 }
 
 // Close ends every open stream and refuses new ones (shutdown).
@@ -65,6 +89,7 @@ func (e *Events) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closed = true
+	e.epoch++
 	e.endLocked()
 }
 
@@ -79,16 +104,27 @@ func (e *Events) endLocked() {
 	}
 }
 
-func (e *Events) subscribe(node string) (*subscriber, bool) {
+// errStale refuses a stream whose page was replaced or which arrived during
+// shutdown; errFull one past the stream caps.
+var (
+	errStale = errors.New("the page changed; reconnect")
+	errFull  = errors.New("too many open pages; this page refreshes every 30 seconds instead")
+)
+
+func (e *Events) subscribe(r *http.Request) (*subscriber, error) {
+	node := nodeOf(r)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || len(e.subs) >= eventsMax || e.perNode[node] >= eventsPerNode {
-		return nil, false
+	if epoch, ok := r.Context().Value(epochKey{}).(uint64); e.closed || (ok && epoch != e.epoch) {
+		return nil, errStale
+	}
+	if len(e.subs) >= eventsMax || e.perNode[node] >= eventsPerNode {
+		return nil, errFull
 	}
 	s := &subscriber{node: node, ping: make(chan struct{}, 1), end: make(chan struct{})}
 	e.subs[s] = struct{}{}
 	e.perNode[node]++
-	return s, true
+	return s, nil
 }
 
 func (e *Events) unsubscribe(s *subscriber) {
@@ -107,9 +143,13 @@ func (e *Events) unsubscribe(s *subscriber) {
 // events streams change pings to one page until the client goes away, the
 // stream is reset, or the broker shuts down.
 func (s *server) events(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.d.Events.subscribe(nodeOf(r))
-	if !ok {
-		apiError(w, http.StatusTooManyRequests, "too many open pages; this page refreshes every 30 seconds instead")
+	sub, err := s.d.Events.subscribe(r)
+	if err != nil {
+		code := http.StatusTooManyRequests
+		if err == errStale {
+			code = http.StatusServiceUnavailable
+		}
+		apiError(w, code, err.Error())
 		return
 	}
 	defer s.d.Events.unsubscribe(sub)

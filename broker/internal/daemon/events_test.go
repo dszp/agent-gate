@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dszp/agent-gate/broker/internal/web"
 )
 
 func readBlock(t *testing.T, r *bufio.Reader) (string, error) {
@@ -67,6 +69,7 @@ func TestEventStreamPingsAndDoesNotBlockReload(t *testing.T) {
 	if b, _ := readBlock(t, r); b != "data: changed\n\n" {
 		t.Fatalf("ping %q", b)
 	}
+	oldPage, oldEpoch := f.b.page, f.b.events.Epoch()
 	done := make(chan AdminResponse, 1)
 	go func() { done <- f.adminRPC(0, AdminRequest{Op: "reload"}) }()
 	select {
@@ -81,5 +84,14 @@ func TestEventStreamPingsAndDoesNotBlockReload(t *testing.T) {
 		if _, err := readBlock(t, r); err != nil {
 			break // the reload ended the stream
 		}
+	}
+	// A stream request that read the page before the reload and subscribes
+	// after it is refused, not left running under the old configuration.
+	late := httptest.NewRequest(http.MethodGet, "https://"+testHost+"/api/events", nil)
+	late.RemoteAddr = "100.64.0.9:41000"
+	w := httptest.NewRecorder()
+	oldPage.ServeHTTP(w, web.WithEventsEpoch(late, oldEpoch))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stale stream: %d %s", w.Code, w.Body.String())
 	}
 }

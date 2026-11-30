@@ -193,3 +193,26 @@ func TestEventsOutliveServerTimeouts(t *testing.T) {
 		t.Fatalf("after the server timeouts: %q", got)
 	}
 }
+
+// A stream request checked by a page that a reload has since replaced is
+// refused, even though it subscribes after the reload's Reset.
+func TestEventsRefuseStaleEpoch(t *testing.T) {
+	ev := NewEvents()
+	e := newEnvWith(t, func(d *Deps) { d.Events = ev })
+	stale := ev.Epoch()
+	ev.Reset() // the reload swapped the page
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.h.ServeHTTP(w, WithEventsEpoch(r, stale))
+	}))
+	t.Cleanup(srv.Close)
+	if resp, _ := e.stream(srv); resp.StatusCode == http.StatusOK {
+		t.Fatal("stream admitted under a stale epoch")
+	}
+	current := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.h.ServeHTTP(w, WithEventsEpoch(r, ev.Epoch()))
+	}))
+	t.Cleanup(current.Close)
+	if resp, _ := e.stream(current); resp.StatusCode != http.StatusOK {
+		t.Fatalf("current epoch refused: %d", resp.StatusCode)
+	}
+}

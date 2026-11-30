@@ -665,9 +665,11 @@ func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {
 		// An event stream stays open for as long as the page does. Holding
 		// webMu for it would stall every reload behind open pages, so the
 		// stream runs on the page that admitted it and a reload ends it
-		// (Events.Reset).
-		page := b.page
+		// (Events.Reset). The epoch read with the page makes a stream that
+		// subscribes after that Reset fail instead of outliving it.
+		page, epoch := b.page, b.events.Epoch()
 		b.webMu.RUnlock()
+		r = web.WithEventsEpoch(r, epoch)
 		if b.ctx.Err() != nil {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
