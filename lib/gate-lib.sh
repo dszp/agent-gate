@@ -70,6 +70,24 @@ gate_conf_load() {
     return 0
 }
 
+# ---- opgate -------------------------------------------------------------------
+# When the opgate broker runs on this host it holds the 1Password tokens, so the
+# sa gate (bin/1p) hands off to it. OPGATE_SOCKET is the override the opgate
+# client honours, so every tool looks at the same socket. "Present" means this
+# session can actually connect: a socket it may write to. systemd removes
+# /run/opgate when opgate stops, so a directory without a usable socket means
+# opgate runs but this login lacks the opgate-clients group.
+gate_opgate_sock()      { printf '%s' "${OPGATE_SOCKET:-/run/opgate/opgate.sock}"; }
+gate_opgate_present()   { local s; s="$(gate_opgate_sock)"; [[ -S "$s" && -w "$s" ]]; }
+gate_opgate_unreachable() { # installed here, but this session cannot use it
+    local s; s="$(gate_opgate_sock)"
+    ! gate_opgate_present && [[ -e "$s" || -d "$(dirname "$s")" ]]
+}
+gate_opgate_warn() { # one stderr line before falling back to the old gate
+    gate_opgate_unreachable || return 0
+    echo "1p: opgate is installed but this session cannot reach it — log out and back in after being added to opgate-clients; using the old gate" >&2
+}
+
 # ---- registry -----------------------------------------------------------------
 GATE_NAMES=()
 declare -A _GATE_KIND=() _GATE_OPT=()
@@ -298,5 +316,17 @@ agent_lock() { # <name>
 # 1p owns multi-profile state; the dispatcher delegates rather than duplicating it.
 sa_bin()    { printf '%s' "$GATE_ROOT/bin/1p"; }
 sa_status() { "$(sa_bin)" status 2>/dev/null; }
-sa_unlock() { shift; "$(sa_bin)" unlock "$@"; }   # <name> [profile] [timeout]
-sa_lock()   { "$(sa_bin)" lock; }
+# Under opgate, unlocking happens on its page; this is not a failure of the gate.
+sa_unlock() { # <name> [profile] [timeout]
+    if gate_opgate_present; then
+        echo "$1: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token."
+        return 0
+    fi
+    shift; "$(sa_bin)" unlock "$@"
+}
+# Still scrub any old-gate token left in tmpfs, then point to where opgate locks.
+sa_lock() { # <name>
+    "$(sa_bin)" lock
+    gate_opgate_present && echo "$1: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock"
+    return 0
+}

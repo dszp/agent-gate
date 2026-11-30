@@ -293,12 +293,11 @@ done
 
 # ---- opgate -----------------------------------------------------------------
 # When the opgate broker runs on this host it holds the service-account tokens,
-# and the agent verbs go to its client instead of a token in tmpfs. The check is
-# for a socket (-S), so a stray file at the path never diverts anything.
-# OPGATE_SOCKET is the override the opgate client itself honours, so both look
-# at the same socket. Without it, everything below behaves as before.
-opgate_present() { [[ -S "${OPGATE_SOCKET:-/run/opgate/opgate.sock}" ]]; }
-
+# and the agent verbs go to its client instead of a token in tmpfs. The checks
+# (gate_opgate_present / gate_opgate_warn in gate-lib) need a socket this
+# session can write to, so a stray file never diverts anything, and an opgate
+# this login cannot reach is reported before falling back. Without opgate,
+# everything below behaves as before.
 via_opgate() { # <verb> <args...> -> exec the opgate client; -p <profile> becomes --account
     command -v opgate >/dev/null 2>&1 \
         || die "1p: opgate is running, but the opgate client is not on PATH (it installs as /usr/local/bin/opgate)."
@@ -310,7 +309,7 @@ via_opgate() { # <verb> <args...> -> exec the opgate client; -p <profile> become
 }
 
 cmd="${1:-help}"; [[ $# -gt 0 ]] && shift
-if opgate_present; then
+if gate_opgate_present; then
     # The top-level allowlist still decides what may route; opgate enforces the
     # rest (subcommands, vaults, approvals), so 1p does not second-guess it.
     case "$cmd" in
@@ -318,6 +317,10 @@ if opgate_present; then
         unlock)         die "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page.";;
         enroll)         die "1p: opgate holds the service-account tokens. Enrol a token as root: opgate-admin enroll-token <account> <set>";;
         internal-token) die "1p: opgate never hands out the service-account token. Read the secret you need instead: opgate read op://<vault>/<item>/<field>";;
+    esac
+else
+    case "$cmd" in
+        read|inject|whoami|item|document|environment|unlock|enroll|internal-token) gate_opgate_warn;;
     esac
 fi
 case "$cmd" in

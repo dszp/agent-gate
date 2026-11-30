@@ -438,6 +438,54 @@ test_dispatcher_lock_all_and_enroll() {
     teardown
 }
 
+_with_opgate() { # a socket this session can use: the sa gate is now opgate's
+    export OPGATE_SOCKET="$TMP/opgate.sock"
+    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_SOCKET"
+}
+
+test_dispatcher_opgate_sa_gate() {
+    _disp_setup
+    mkdir -p "$HOME/.ssh"; : > "$HOME/.ssh/agent-gate"
+    printf 'Agent-Test\nops_tok\n' | GATE_1P_PASSPHRASE=pw bash "$REPO/bin/1p" enroll acme >/dev/null 2>&1
+    _with_opgate
+    out="$(unlock 1p 2>&1 </dev/null)"; rc=$?
+    assert_exit "opgate: unlock 1p rc" "$rc" "0"
+    assert_eq "opgate: unlock 1p one line" "$out" "1p: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token."
+    assert_file_absent "opgate: unlock 1p wrote no token" "$XDG_RUNTIME_DIR/agent-gate/1p/acme/token"
+    # unlock all: no 1p prompt (stdin is only the ssh passphrase), other gates as before
+    out="$(printf 'sshpw\n' | unlock all 20m 2>&1)"; rc=$?
+    assert_exit "opgate: unlock all rc" "$rc" "0"
+    [[ "$out" == *"1p gate passphrase"* ]] && { FAIL=$((FAIL+1)); echo "FAIL opgate: unlock all prompted for 1p"; } || PASS=$((PASS+1))
+    [[ "$out" == *"(1p not unlocked)"* ]] && { FAIL=$((FAIL+1)); echo "FAIL opgate: unlock all reported 1p failed"; } || PASS=$((PASS+1))
+    assert_contains "opgate: unlock all points to opgate" "$out" "1p: managed by opgate"
+    assert_contains "opgate: unlock all still unlocks ssh" "$(stub_log)" "ssh-add -t 1200"
+    assert_contains "opgate: unlock all still unlocks tok" "$out" "Unlocked tok"
+    assert_contains "opgate: status row" "$out" "1p        OPGATE    managed by opgate"
+    # lock 1p / lock all: still scrub old-gate tokens, point to opgate, never fail
+    mkdir -p "$XDG_RUNTIME_DIR/agent-gate/1p/acme"; printf 'ops_old' > "$XDG_RUNTIME_DIR/agent-gate/1p/acme/token"
+    out="$(lock 1p 2>&1)"; rc=$?
+    assert_exit "opgate: lock 1p rc" "$rc" "0"
+    assert_contains "opgate: lock 1p points to opgate" "$out" "1p: opgate holds the 1Password tokens. Lock them on the opgate page or with: opgate lock"
+    assert_file_absent "opgate: lock 1p scrubbed old token" "$XDG_RUNTIME_DIR/agent-gate/1p/acme/token"
+    python3 -c "import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])" "$HOME/.ssh/agent-gate.sock"
+    out="$(lock all 2>&1)"; rc=$?
+    assert_exit "opgate: lock all rc" "$rc" "0"
+    assert_contains "opgate: lock all points to opgate" "$out" "Lock them on the opgate page"
+    assert_contains "opgate: lock all still locks ssh" "$(stub_log)" "ssh-add -D"
+    teardown
+}
+
+test_dispatcher_opgate_unreachable_falls_back() {
+    _disp_setup
+    printf 'Agent-Test\nops_tok\n' | GATE_1P_PASSPHRASE=pw bash "$REPO/bin/1p" enroll acme >/dev/null 2>&1
+    mkdir -p "$TMP/opgate-run"; export OPGATE_SOCKET="$TMP/opgate-run/opgate.sock"
+    out="$(GATE_1P_PASSPHRASE=pw unlock 1p 15m 2>&1)"; rc=$?
+    assert_exit "unreachable opgate: unlock 1p rc" "$rc" "0"
+    assert_contains "unreachable opgate: warns" "$out" "this session cannot reach it"
+    assert_eq "unreachable opgate: old gate unlocked" "$(cat "$XDG_RUNTIME_DIR/agent-gate/1p/acme/token")" "ops_tok"
+    teardown
+}
+
 test_install_seeds_and_never_overwrites() {
     setup
     mkdir -p "$HOME/.local/bin"
@@ -462,5 +510,6 @@ test_secret_write_fails_closed; test_secret_partial_write_scrubs_token; test_sec
 test_agent_unlock_starts_agent_when_absent; test_agent_unlock_missing_key; test_agent_status_and_lock
 test_gate_ssh_locked_and_unlocked; test_gate_ssh_missing_key_or_sock
 test_dispatcher_status_rows; test_dispatcher_bare_never_unlocks; test_dispatcher_unlock_all_order; test_dispatcher_all_prompts_back_to_back; test_dispatcher_unlock_all_subset; test_dispatcher_unlock_all_unknown_name; test_dispatcher_lock_all_and_enroll
+test_dispatcher_opgate_sa_gate; test_dispatcher_opgate_unreachable_falls_back
 test_install_seeds_and_never_overwrites
 report

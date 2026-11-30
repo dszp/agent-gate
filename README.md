@@ -57,7 +57,7 @@ opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix u
 
 When `/run/opgate/opgate.sock` exists, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run `opgate` with the same arguments, and `1p -p <profile>` becomes `--account <profile>`. Name your opgate accounts after your `1p` profiles if you use `-p`. `1p unlock` and `1p enroll` point to the opgate page and `opgate-admin`. `1p internal-token` exits 2: read secrets with `opgate read` instead. When opgate stops, its socket goes away and `1p` uses the old gate again.
 
-Your user must be in the `opgate-clients` group to reach the socket. After the installer adds you, log in again; until then `1p` can't see the socket and keeps using the old gate.
+Your user must be in the `opgate-clients` group to reach the socket. After the installer adds you, log in again. Until then `1p` warns that it cannot reach opgate and uses the old gate.
 
 Give agents [`broker/skill/opgate.md`](broker/skill/opgate.md). It tells them when to give a reason, how to write ID-only refs, when to wait for approval, and what each failure word means.
 

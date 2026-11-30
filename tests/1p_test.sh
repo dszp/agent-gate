@@ -32,7 +32,7 @@ OP
     export GATE_OP_BIN="$TMP/bin/op"   # 1p reads via $GATE_OP_BIN (real op in prod); tests use the stub
     # A host running opgate has /run/opgate/opgate.sock; point 1p at a path that
     # does not exist so the legacy tests never route through a real broker.
-    export OPGATE_SOCKET="$TMP/run/no-opgate.sock"
+    export OPGATE_SOCKET="$TMP/no-opgate/opgate.sock"   # its directory must not exist either
 }
 teardown() { rm -rf "$TMP"; }
 
@@ -499,12 +499,13 @@ test_opgate_blocked_verbs_stay_blocked() {
 
 test_opgate_regular_file_is_not_a_socket() {
     setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
     with_opgate
     rm -f "$OPGATE_SOCKET"; : > "$OPGATE_SOCKET"   # a stray file, not a listening broker
-    _enroll "Agent-Test" "ops_tok1" pw acme
     out="$(run read op://Agent-Test/x/y 2>&1)"; rc=$?
     assert_exit "non-socket falls back to legacy exit" "$rc" "3"
     assert_contains "non-socket falls back to legacy text" "$out" "LOCKED"
+    assert_contains "non-socket warns before falling back" "$out" "cannot reach it"
     [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL regular file routed to opgate"; } || PASS=$((PASS+1))
     teardown
 }
@@ -516,6 +517,39 @@ test_opgate_client_missing() {
     out="$(PATH="$TMP/bin:/usr/bin:/bin" run read op://x/y/z 2>&1)"; rc=$?
     assert_exit "opgate missing exit" "$rc" "2"
     assert_contains "opgate missing text" "$out" "not on PATH"
+    teardown
+}
+
+UNREACH="opgate is installed but this session cannot reach it — log out and back in after being added to opgate-clients; using the old gate"
+
+test_opgate_unreachable_warns() {
+    setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    GATE_1P_PASSPHRASE=pw run unlock acme 15m >/dev/null 2>&1
+    # /run/opgate exists but holds no socket this session can use
+    mkdir -p "$TMP/opgate-run"; export OPGATE_SOCKET="$TMP/opgate-run/opgate.sock"
+    out="$(run read op://Agent-Test/db/password 2>"$TMP/err_un")"; rc=$?
+    assert_exit "unreachable falls back exit" "$rc" "0"
+    assert_contains "unreachable falls back to old gate" "$out" "SECRET_FOR:op://Agent-Test/db/password"
+    assert_eq "unreachable warns once" "$(cat "$TMP/err_un")" "1p: $UNREACH"
+    # a socket that exists but is not writable by this user counts the same
+    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_SOCKET"
+    chmod 0444 "$OPGATE_SOCKET"
+    printf '#!/usr/bin/env bash\necho opgate-ran\n' > "$TMP/bin/opgate"; chmod +x "$TMP/bin/opgate"
+    out="$(run read op://Agent-Test/db/password 2>"$TMP/err_un")"; rc=$?
+    assert_contains "unwritable socket falls back" "$out" "SECRET_FOR:"
+    assert_eq "unwritable socket warns" "$(cat "$TMP/err_un")" "1p: $UNREACH"
+    # local commands stay quiet
+    out="$(run status 2>&1)"
+    [[ "$out" == *"cannot reach"* ]] && { FAIL=$((FAIL+1)); echo "FAIL status warned"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_no_opgate_no_warning() {
+    setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    out="$(run read op://Agent-Test/x/y 2>&1)"
+    [[ "$out" == *opgate* ]] && { FAIL=$((FAIL+1)); echo "FAIL legacy output mentions opgate: $out"; } || PASS=$((PASS+1))
     teardown
 }
 
@@ -534,4 +568,5 @@ test_vaults_unlocked; test_vaults_locked
 test_opgate_read_routes; test_opgate_args_unchanged; test_opgate_profile_becomes_account
 test_opgate_internal_token_refused; test_opgate_unlock_enroll_point_elsewhere
 test_opgate_blocked_verbs_stay_blocked; test_opgate_regular_file_is_not_a_socket; test_opgate_client_missing
+test_opgate_unreachable_warns; test_no_opgate_no_warning
 echo "-----"; echo "PASS=$PASS FAIL=$FAIL"; [[ "$FAIL" -eq 0 ]]
