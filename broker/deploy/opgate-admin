@@ -1,10 +1,10 @@
-#!/usr/bin/bash
+#!/bin/bash -p
 # opgate-admin: the only root path into opgate. Installed root:root 0755 at
 # /usr/local/sbin/opgate-admin by install.sh.
 #
 #   opgate-admin --ssh                    forced command for the deploy user (reads $SSH_ORIGINAL_COMMAND)
 #   opgate-admin status
-#   opgate-admin install <commit>         fetch, build as root, approve, install, restart
+#   opgate-admin install <commit>         fetch, build in isolation, approve, install, restart
 #   opgate-admin config opgate|items      new file on stdin; approve the diff, install, reload
 #   opgate-admin restart | reload
 #   opgate-admin enroll-code | enroll-token <account> <set> | enroll-pushover
@@ -26,7 +26,7 @@ deny() { printf 'opgate-admin: refused: %s\n' "$*" >&2; exit 2; }
 say()  { printf '%s\n' "$*"; }
 
 # Test mode (OPGATE_TEST=1) prefixes every path with OPGATE_ROOT and keeps the
-# caller's PATH so stubs answer for git, go, systemctl and sudo. It never runs
+# caller's PATH so stubs answer for git, systemd-run, systemctl and sudo. It never runs
 # as root. In production both variables are ignored and PATH is fixed.
 R=""
 TEST=0
@@ -48,7 +48,8 @@ MAX_STDIN=65536
 POLL_EVERY=3
 APPROVAL_SECONDS=600
 UPLOAD_SECONDS=30
-WORK="" PROMOTION="" REQUEST_ID="" CONSUME_PID=""
+WORK="" PROMOTION="" REQUEST_ID="" REQUEST_REPLY="" ADMIN_PID=""
+RESPONSE_FORMAT='^([A-Za-z0-9_-]{1,64}) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$'
 
 [[ $# -ge 1 ]] || deny "usage: opgate-admin status|install|config|restart|reload|enroll-code|enroll-token|enroll-pushover|ssh-import|ssh-new|--ssh"
 if [[ "$1" == --ssh ]]; then
@@ -174,9 +175,15 @@ timed_admin() {
 }
 
 cleanup() {
-    local rc=$?
-    if [[ -n "$CONSUME_PID" ]]; then
-        kill -TERM "$CONSUME_PID" 2>/dev/null || true
+    local rc=$? reply
+    if [[ -n "$ADMIN_PID" ]]; then
+        # timeout runs its command in a separate process group.
+        kill -KILL -- "-$ADMIN_PID" 2>/dev/null || kill -KILL "$ADMIN_PID" 2>/dev/null || true
+        wait "$ADMIN_PID" 2>/dev/null || true
+    fi
+    if [[ -z "$REQUEST_ID" && -n "$REQUEST_REPLY" ]]; then
+        reply="$(<"$REQUEST_REPLY")"
+        if [[ "$reply" =~ $RESPONSE_FORMAT ]]; then REQUEST_ID="${BASH_REMATCH[1]}"; fi
     fi
     if [[ -n "$REQUEST_ID" ]]; then
         ( timed_admin 3 cancel "$REQUEST_ID" </dev/null ) >/dev/null 2>&1 || true
@@ -218,9 +225,9 @@ await_grant() { # deadline in centiseconds, token file
         check_admin consume
         "$TIMEOUT" --signal=KILL "$budget" "$OPGATE" admin consume "$REQUEST_ID" --token-file "$token_file" \
             </dev/null >/dev/null 2>&1 &
-        CONSUME_PID=$!
-        wait "$CONSUME_PID" || rc=$?
-        CONSUME_PID=""
+        ADMIN_PID=$!
+        wait "$ADMIN_PID" || rc=$?
+        ADMIN_PID=""
         case "$rc" in
             0) REQUEST_ID=""; return 0;;
             77) ;;
@@ -240,25 +247,33 @@ await_grant() { # deadline in centiseconds, token file
 
 request_grant() { # allow-not-required (0|1), request arguments
     local allow_skip="$1" reply token token_file deadline rc=0; shift
-    local response_format='^([A-Za-z0-9_-]{1,64}) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$'
     check_build_dir
     if [[ -z "$WORK" ]]; then WORK="$(/usr/bin/mktemp -d -- "$B/request.XXXXXXXX")"; fi
+    REQUEST_REPLY="$(/usr/bin/mktemp -- "$WORK/reply.XXXXXXXX")"
     monotonic_clock
     deadline=$((CLOCK + APPROVAL_SECONDS * 100))
-    reply="$(timed_admin "$APPROVAL_SECONDS" request "$@" </dev/null 2>/dev/null)" || rc=$?
+    check_admin request
+    "$TIMEOUT" --signal=KILL "$APPROVAL_SECONDS" "$OPGATE" admin request "$@" \
+        </dev/null >"$REQUEST_REPLY" 2>/dev/null &
+    ADMIN_PID=$!
+    wait "$ADMIN_PID" || rc=$?
+    ADMIN_PID=""
     case "$rc" in
         0) ;;
         124|137) die "admin request timed out";;
         *) die "admin request failed (exit $rc)";;
     esac
+    reply="$(<"$REQUEST_REPLY")"
     if [[ "$reply" == not-required && "$allow_skip" == 1 ]]; then return 0; fi
-    if [[ "$reply" =~ $response_format ]]; then
+    if [[ "$reply" =~ $RESPONSE_FORMAT ]]; then
         REQUEST_ID="${BASH_REMATCH[1]}"
         token="${BASH_REMATCH[2]}"
     else
         die "daemon returned a malformed request response"
     fi
     unset reply BASH_REMATCH
+    /usr/bin/rm -f -- "$REQUEST_REPLY"
+    REQUEST_REPLY=""
     token_file="$(/usr/bin/mktemp -- "$WORK/redeem.XXXXXXXX")"
     printf '%s\n' "$token" >"$token_file"
     unset token
@@ -354,16 +369,26 @@ check_checkout() {
             || deny "symlink escapes reviewed checkout: $link"
     done <"$WORK/symlinks"
     [[ -f "$broker/go.mod" ]] || deny "broker/go.mod is missing"
-    BROKER="$broker"
 }
 
-run_go() (
-    cd -- "$BROKER"
-    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$B" \
-        GOCACHE="$B/cache" GOMODCACHE="$B/modcache" GOFLAGS=-mod=readonly GOTOOLCHAIN=local \
-        GOPROXY=off GOSUMDB=off GOENV=off GOWORK=off CGO_ENABLED=0 \
-        "$GO" "$@"
-)
+run_go() {
+    local runner=/usr/bin/systemd-run
+    if [[ $TEST -eq 1 ]]; then runner="$(command -v systemd-run)"; fi
+    /usr/bin/env -i PATH="$PATH" "$runner" --wait --pipe --collect \
+        --property=DynamicUser=yes --property=TemporaryFileSystem=/ \
+        --property=PrivateDevices=yes --property=PrivateNetwork=yes \
+        --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
+        --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker \
+        --property="BindReadOnlyPaths=$CLONE:/src:norbind $R/usr/local/go:/go:norbind $B/modcache:/modcache:norbind" \
+        --property="BindPaths=$WORK/cache:/cache:norbind $WORK/tmp:/build-tmp:norbind $WORK/output:/out:norbind" \
+        --property="RootDirectory=$WORK/root" --property=MountAPIVFS=no \
+        --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp \
+        --setenv=XDG_CONFIG_HOME=/build-tmp/config \
+        --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly \
+        --setenv=GOTOOLCHAIN=local --setenv=GOPROXY=off --setenv=GOSUMDB=off \
+        --setenv=GOENV=off --setenv=GOWORK=off --setenv=CGO_ENABLED=0 \
+        /go/bin/go "$@" </dev/null
+}
 
 promote() { # source target mode [approved SHA-256]
     local src="$1" dst="$2"
@@ -404,14 +429,13 @@ cmd_install() {
     trusted_path "${dst%/*}" dir
     trusted_path "$GO" file
     check_tree "$R/usr/local/go"
-    private_dir "$B/cache"
-    private_dir "$B/modcache"
-    check_tree "$B/cache"
+    trusted_path "$B/modcache" dir
     check_tree "$B/modcache"
     WORK="$(/usr/bin/mktemp -d -- "$B/install.XXXXXXXX")"
     new="$WORK/opgate"
 
-    private_dir "$CLONE"
+    trusted_path "$CLONE" dir optional
+    /usr/bin/mkdir -p -- "$CLONE"
     check_tree "$CLONE" checkout
     trusted_path "$CLONE/.git" dir optional
     if [[ ! -d "$CLONE/.git" ]]; then rgit init -q --template= "$CLONE"; fi
@@ -436,6 +460,20 @@ cmd_install() {
     ds="$(clean <"$WORK/diffstat.full")"
     printf '%s\n' "${ds:0:16384}" >"$WORK/diffstat"
 
+    # The host parent stays root-only. The sandbox binds these directories
+    # directly, so the dynamic user can read inputs and write only its scratch areas.
+    /usr/bin/find "$CLONE" -path "$CLONE/.git" -prune -o \
+        \( -type d -o -type f \) -exec /usr/bin/chmod a+rX -- {} +
+    /usr/bin/chmod -R a+rX -- "$B/modcache"
+    # Older systemd-run releases look up the executable on the host unless a
+    # RootDirectory is set. The unit mounts its temporary filesystem over it.
+    /usr/bin/mkdir -- "$WORK/root"
+    /usr/bin/mkdir -m 0777 -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
+    # The private root has no /proc/self/exe for Go's telemetry sidecar.
+    /usr/bin/install -d -m 0755 -- "$WORK/tmp/config/go/telemetry"
+    printf 'off\n' >"$WORK/tmp/config/go/telemetry/mode"
+    /usr/bin/chmod 0644 -- "$WORK/tmp/config/go/telemetry/mode"
+
     # Let the pinned Go parser handle quoted directives, comments, and blocks.
     # A replacement with no New.Version is a filesystem path.
     run_go mod edit -json | /usr/bin/awk '
@@ -443,8 +481,11 @@ cmd_install() {
         replacement && /^[[:space:]]*"Version": ""/ { exit 1 }
         replacement && /^[[:space:]]*}/ { replacement = 0 }
     ' || deny "invalid go.mod or local module replacement"
-    run_go build -trimpath -buildvcs=false -o "$new" ./cmd/opgate
-    trusted_path "$new" file
+    run_go build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate
+    # The unit has exited. Read a regular artifact into root's private staging
+    # area before hashing it, so approval and promotion use the same snapshot.
+    [[ -f "$WORK/output/opgate" && ! -L "$WORK/output/opgate" ]] || die "missing regular build artifact"
+    /usr/bin/cat -- "$WORK/output/opgate" >"$new"
     sha="$(sha256_of "$new")"
 
     if approval_online; then

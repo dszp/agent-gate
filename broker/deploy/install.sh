@@ -1,4 +1,4 @@
-#!/usr/bin/bash
+#!/bin/bash -p
 # install.sh: one-time, root-only setup for opgate. Read it before running it.
 #
 #   install.sh --owner <user> [--dry-run]
@@ -220,8 +220,7 @@ do_file() ( # src dst mode user group [sudoers|unit]
         unit)
             # Persist before replacing either unit. A failed reload leaves the
             # marker for the next run, even if the on-disk units now match.
-            trusted_path "$RELOAD_MARKER" dir optional
-            /usr/bin/mkdir -p -- "$RELOAD_MARKER"
+            mark_systemd_reload
             ;;
     esac
     /usr/bin/mv -T -- "$tmp" "$2"
@@ -283,9 +282,29 @@ ensure_auth_keys() {
 }
 
 RELOAD_MARKER="$R/var/lib/opgate-build/.systemd-reload"
+CUTOVER_MARKER="$RELOAD_MARKER/cutover"
+CUTOVER=0
+service_active() { helper /usr/bin/systemctl is-active --quiet opgate.service; }
+mark_systemd_reload() {
+    trusted_path "$CUTOVER_MARKER" dir optional
+    if [[ "$CUTOVER" == 1 ]]; then
+        /usr/bin/mkdir -p -- "$CUTOVER_MARKER"
+    else
+        if service_active; then deny "opgate.service became active; rerun to confirm the cutover"; fi
+        /usr/bin/mkdir -p -- "$RELOAD_MARKER"
+    fi
+}
+
 do_systemd() {
+    if [[ "$CUTOVER" == 1 || -d "$RELOAD_MARKER" ]]; then mark_systemd_reload; fi
     helper /usr/bin/systemctl daemon-reload
     helper /usr/bin/systemctl enable opgate.service opgate-admin.socket
+    if [[ "$CUTOVER" == 1 ]]; then
+        helper /usr/bin/systemctl stop opgate.service
+        helper /usr/bin/systemctl start opgate-admin.socket
+        helper /usr/bin/systemctl start opgate.service
+        /usr/bin/rmdir -- "$CUTOVER_MARKER"
+    fi
     if [[ -d "$RELOAD_MARKER" ]]; then /usr/bin/rmdir -- "$RELOAD_MARKER"; fi
 }
 
@@ -324,11 +343,20 @@ steps() {
 
     trusted_path "$R/etc/systemd/system/multi-user.target.wants/opgate.service" link optional
     trusted_path "$R/etc/systemd/system/sockets.target.wants/opgate-admin.socket" link optional
-    trusted_path "$RELOAD_MARKER" dir optional
-    if [[ "$units_changed" == 1 || -d "$RELOAD_MARKER" ]] ||
+    trusted_path "$CUTOVER_MARKER" dir optional
+    if [[ "$MODE" == plan && -d "$CUTOVER_MARKER" ]]; then
+        CUTOVER=1
+    elif [[ "$MODE" == plan ]] && [[ "$units_changed" == 1 || -d "$RELOAD_MARKER" ]] && service_active; then
+        CUTOVER=1
+    fi
+    if [[ "$CUTOVER" == 1 || "$units_changed" == 1 || -d "$RELOAD_MARKER" ]] ||
        ! helper /usr/bin/systemctl is-enabled --quiet opgate.service ||
        ! helper /usr/bin/systemctl is-enabled --quiet opgate-admin.socket; then
-        act "reload systemd and enable opgate.service and opgate-admin.socket" do_systemd
+        local systemd_plan="reload systemd and enable opgate.service and opgate-admin.socket"
+        if [[ "$CUTOVER" == 1 ]]; then
+            systemd_plan+="; stop opgate.service, start opgate-admin.socket, then start opgate.service"
+        fi
+        act "$systemd_plan" do_systemd
     fi
 }
 

@@ -25,6 +25,8 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
    Run the installer from this root-owned checkout because Bash reads the script as it executes. The installer checks the entire chain from `/` to its source files and privileged destinations for root ownership, symlinks and group or other write access.
 
+   Root launchers must start with a clean environment. Invoke the privileged scripts directly so their `#!/bin/bash -p` shebang disables environment-driven Bash startup, including `BASH_ENV` and imported functions. Use a clean environment and `bash -p` if invoking Bash explicitly. Keep sudo's default environment filtering for `opgate-admin`.
+
 2. Preview the changes, then apply them.
 
    ```bash
@@ -32,18 +34,18 @@ This directory installs opgate on a host. It is the only part of opgate that run
    /root/agent-gate/broker/deploy/install.sh --owner <owner>
    ```
 
-   The script lists every change and asks once for `yes` on the terminal. Rerun it to update the admin tools, units or sudoers file. It enables both units for future starts and leaves the current service state alone. A rerun retries a failed systemd reload even when the on-disk units already match.
+   The script lists every change and asks once for `yes` on the terminal. Rerun it to update the admin tools, units or sudoers file. It enables both units for future starts. If unit changes affect an active service, the confirmed plan stops `opgate.service`, starts `opgate-admin.socket`, then starts `opgate.service` with the listener. Have a socket-capable binary in place before confirming that cutover. An inactive first install stays inactive. A rerun retries a failed reload or resumes a cutover even when the on-disk units already match.
 
-3. Install the pinned Go toolchain at `/usr/local/go`. From the reviewed root-owned checkout, seed the root-only module cache with the dependencies for the commit you plan to install. Repeat the download from an updated reviewed checkout when its dependencies change.
+3. Install the pinned static Go toolchain at `/usr/local/go`. Seed the module cache as an unprivileged maintainer from a reviewed checkout of the commit you plan to install. Repeat the download when its dependencies change.
 
    ```bash
-   /usr/bin/install -d -m 0700 /var/lib/opgate-build/modcache
-   cd /root/agent-gate/broker
+   cd <reviewed-checkout>/broker
+   cache="$(mktemp -d)"
    GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
-     GOMODCACHE=/var/lib/opgate-build/modcache /usr/local/go/bin/go mod download
+     GOMODCACHE="$cache" /usr/local/go/bin/go mod download
    ```
 
-   Keep the toolchain and module cache root-owned and free of symlinks and group or other write access.
+   As root, create `/var/lib/opgate-build/modcache` and copy the trusted cache contents into it as root-owned files and directories. Keep the toolchain and module cache free of symlinks and group or other write access. The toolchain must be readable and executable by the build user inside the sandbox.
 
 4. Set `build_source` in `/etc/opgate/opgate.toml` to the public HTTPS repository URL on a single line, for example `build_source = "https://example.com/owner/agent-gate"`. Use a hostname and repository path. Push the reviewed commit to that remote before running `opgate-admin install`.
 
@@ -102,8 +104,8 @@ While opgate runs, commands that change state wait for a one-time approval on th
 1. Fetches the commit by hash into root's clone `/var/lib/opgate-build/agent-gate` over HTTPS with hooks, submodule recursion, tags and redirects disabled.
 2. Checks it out detached, removes untracked files, and verifies `HEAD`. The `broker` directory and relative symlink targets must resolve inside the checkout and outside Git metadata. Absolute symlinks and local Go module replacements are refused.
 3. Reads the subject and `git diff --stat` against the installed commit (recorded in `/var/lib/opgate-build/installed-commit`) from root's clone, with terminal control characters removed.
-4. Builds as root with `/usr/local/go/bin/go build -trimpath -buildvcs=false` and `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. The build uses the pinned toolchain and the root-owned module cache under `/var/lib/opgate-build`. Missing dependencies fail the offline build.
-5. Asks for approval of the commit, subject, diff stat and SHA-256.
+4. Runs both the Go module check and `go build -trimpath -buildvcs=false` as a dynamic unprivileged user in transient systemd units. The builder starts with an empty root filesystem containing only the read-only checkout, pinned toolchain and module cache, private devices, and fresh writable cache, temporary and output directories. An external `#include` in assembly cannot reach host files outside those mounts. The build runs without network access or capabilities and sets `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. Missing dependencies fail the offline build. The sandbox requires systemd 247 or later.
+5. Reads the build output into root's private staging area, hashes it, and asks for approval of the commit, subject, diff stat and SHA-256.
 6. Copies the binary to an exclusive temporary file in `/usr/local/libexec/opgate`, verifies the approved hash, and atomically installs it as root 0755. It records the commit and restarts opgate.
 
 Installs and config updates share a lock. The install reads `build_source` after acquiring it.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for broker/deploy: install.sh, opgate-admin, the unit and sudoers files.
 # Runs unprivileged: OPGATE_TEST=1 + OPGATE_ROOT=<temp root> make both scripts
-# prefix every path and use the stubs on PATH (git, go, systemctl, sudo, visudo).
+# prefix every path and use the stubs on PATH (git, systemd-run, systemctl, sudo, visudo).
 # Run: bash tests/opgate_deploy_test.sh
 set -euo pipefail
 # shellcheck source=tests/harness.sh
@@ -27,6 +27,11 @@ dsetup() {
     stub systemctl "case \$1 in
         is-active) [[ -e '$TMP/active' ]];;
         daemon-reload) [[ ! -e '$TMP/reload_fails' ]];;
+        stop) rm -f '$TMP/active';;
+        start) case \$2 in
+            opgate-admin.socket) [[ ! -e '$TMP/socket_fails' ]] && touch '$TMP/listening';;
+            opgate.service) [[ -e '$TMP/listening' ]] && touch '$TMP/active';;
+        esac;;
         *) exit 0;;
     esac"
     stub timeout "if [[ \${*: -5:2} == 'admin consume' && -e '$TMP/consume_timeout' ]]; then
@@ -46,7 +51,7 @@ dsetup() {
 admin_tree() { # [build_source line]
     local bs="${1:-build_source = \"https://example.com/owner/agent-gate\"}"
     mkdir -p "$R/etc/opgate" "$R/var/lib/opgate-build/agent-gate/broker" "$R/usr/local/libexec/opgate" "$R/usr/local/go/bin"
-    mkdir -p "$R/etc/systemd/system"
+    mkdir -p "$R/etc/systemd/system" "$R/var/lib/opgate-build/modcache"
     cp "$DEPLOY"/opgate{.service,-admin.socket} "$R/etc/systemd/system/"
     chmod 0700 "$R/var/lib/opgate-build" "$R/var/lib/opgate-build/agent-gate"
     printf 'module example.com/owner/agent-gate\n' > "$R/var/lib/opgate-build/agent-gate/broker/go.mod"
@@ -60,6 +65,12 @@ echo "opgate \$*" >> "$L"
 case "\$2" in
   status) echo "daemon ok";;
   request) [[ "\$*" == *--subject-file* ]] && cp "\${@: -5:1}" "$TMP/subject.seen" 2>/dev/null
+           if [[ -e "$TMP/hold_request" ]]; then
+               stat -Lc '%a' /proc/self/fd/1 >"$TMP/reply_mode"
+               if [[ -e "$TMP/early_reply" ]]; then printf '%s %s\n' req-42 "$TOKEN"; fi
+               printf '%s\n' "\$\$" >"$TMP/request_pid"
+               exec /usr/bin/sleep 30
+           fi
            if [[ -e "$TMP/reply" ]]; then cat "$TMP/reply"; else
                printf '%s %s\\n' req-42 "$TOKEN"
            fi;;
@@ -69,6 +80,9 @@ case "\$2" in
                touch "$TMP/consuming"
                exec /usr/bin/sleep 30
            fi
+           if [[ -e "$TMP/tamper_snapshot" ]]; then
+               printf 'changed after the request\n' >"\${5%/*}/opgate"
+           fi
            exit "\$(cat "$TMP/consume_rc" 2>/dev/null || echo 77)";;
   cancel) exit 0;;
   validate-config) exit "\$(cat "$TMP/validate_rc" 2>/dev/null || echo 0)";;
@@ -77,17 +91,40 @@ esac
 EOF
     echo "# OLD-BINARY" >> "$R/usr/local/libexec/opgate/opgate"
     chmod 0755 "$R/usr/local/libexec/opgate/opgate"
-    # go stub: logs its environment, writes a fake binary to -o.
+    # Only the transient-unit stub invokes Go. The host scripts read its output.
     cat > "$R/usr/local/go/bin/go" <<EOF
 #!/usr/bin/env bash
-echo "go \$* ENV:GOFLAGS=\$GOFLAGS GOTOOLCHAIN=\$GOTOOLCHAIN GOPROXY=\$GOPROXY CGO_ENABLED=\$CGO_ENABLED GOMODCACHE=\$GOMODCACHE PWD=\$PWD HOMEVAR=\$HOME" >> "$L"
+if [[ "\${FIXTURE_UNIT:-}" != 1 ]]; then
+    echo 'host invoked the toolchain' >> "$L"
+    exit 90
+fi
+echo "go \$*" >> "$L"
 if [[ "\$*" == 'mod edit -json' ]]; then
     if [[ -e "$TMP/mod.json" ]]; then cat "$TMP/mod.json"; else echo '{}'; fi
     exit 0
 fi
-while [[ \$# -gt 0 ]]; do [[ \$1 == -o ]] && { printf 'NEW-BINARY\n' > "\$2"; }; shift; done
+if [[ -e "$TMP/symlink_output" ]]; then
+    ln -s "$TMP/symlink_output" "\$FIXTURE_OUTPUT/opgate"
+else
+    printf 'NEW-BINARY\n' > "\$FIXTURE_OUTPUT/opgate"
+fi
 EOF
     chmod 0755 "$R/usr/local/go/bin/go"
+    stub systemd-run "args=(\"\$@\")
+for arg; do
+    case \$arg in
+        --property=BindPaths=*)
+            binds=\${arg#--property=BindPaths=}
+            work=\${binds%%/cache:/cache:*}
+            ;;
+        /go/bin/go) shift; break;;
+    esac
+    shift
+done
+[[ -n \$work && -d \$work/output ]] || exit 91
+printf '%s\0' \"\${args[@]}\" >'$TMP/argv.'\"\$1\"
+export FIXTURE_UNIT=1 FIXTURE_OUTPUT=\"\$work/output\"
+exec '$R/usr/local/go/bin/go' \"\$@\""
     # git stub: HEAD is $TMP/head (default C1); log/diff print fixed text.
     stub git "head=\$(cat '$TMP/head' 2>/dev/null || echo '$C1')
 args=\" \$* \"
@@ -235,18 +272,90 @@ test_install_approved() {
     assert_contains "hooks off" "$log" "core.hooksPath=/dev/null"
     assert_contains "detached checkout" "$log" "checkout --quiet --force --detach $C1"
     assert_contains "diff vs installed" "$log" "diff --no-ext-diff --no-textconv --stat $C0..$C1"
-    assert_contains "go readonly" "$log" "GOFLAGS=-mod=readonly"
-    assert_contains "go local toolchain" "$log" "GOTOOLCHAIN=local"
-    assert_contains "go proxy" "$log" "GOPROXY=off"
-    assert_contains "go no cgo" "$log" "CGO_ENABLED=0"
-    assert_contains "go root modcache" "$log" "GOMODCACHE=$R/var/lib/opgate-build/modcache"
-    assert_contains "go trimpath" "$log" "build -trimpath -buildvcs=false -o $R/var/lib/opgate-build/install."
+    assert_build_argv
+    assert_not_contains "host never invokes the toolchain" "$log" "host invoked the toolchain"
     assert_not_contains "no file transport" "$log" "protocol.file.allow"
     assert_contains "https transport enabled" "$log" "protocol.https.allow=always"
-    assert_contains "go runs in root's clone" "$log" "PWD=$R/var/lib/opgate-build/agent-gate/broker"
     assert_not_contains "subject escape stripped" "$(cat "$TMP/subject.seen" 2>/dev/null)" $'\033'
     assert_contains "subject sent" "$(cat "$TMP/subject.seen" 2>/dev/null)" "Add feature"
-    assert_eq "clone dir mode" "$(stat -c '%a' "$R/var/lib/opgate-build/agent-gate")" "700"
+    assert_eq "checkout readable in sandbox" "$(stat -c '%a' "$R/var/lib/opgate-build/agent-gate")" "755"
+    assert_eq "checkout private on host" "$(stat -c '%a' "$R/var/lib/opgate-build")" "700"
+    teardown
+}
+
+assert_build_argv() {
+    local b="$R/var/lib/opgate-build" work arg
+    local -a actual common
+    mapfile -d '' -t actual <"$TMP/argv.build"
+    arg="${actual[12]}"
+    work="${arg#--property=BindPaths=}"
+    work="${work%%/cache:/cache:*}"
+    assert_eq "unit gets fresh private build paths" "${work%/*}" "$b"
+    assert_eq "fresh build directory naming" "${work##*/install.????????}" ""
+    common=(--wait --pipe --collect
+        --property=DynamicUser=yes --property=TemporaryFileSystem=/
+        --property=PrivateDevices=yes --property=PrivateNetwork=yes
+        --property=NoNewPrivileges=yes --property=CapabilityBoundingSet=
+        --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker
+        "--property=BindReadOnlyPaths=$b/agent-gate:/src:norbind $R/usr/local/go:/go:norbind $b/modcache:/modcache:norbind"
+        "--property=BindPaths=$work/cache:/cache:norbind $work/tmp:/build-tmp:norbind $work/output:/out:norbind"
+        "--property=RootDirectory=$work/root" --property=MountAPIVFS=no
+        --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp
+        --setenv=XDG_CONFIG_HOME=/build-tmp/config
+        --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly
+        --setenv=GOTOOLCHAIN=local --setenv=GOPROXY=off --setenv=GOSUMDB=off
+        --setenv=GOENV=off --setenv=GOWORK=off --setenv=CGO_ENABLED=0 /go/bin/go)
+    assert_eq "exact systemd-run build argv" "$(tr '\0' '\n' <"$TMP/argv.build")" \
+        "$(printf '%s\n' "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
+    assert_eq "exact systemd-run module check argv" "$(tr '\0' '\n' <"$TMP/argv.mod")" \
+        "$(printf '%s\n' "${common[@]}" mod edit -json)"
+}
+
+test_build_artifact_checks() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/symlink_output"; echo 0 >"$TMP/consume_rc"
+    local out rc=0
+    out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "rejects symlink artifact" "$rc" "1"
+    assert_contains "reports unsafe artifact" "$out" "missing regular build artifact"
+    assert_not_contains "unsafe artifact never requested" "$(stub_log)" "admin request"
+
+    rm "$TMP/symlink_output"; touch "$TMP/tamper_snapshot"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "root rehash rejects changed snapshot" "$rc" "1"
+    assert_contains "reports hash mismatch" "$out" "copy does not match approval"
+    assert_contains "old binary kept after mismatch" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
+    assert_not_contains "no restart after mismatch" "$(stub_log)" "systemctl restart"
+    teardown
+}
+
+test_external_assembly_include() {
+    local go goroot out rc=0
+    if ! go="$(command -v go)" || ! command -v bwrap >/dev/null; then
+        echo "note: Go or bubblewrap unavailable, skipped assembly namespace smoke test"
+        return
+    fi
+    goroot="$("$go" env GOROOT)"
+    local -a isolated=(bwrap --unshare-net --dev /dev --ro-bind "$goroot" /go
+        --clearenv --setenv PATH /go/bin --setenv GOROOT /go)
+    if ! "${isolated[@]}" /go/bin/go version >/dev/null 2>&1; then
+        echo "note: isolated Go unavailable, skipped assembly namespace smoke test"
+        return
+    fi
+    dsetup
+    mkdir "$TMP/checkout" "$TMP/out"
+    printf '#define FIXTURE_VALUE 42\n' >"$TMP/host.inc"
+    printf '#include "%s"\n' "$TMP/host.inc" >"$TMP/checkout/probe.s"
+    "$go" tool asm -o "$TMP/out/host.o" "$TMP/checkout/probe.s" || rc=$?
+    assert_exit "assembler can read synthetic include on host" "$rc" "0"
+    isolated+=(--ro-bind "$TMP/checkout" /src --bind "$TMP/out" /out --chdir /src)
+    rc=0; out="$("${isolated[@]}" /go/bin/go tool asm -o /out/isolated.o probe.s 2>&1)" || rc=$?
+    assert_exit "assembler rejects external include in isolated root" "$rc" "1"
+    assert_contains "missing include is the synthetic host file" "$out" "${TMP#/}/host.inc"
+    mv "$TMP/host.inc" "$TMP/checkout/local.inc"
+    printf '#include "local.inc"\n' >"$TMP/checkout/probe.s"
+    rc=0; out="$("${isolated[@]}" /go/bin/go tool asm -o /out/isolated.o probe.s 2>&1)" || rc=$?
+    assert_exit "assembler accepts an include in the mounted checkout" "$rc" "0"
+    if [[ $rc -ne 0 ]]; then printf '%s\n' "$out"; fi
     teardown
 }
 
@@ -659,6 +768,84 @@ test_request_cleanup() {
     teardown
 }
 
+test_signal_during_request() {
+    local reply rc pid child state
+    for reply in missing received; do
+        dsetup; admin_tree; touch "$TMP/active" "$TMP/hold_request"
+        if [[ "$reply" == received ]]; then touch "$TMP/early_reply"; fi
+        bash "$ADMIN" config items <<< 'new = true' >"$TMP/request.out" 2>&1 &
+        pid=$!
+        await_file "$TMP/request_pid"
+        child="$(cat "$TMP/request_pid")"
+        assert_eq "request reply file is private" "$(cat "$TMP/reply_mode")" "600"
+        kill -TERM "$pid"
+        rc=0; /usr/bin/timeout 3 /usr/bin/tail --pid="$pid" -s 0.02 -f /dev/null || rc=$?
+        assert_exit "signal interrupts initial request with reply $reply" "$rc" "0"
+        if [[ $rc -ne 0 ]]; then kill -KILL "$pid" "$child" 2>/dev/null || true; fi
+        rc=0; wait "$pid" || rc=$?
+        assert_exit "wrapper exits on TERM during request" "$rc" "143"
+        state="$(ps -o stat= -p "$child" 2>/dev/null || true)"
+        assert_eq "request CLI is no longer running" "${state%%Z*}" ""
+        rc=0; flock -n "$R/var/lib/opgate-build" /usr/bin/true || rc=$?
+        assert_exit "signal releases the config lock" "$rc" "0"
+        if [[ "$reply" == received ]]; then
+            assert_contains "cancels known request from reply file" "$(stub_log)" "admin cancel req-42"
+        else
+            assert_not_contains "no cancellation without an ID" "$(stub_log)" "admin cancel"
+        fi
+        assert_not_contains "no credential on signal" "$(cat "$TMP/request.out")" "$TOKEN"
+        assert_eq "signal removes staged config and reply" "$(find "$R/var/lib/opgate-build/staged" -mindepth 1)" ""
+        teardown
+    done
+}
+
+test_systemd_active_cutover() {
+    dsetup
+    local out rc=0 units="$R/etc/systemd/system" marker="$R/var/lib/opgate-build/.systemd-reload"
+    local cutover="stop opgate.service, start opgate-admin.socket, then start opgate.service" commands
+    mkdir -p "$units"
+    printf '[Service]\n# legacy service without socket activation\n' >"$units/opgate.service"
+    touch "$TMP/active"
+    out="$("$INSTALL" --owner someone --dry-run)"
+    assert_contains "active legacy service cutover is in the confirmed plan" "$out" "$cutover"
+    assert_not_contains "preview never stops active service" "$(stub_log)" "systemctl stop"
+
+    touch "$TMP/socket_fails"
+    out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
+    assert_exit "failed socket start stops the cutover" "$rc" "1"
+    assert_contains "cutover plan shown on terminal" "$out" "$cutover"
+    assert_file_absent "old service has stopped" "$TMP/active"
+    assert_not_contains "service never starts before socket" "$(stub_log)" "systemctl start opgate.service"
+    assert_eq "failed cutover is pending" "$(test -d "$marker/cutover" && printf present)" "present"
+
+    rm "$TMP/socket_fails"
+    : >"$L"
+    rc=0; out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
+    assert_exit "installer retries cutover while the service is stopped" "$rc" "0"
+    assert_contains "retry cutover is confirmed" "$out" "$cutover"
+    commands="$(rg '^systemctl (daemon-reload|enable|start|stop)' "$L")"
+    assert_eq "controlled cutover sequence" "$commands" \
+        $'systemctl daemon-reload\nsystemctl enable opgate.service opgate-admin.socket\nsystemctl stop opgate.service\nsystemctl start opgate-admin.socket\nsystemctl start opgate.service'
+    assert_eq "socket-activated service is running" "$(test -e "$TMP/active" && printf active)" "active"
+    assert_file_absent "successful cutover clears marker" "$marker"
+    teardown
+}
+
+test_privileged_bash_startup() {
+    dsetup
+    local p rc
+    printf 'touch %q\n' "$TMP/bash_env_read" >"$TMP/bash_env"
+    for p in "$INSTALL" "$ADMIN" "$DEPLOY/opgate-vault-pass"; do
+        assert_eq "privileged shebang for ${p##*/}" "$(head -1 "$p")" '#!/bin/bash -p'
+    done
+    for p in "$INSTALL" "$ADMIN"; do
+        rc=0; BASH_ENV="$TMP/bash_env" "$p" >/dev/null 2>&1 || rc=$?
+        assert_exit "direct ${p##*/} invocation checks arguments" "$rc" "2"
+        assert_file_absent "direct ${p##*/} ignores Bash startup file" "$TMP/bash_env_read"
+    done
+    teardown
+}
+
 test_systemd_reload_retry() {
     dsetup; touch "$TMP/reload_fails"
     local out rc=0 marker="$R/var/lib/opgate-build/.systemd-reload"
@@ -691,6 +878,8 @@ test_install_bad_commit
 test_build_source_rejected
 test_install_consume_refuses
 test_install_approved
+test_build_artifact_checks
+test_external_assembly_include
 test_install_head_mismatch
 test_bootstrap_needs_tty
 test_bootstrap_never_from_deploy
@@ -708,6 +897,9 @@ test_reused_deploy_account
 test_checkout_confinement
 test_stalled_upload
 test_request_cleanup
+test_signal_during_request
+test_systemd_active_cutover
 test_systemd_reload_retry
+test_privileged_bash_startup
 test_shellcheck
 report
