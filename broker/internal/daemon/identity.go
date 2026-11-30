@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
@@ -37,9 +39,50 @@ func (s accountDenies) DeniedUntil(project, _ string) time.Time {
 		s.Store.DeniedUntil(project, s.ref.Vault+"/"+s.ref.Item))
 }
 
+// lookupConcurrency bounds the op processes one request runs at once.
+const lookupConcurrency = 4
+
+// lookupBudget sizes a request's backend budget to its distinct items:
+// one per-call timeout per round of lookupConcurrency calls.
+func lookupBudget(items int) time.Duration {
+	return refLookupTimeout * time.Duration(max(1, (items+lookupConcurrency-1)/lookupConcurrency))
+}
+
+// eachBounded runs fn(0..n-1) with at most lookupConcurrency at a time.
+func eachBounded(n int, fn func(int)) {
+	slots := make(chan struct{}, lookupConcurrency)
+	var wg sync.WaitGroup
+	for i := range n {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			fn(i)
+		})
+	}
+	wg.Wait()
+}
+
+// resolveJob is one op item get covering every ref of a request that names
+// the same token, vault and item.
+type resolveJob struct {
+	cfg     *config.Config
+	token   []byte
+	account string
+	gen     uint64
+	idx     []int
+	targets []manifest.Ref
+	out     []manifest.Ref
+	errs    []error
+}
+
 func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest.Project, refs []refRequest) rpc.Resp {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	jobs := map[string]*resolveJob{}
+	var order []*resolveJob
+	defer func() {
+		for _, j := range order {
+			clear(j.token)
+		}
+	}()
 	for i := range refs {
 		r := &refs[i]
 		b.mu.Lock()
@@ -112,25 +155,56 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 			b.mu.Unlock()
 			return refFailure(opcli.ErrNotFound)
 		}
-		token, err := b.seal.Get(r.tokenName)
-		b.mu.Unlock()
-		if idOnly && errors.Is(err, seal.ErrLocked) {
-			continue
-		}
-		if err != nil {
-			return failure("locked", "token unavailable")
-		}
-		r.target, err = b.runner(cfg).Resolve(ctx, token, target)
-		clear(token)
-		if err != nil {
-			if absentErr(err) {
-				b.mu.Lock()
-				b.rememberMissing(key.Account, target.String())
-				b.mu.Unlock()
+		group := r.tokenName + "\x00" + target.Vault + "\x00" + target.Item
+		j := jobs[group]
+		if j == nil {
+			token, err := b.seal.Get(r.tokenName)
+			gen := b.routeGen
+			b.mu.Unlock()
+			if idOnly && errors.Is(err, seal.ErrLocked) {
+				continue
 			}
-			return refFailure(err)
+			if err != nil {
+				return failure("locked", "token unavailable")
+			}
+			j = &resolveJob{cfg: cfg, token: token, account: key.Account, gen: gen}
+			jobs[group] = j
+			order = append(order, j)
+		} else {
+			b.mu.Unlock()
 		}
-		r.verified = true
+		j.idx = append(j.idx, i)
+		j.targets = append(j.targets, target)
+	}
+	if len(order) == 0 {
+		return rpc.Resp{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, lookupBudget(len(order)))
+	defer cancel()
+	eachBounded(len(order), func(n int) {
+		j := order[n]
+		j.out, j.errs = b.runner(j.cfg).ResolveItem(ctx, j.token, j.targets)
+	})
+	failed := -1
+	var failErr error
+	b.mu.Lock()
+	for _, j := range order {
+		for k, i := range j.idx {
+			if err := j.errs[k]; err != nil {
+				if absentErr(err) {
+					b.rememberMissing(j.account, j.targets[k].String(), j.gen)
+				}
+				if failed < 0 || i < failed {
+					failed, failErr = i, err
+				}
+				continue
+			}
+			refs[i].target, refs[i].verified = j.out[k], true
+		}
+	}
+	b.mu.Unlock()
+	if failed >= 0 {
+		return refFailure(failErr)
 	}
 	return rpc.Resp{}
 }
@@ -143,8 +217,13 @@ const (
 	missingMax = 4096
 )
 
-// rememberMissing, forgetMissing and isMissing need b.mu.
-func (b *broker) rememberMissing(account, ref string) {
+// rememberMissing, forgetMissing and isMissing need b.mu. gen is the
+// routeGen read before the lookup started: a result from before a token
+// was replaced or routes were rediscovered is not cached.
+func (b *broker) rememberMissing(account, ref string, gen uint64) {
+	if gen != b.routeGen {
+		return
+	}
 	now := time.Now()
 	if len(b.missing) >= missingMax {
 		for k, until := range b.missing {
@@ -160,6 +239,14 @@ func (b *broker) rememberMissing(account, ref string) {
 }
 
 func (b *broker) forgetMissing(account, ref string) { delete(b.missing, refIdentity(account, ref)) }
+
+// routesChanged starts a new route generation and drops every cached miss:
+// a replaced token or new inventory can make an absent ref reachable. It
+// needs b.mu.
+func (b *broker) routesChanged() {
+	b.routeGen++
+	clear(b.missing)
+}
 
 func (b *broker) isMissing(account, ref string) bool {
 	until, ok := b.missing[refIdentity(account, ref)]
@@ -249,6 +336,7 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	v := accountVaults{vaults{b.names}, target.Account, b.writeRoutes}
 	key, ok := v.ByID(ref.Vault)
 	cfg := b.cfg
+	gen := b.routeGen
 	var token []byte
 	if ok && b.ctx.Err() == nil && !b.isMissing(target.Account, target.Ref) {
 		token, _ = b.seal.Get(tokenName(cfg, key))
@@ -264,7 +352,7 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	if err != nil {
 		if absentErr(err) {
 			b.mu.Lock()
-			b.rememberMissing(target.Account, target.Ref)
+			b.rememberMissing(target.Account, target.Ref, gen)
 			b.mu.Unlock()
 		}
 		return ""

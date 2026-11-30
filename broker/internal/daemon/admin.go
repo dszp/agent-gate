@@ -25,6 +25,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -470,13 +471,18 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 			}
 			err = b.seal.Put(name, input)
 			if err == nil {
+				b.routesChanged()
 				ctx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
 				defer cancel()
 				// Rebuild routing before using a replaced token. The token is
 				// durably saved, so a discovery failure is reported as pending
 				// work, never as a failed enrolment: drop the previous unlocks
 				// and let the next unlock discover again.
-				if derr := b.discover(ctx, b.cfg, b.items); derr != nil {
+				failed, derr := b.discoverTokens(ctx, b.cfg, b.items)
+				if derr == nil && slices.Contains(failed, opcli.TokenKey{Account: req.Args[0], Set: req.Args[1]}) {
+					derr = errors.New("its own vault listing failed")
+				}
+				if derr != nil {
 					b.discoveryPending = "pending: vault discovery after enrolling " + req.Args[0] + "/" + req.Args[1] + " failed (" + derr.Error() + "); it runs again at the next unlock"
 					b.grants.Lock(grants.All())
 					b.cancelOpenIfChanged()

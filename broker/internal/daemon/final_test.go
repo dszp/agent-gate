@@ -5,12 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/peer"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -148,5 +154,157 @@ func TestSignerRecheckedByIDAndKey(t *testing.T) {
 	}
 	if err := f.b.addPasskey(signer.pk, added); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func (f *fixture) send(req rpc.Req) rpc.Resp {
+	f.t.Helper()
+	c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: f.sock, Net: "unix"})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(8 * time.Second))
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer mf.Close()
+	if err = peer.SendFD(c, mf); err != nil {
+		f.t.Fatal(err)
+	}
+	if req.ProjectLabel == "" {
+		req.ProjectLabel, req.Reason = "example", "example reason"
+	}
+	if err = json.NewEncoder(c).Encode(req); err != nil {
+		f.t.Fatal(err)
+	}
+	var resp rpc.Resp
+	if err := json.NewDecoder(c).Decode(&resp); err != nil {
+		f.t.Fatal(err)
+	}
+	return resp
+}
+
+// Final review I8: a multi-ref run makes one op call per item to resolve
+// and one to read, not two per ref.
+func TestRunGroupsOpCallsPerItem(t *testing.T) {
+	f := newFixture(t)
+	userRef := "op://" + testVault + "/" + testItem + "/username"
+	putFile(t, f.manifest, fmt.Sprintf(`{"secrets":[%q,%q]}`, testRef, userRef), 0600)
+	log := f.scriptOp()
+	ids := f.pendingIDs(testRef, userRef)
+	f.approve(f.key(), map[string]any{"approve": ids, "arm": "1h"}, nil)
+	// Let the display worker finish its own lookups first.
+	for until := time.Now().Add(3 * time.Second); len(f.b.store.DisplayNames()) < 2 && time.Now().Before(until); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_ = os.Remove(log + ".args")
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	r := f.send(rpc.Req{Op: "run", Env: map[string]string{"A": testRef, "B": userRef}})
+	if !r.OK || r.Values["A"] != "example-value" || r.Values["B"] != "example-user" {
+		t.Fatalf("run: %+v", r)
+	}
+	if n := lookups(t, log, testItem); n != 2 {
+		args, _ := os.ReadFile(log + ".args")
+		t.Fatalf("%d op item get calls for two refs of one item, want 2:\n%s", n, args)
+	}
+}
+
+// Final review m2: a token replacement drops cached misses, and a lookup
+// that started before it cannot insert one afterwards.
+func TestMissCacheFollowsRouteGeneration(t *testing.T) {
+	f := newFixture(t)
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	gen := f.b.routeGen
+	f.b.rememberMissing("example", testRef, gen)
+	if !f.b.isMissing("example", testRef) {
+		t.Fatal("miss not cached")
+	}
+	f.b.routesChanged()
+	if f.b.isMissing("example", testRef) {
+		t.Fatal("miss survived a route change")
+	}
+	f.b.rememberMissing("example", testRef, gen)
+	if f.b.isMissing("example", testRef) {
+		t.Fatal("a lookup from before the change cached a miss")
+	}
+}
+
+// discoveryOp makes the sensitive token's vault listing fail (or hang for
+// delay seconds first) and logs every listing.
+func (f *fixture) discoveryOp(failSensitive bool, delay string) string {
+	f.t.Helper()
+	log := filepath.Join(f.dir, "vault.log")
+	fail := ""
+	if failSensitive {
+		fail = `echo "service account token revoked" >&2; exit 1;`
+	}
+	putFile(f.t, f.b.cfg.OpBin, `#!/bin/sh
+case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
+vault:project-token) echo vault >>`+log+`; sleep `+delay+`; printf '[{"id":"`+testVault+`","name":"Example project"}]';;
+vault:sensitive-token) echo vault >>`+log+`; sleep `+delay+`; `+fail+` printf '[{"id":"`+testSensitive+`","name":"Example sensitive"}]';;
+item:*) printf '{"id":"%s","vault":{"id":"%s"},"title":"Example item","fields":[{"id":"password","label":"Password","value":"example-value"}]}' "$3" "${4#--vault=}";;
+*) exit 1;;
+esac
+`, 0700)
+	return log
+}
+
+// Final review I7: one token's failed vault listing keeps its previous
+// inventory, is reported as pending, and does not block the unlock.
+func TestUnlockSurvivesOneTokensDiscoveryFailure(t *testing.T) {
+	f := newFixture(t)
+	f.discoveryOp(true, "0")
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if !f.b.grants.Armed() {
+		t.Fatal("unlock refused")
+	}
+	if !f.b.names.SensitiveVaults[testSensitive] || f.b.names.Accounts[testSensitive].Set != "sensitive" {
+		t.Fatalf("previous sensitive inventory dropped: %+v", f.b.names)
+	}
+	if p := strings.Join(f.b.pendingSetup(), "\n"); !strings.Contains(p, "vault discovery failed for example/sensitive") {
+		t.Fatalf("pending setup: %q", p)
+	}
+	if evs := eventsOf(t, f, "vault-discovery"); len(evs) != 0 {
+		t.Fatal("a failed discovery is not a decision event")
+	}
+}
+
+// Final review I7: an unlock of a locally sealed SSH group only lists no
+// vaults, and token listings run concurrently.
+func TestDiscoveryScopeAndConcurrency(t *testing.T) {
+	f := newFixture(t)
+	putFile(t, f.items, `[item.local]
+kind = "ssh-group"
+mode = "budget"
+uses = 2
+default = "1h"
+max = "1h"
+storage = "sealed"
+`, 0600)
+	f.b.runDir = f.dir
+	if err := f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	defer f.b.closeSSH()
+	log := f.discoveryOp(false, "0.4")
+	f.approve(f.key(), map[string]any{"items": map[string]string{"local": "1h"}}, nil)
+	if _, err := os.Stat(log); err == nil {
+		t.Fatal("an SSH-only unlock listed vaults")
+	}
+	start := time.Now()
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	if took := time.Since(start); took > 750*time.Millisecond {
+		t.Fatalf("two 0.4 s listings took %v; they ran in sequence", took)
+	}
+	if data, _ := os.ReadFile(log); strings.Count(string(data), "vault") != 2 {
+		t.Fatalf("listings: %q", data)
 	}
 }

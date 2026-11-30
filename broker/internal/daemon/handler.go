@@ -410,8 +410,6 @@ func (b *broker) availableBudget(item string, lease grants.Lease) int {
 // reserve budget before handing the response to the transport.
 func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project, refs []refRequest, ds []policy.Decision, once map[string]*waiter, event audit.Event, commit *func(bool)) rpc.Resp {
 	cfg := b.cfg
-	workCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
 	runner := b.runner(cfg)
 	tokens := make(map[opcli.TokenKey][]byte)
 	defer func() {
@@ -431,14 +429,50 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 		tokens[d.Token] = t
 	}
 	b.mu.Unlock()
-	values := make(map[string]string, len(refs))
+	// One op call per (token, vault, item), distinct items concurrently.
+	type readJob struct {
+		token   opcli.TokenKey
+		idx     []int
+		targets []manifest.Ref
+		values  [][]byte
+		errs    []error
+	}
+	jobs := map[string]*readJob{}
+	var order []*readJob
 	for i, r := range refs {
-		value, err := runner.ReadVerified(workCtx, tokens[ds[i].Token], r.target)
-		if err != nil {
-			return refFailure(err)
+		key := ds[i].Token.Account + "\x00" + ds[i].Token.Set + "\x00" + r.target.Vault + "\x00" + r.target.Item
+		j := jobs[key]
+		if j == nil {
+			j = &readJob{token: ds[i].Token}
+			jobs[key] = j
+			order = append(order, j)
 		}
-		values[r.raw] = string(value)
-		clear(value)
+		j.idx = append(j.idx, i)
+		j.targets = append(j.targets, r.target)
+	}
+	workCtx, cancel := context.WithTimeout(ctx, lookupBudget(len(order)))
+	defer cancel()
+	eachBounded(len(order), func(n int) {
+		j := order[n]
+		j.values, j.errs = runner.ReadVerifiedItem(workCtx, tokens[j.token], j.targets)
+	})
+	values := make(map[string]string, len(refs))
+	failed := -1
+	var failErr error
+	for _, j := range order {
+		for k, i := range j.idx {
+			if err := j.errs[k]; err != nil {
+				if failed < 0 || i < failed {
+					failed, failErr = i, err
+				}
+				continue
+			}
+			values[refs[i].raw] = string(j.values[k])
+			clear(j.values[k])
+		}
+	}
+	if failed >= 0 {
+		return refFailure(failErr)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

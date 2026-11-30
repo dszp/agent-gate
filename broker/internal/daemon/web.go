@@ -270,13 +270,19 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 			return nil, err
 		}
 	}
-	if p.Unlock != nil {
-		// An unlock refreshes the inventory before activating grants.
-		// Verifying selected rows uses the persisted routes, so an
-		// approve-only selection never depends on every vault listing.
+	if p.Unlock != nil && unlockNeedsDiscovery(p.Unlock, b.items) {
+		// An unlock that reads 1Password refreshes the inventory before
+		// activating grants. A token whose listing fails keeps its previous
+		// inventory (pendingSetup says so), so one outage or revoked token
+		// does not block the unlock. Verifying selected rows uses the
+		// persisted routes, so an approve-only selection never depends on
+		// every vault listing.
 		dctx, cancel := context.WithTimeout(ctx, discoverBudget)
 		defer cancel()
 		if err := b.discover(dctx, b.cfg, b.items); err != nil {
+			if ctx.Err() != nil {
+				return nil, errBudget
+			}
 			return nil, err
 		}
 	}
@@ -409,7 +415,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			b.forgetMissing(row.Account, row.Ref)
 		case refAbsent:
 			absent = append(absent, id)
-			b.rememberMissing(row.Account, row.Ref)
+			b.rememberMissing(row.Account, row.Ref, b.routeGen)
 		case refNonCanonical:
 			noncanonical = append(noncanonical, id)
 		default:

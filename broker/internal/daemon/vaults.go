@@ -8,9 +8,12 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/seal"
@@ -141,7 +144,20 @@ func (b *broker) runner(cfg *config.Config) opcli.Runner {
 	return opcli.Runner{Trusted: b.pinOpBin, Bin: cfg.OpBin, Timeout: 10 * time.Second, Home: filepath.Join(b.stateDir, "ophome")}
 }
 
+// discover refreshes the vault inventory; per-token failures are kept as
+// pending setup (see discoverTokens).
 func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config.Items) error {
+	_, err := b.discoverTokens(ctx, cfg, items)
+	return err
+}
+
+// discoverTokens lists every enrolled token's vaults, distinct tokens
+// concurrently. A token whose listing fails keeps its previous inventory and
+// is named in pendingSetup and the audit log, so one revoked token or a
+// 1Password outage does not block unlocks that other tokens serve. It
+// returns the tokens that failed; the error is for a sealed-store failure,
+// an inventory that fails validation, or the budget running out.
+func (b *broker) discoverTokens(ctx context.Context, cfg *config.Config, items *config.Items) ([]opcli.TokenKey, error) {
 	tokens := map[opcli.TokenKey][]byte{}
 	defer func() {
 		for _, t := range tokens {
@@ -155,7 +171,7 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 				continue // a configured token can be enrolled later
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			tokens[opcli.TokenKey{Account: a.Name, Set: set}] = t
 		}
@@ -174,43 +190,83 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 		return keys[i].Set < keys[j].Set
 	})
 	runner := b.runner(cfg)
-	for _, key := range keys {
-		vm, err := opcli.Discover(ctx, runner, map[opcli.TokenKey][]byte{key: tokens[key]})
-		if err != nil {
-			return err
+	vms := make([]*opcli.VaultMap, len(keys))
+	errs := make([]error, len(keys))
+	eachBounded(len(keys), func(i int) {
+		vms[i], errs[i] = opcli.Discover(ctx, runner, map[opcli.TokenKey][]byte{keys[i]: tokens[keys[i]]})
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	add := func(key opcli.TokenKey, id, name string) {
+		if names.AccountVaults[key.Account] == nil {
+			names.AccountVaults[key.Account] = map[string]string{}
 		}
-		for _, id := range vm.IDs() {
-			if names.AccountVaults[key.Account] == nil {
-				names.AccountVaults[key.Account] = map[string]string{}
+		names.AccountVaults[key.Account][id] = name
+		k := store.TokenRef{Account: key.Account, Set: key.Set}
+		if routes[id] == nil {
+			routes[id] = map[string][]store.TokenRef{}
+		}
+		routes[id][key.Set] = append(routes[id][key.Set], k)
+		if key.Set == "sensitive" {
+			names.SensitiveVaults[id] = true
+		}
+		if _, seen := names.Accounts[id]; !seen {
+			names.Accounts[id] = k
+			names.Vaults[id] = name
+		}
+	}
+	var failed []opcli.TokenKey
+	var failures []string
+	for i, key := range keys {
+		if errs[i] != nil {
+			failed = append(failed, key)
+			failures = append(failures, key.Account+"/"+key.Set+" ("+errs[i].Error()+")")
+			b.log(audit.Event{Type: "vault-discovery", Result: "failed", Account: key.Account, Detail: key.Set})
+			for _, id := range slices.Sorted(maps.Keys(b.writeRoutes)) {
+				if slices.Contains(b.writeRoutes[id][key.Set], (store.TokenRef{Account: key.Account, Set: key.Set})) {
+					add(key, id, b.names.AccountVaults[key.Account][id])
+				}
 			}
-			names.AccountVaults[key.Account][id] = vm.Name(id)
-			k := store.TokenRef{Account: key.Account, Set: key.Set}
-			if routes[id] == nil {
-				routes[id] = map[string][]store.TokenRef{}
-			}
-			routes[id][key.Set] = append(routes[id][key.Set], k)
-			if key.Set == "sensitive" {
-				names.SensitiveVaults[id] = true
-			}
-			if _, seen := names.Accounts[id]; !seen {
-				names.Accounts[id] = k
-				names.Vaults[id] = vm.Name(id)
-			}
+			continue
+		}
+		for _, id := range vms[i].IDs() {
+			add(key, id, vms[i].Name(id))
 		}
 	}
 	if _, err := validateSensitive(cfg, items, names, b.seal.Has); err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	names.Routes = routes
 	if err := b.store.SetNames(names); err != nil {
-		return err
+		return nil, err
 	}
 	b.names, b.writeRoutes = names, routes
 	b.discoveryPending = ""
-	return nil
+	if len(failures) > 0 {
+		b.discoveryPending = "pending: vault discovery failed for " + strings.Join(failures, ", ") + "; the previous inventory for those tokens is kept and discovery runs again at the next unlock"
+	}
+	b.routesChanged()
+	return failed, nil
+}
+
+// unlockNeedsDiscovery reports whether an unlock activates anything that
+// reads 1Password: a tier, an op-ref item or a vault-backed SSH group. A
+// selection of locally sealed SSH groups only does not.
+func unlockNeedsDiscovery(u *grants.Unlock, items *config.Items) bool {
+	if u.Arm > 0 || u.Open > 0 {
+		return true
+	}
+	for name := range u.Items {
+		it := items.Items[name]
+		if it.Kind == "op-ref" || (it.Kind == "ssh-group" && it.Storage == "vault") {
+			return true
+		}
+	}
+	return false
 }
 
 // pendingSetup lists what a status reader must still do before every

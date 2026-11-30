@@ -99,6 +99,8 @@ type broker struct {
 	notifySlots        chan struct{}
 	// missing caches refs 1Password reported absent, by account and ref.
 	missing map[string]time.Time
+	// routeGen counts token and route changes; see routesChanged.
+	routeGen uint64
 	// refusals rate-limits refused-request events per caller UID.
 	refusals map[int]*refusalWindow
 	// discoveryPending explains routing a token enrolment could not finish.
@@ -515,6 +517,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		b.clearOnce()
 		b.seal.Lock()
 		b.writeRoutes = nil
+		b.routesChanged()
 	}
 	for name, item := range b.items.Items {
 		if next, ok := items.Items[name]; !ok || !reflect.DeepEqual(item, next) {

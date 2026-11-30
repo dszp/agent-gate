@@ -32,6 +32,33 @@ const (
 	waitDelay = 2 * time.Second
 )
 
+// maxOutput caps op's stdout. The client accepts at most 64 MiB of JSON
+// response, so nothing larger could be delivered anyway; without a cap a
+// large document would be held in memory unbounded, twice.
+var maxOutput = 32 << 20
+
+// ErrOutputTooLarge reports op output beyond maxOutput.
+var ErrOutputTooLarge = errors.New("op: output too large")
+
+// capWriter buffers up to max bytes and calls overflow once past it.
+type capWriter struct {
+	buf      bytes.Buffer
+	max      int
+	over     bool
+	overflow func()
+}
+
+func (w *capWriter) Write(p []byte) (int, error) {
+	if w.over || w.buf.Len()+len(p) > w.max {
+		if !w.over {
+			w.over = true
+			w.overflow()
+		}
+		return 0, ErrOutputTooLarge
+	}
+	return w.buf.Write(p)
+}
+
 // Runner invokes the op binary. The zero value is usable.
 type Runner struct {
 	Trusted bool          // open and execute a verified inode
@@ -129,13 +156,19 @@ func (r Runner) Run(ctx context.Context, token []byte, args []string, stdin []by
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	var stderr bytes.Buffer
+	stdout := &capWriter{max: maxOutput, overflow: func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }}
+	cmd.Stdout, cmd.Stderr = stdout, &stderr
 
 	err := cmd.Run()
-	if err == nil {
-		return stdout.Bytes(), nil
+	if stdout.over {
+		clear(stdout.buf.Bytes())
+		return nil, ErrOutputTooLarge
 	}
+	if err == nil {
+		return stdout.buf.Bytes(), nil
+	}
+	clear(stdout.buf.Bytes())
 	sub := "op"
 	if len(args) > 0 {
 		sub = "op " + args[0]
@@ -192,15 +225,21 @@ func checkSegments(segs ...string) error {
 	return nil
 }
 
-func (r Runner) itemJSON(ctx context.Context, token []byte, item, vault string) ([]byte, error) {
+// itemJSON runs op item get. reveal asks op not to conceal sensitive
+// field values; only the serving path, which needs the value, sets it.
+func (r Runner) itemJSON(ctx context.Context, token []byte, item, vault string, reveal bool) ([]byte, error) {
 	if err := checkSegments(item, vault); err != nil {
 		return nil, err
 	}
-	return r.Run(ctx, token, []string{"item", "get", item, "--vault=" + vault, "--format", "json"}, nil)
+	args := []string{"item", "get", item, "--vault=" + vault, "--format", "json"}
+	if reveal {
+		args = append(args, "--reveal")
+	}
+	return r.Run(ctx, token, args, nil)
 }
 
 func (r Runner) getItem(ctx context.Context, token []byte, item, vault string) (*itemDoc, error) {
-	out, err := r.itemJSON(ctx, token, item, vault)
+	out, err := r.itemJSON(ctx, token, item, vault, false)
 	if err != nil {
 		return nil, err
 	}
@@ -376,46 +415,76 @@ func (doc *itemDoc) resolve(ref manifest.Ref) (manifest.Ref, error) {
 // the IDs. op read's name-or-ID resolver could otherwise follow a replacement
 // name after the broker verified the requested IDs.
 func (r Runner) ReadVerified(ctx context.Context, token []byte, target manifest.Ref) ([]byte, error) {
-	if !target.IsIDOnly() || target.Field == "" {
-		return nil, ErrNotFound
+	values, errs := r.ReadVerifiedItem(ctx, token, []manifest.Ref{target})
+	return values[0], errs[0]
+}
+
+// ReadVerifiedItem is ReadVerified for targets that share one vault and
+// item, with a single op item get. A lookup failure applies to every
+// target; a field failure only to its own.
+func (r Runner) ReadVerifiedItem(ctx context.Context, token []byte, targets []manifest.Ref) ([][]byte, []error) {
+	values, errs := make([][]byte, len(targets)), make([]error, len(targets))
+	fail := func(err error) ([][]byte, []error) {
+		for i := range errs {
+			clear(values[i])
+			values[i], errs[i] = nil, err
+		}
+		return values, errs
 	}
-	out, err := r.itemJSON(ctx, token, target.Item, target.Vault)
+	if len(targets) == 0 {
+		return values, errs
+	}
+	for _, t := range targets {
+		if !t.IsIDOnly() || t.Field == "" {
+			return fail(ErrNotFound)
+		}
+		if t.Vault != targets[0].Vault || t.Item != targets[0].Item {
+			return fail(errors.New("opcli: refs name different items"))
+		}
+	}
+	out, err := r.itemJSON(ctx, token, targets[0].Item, targets[0].Vault, true)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	defer clear(out)
 	doc, err := decodeItem(out)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	if doc.ID != target.Item || doc.Vault.ID != target.Vault {
-		return nil, ErrNotFound
+	if doc.ID != targets[0].Item || doc.Vault.ID != targets[0].Vault {
+		return fail(ErrNotFound)
 	}
-	match, err := doc.findField(target.Section, target.Field, true, true)
-	if err != nil {
-		return nil, err
-	}
-	if match.sec != target.Section {
-		return nil, ErrNotFound
-	}
-	var values struct {
+	var raw struct {
 		Fields []struct{ Value json.RawMessage }
 	}
-	err = json.Unmarshal(out, &values)
+	err = json.Unmarshal(out, &raw)
 	defer func() {
-		for _, field := range values.Fields {
+		for _, field := range raw.Fields {
 			clear(field.Value)
 		}
 	}()
-	if err != nil || len(values.Fields) != len(doc.Fields) {
-		return nil, errors.New("op item get: invalid field values")
+	if err != nil || len(raw.Fields) != len(doc.Fields) {
+		return fail(errors.New("op item get: invalid field values"))
 	}
-	var value *string
-	if raw := values.Fields[match.index].Value; len(raw) != 0 && json.Unmarshal(raw, &value) != nil {
-		return nil, errors.New("op item get: invalid field value")
+	for i, target := range targets {
+		match, err := doc.findField(target.Section, target.Field, true, true)
+		if err == nil && match.sec != target.Section {
+			err = ErrNotFound
+		}
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		var value *string
+		if v := raw.Fields[match.index].Value; len(v) != 0 && json.Unmarshal(v, &value) != nil {
+			errs[i] = errors.New("op item get: invalid field value")
+			continue
+		}
+		if value == nil {
+			errs[i] = ErrNotFound
+			continue
+		}
+		values[i] = []byte(*value)
 	}
-	if value == nil {
-		return nil, ErrNotFound
-	}
-	return []byte(*value), nil
+	return values, errs
 }

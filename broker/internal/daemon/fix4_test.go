@@ -41,7 +41,7 @@ func (f *fixture) scriptOp() string {
 case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
 vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"}]';;
 vault:sensitive-token) printf '[{"id":"`+testSensitive+`","name":"Example sensitive"}]';;
-item:*) echo "$3" >>`+log+`
+item:*) echo "$3" >>`+log+`; echo "$*" >>`+log+`.args
         case "$3" in
         `+absentItem+`) echo "\"x\" isn't an item in vault" >&2; exit 1;;
         `+outageItem+`) echo "connection refused" >&2; exit 1;;
