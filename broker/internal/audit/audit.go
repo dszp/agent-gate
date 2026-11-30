@@ -335,7 +335,10 @@ func (l *Log) DecisionsSince(since time.Time) ([]Event, error) {
 // share the oldest returned time are never split across pages, so a page
 // can hold more than n; the next page is DecisionsBefore(page[0].Time, n).
 func (l *Log) DecisionsBefore(before time.Time, n int) ([]Event, bool, error) {
-	evs, err := l.decisions.collect(
+	evs, err := l.decisions.collectFrom(
+		// A file that starts at or after the cursor holds nothing for this
+		// page; its first line is enough to skip it.
+		func(first Event) bool { return !first.Time.Before(before) },
 		func(e Event) bool { return e.Time.Before(before) },
 		nil,
 		// Stop once an event older than the page's boundary is in hand: every
@@ -356,10 +359,28 @@ func (l *Log) DecisionsBefore(before time.Time, n int) ([]Event, bool, error) {
 // (oldest first overall). It stops after a file for which olderFile reports
 // true, or once enough reports true for what was kept.
 func (l *stream) collect(keep func(Event) bool, olderFile func([]Event) bool, enough func([]Event) bool) ([]Event, error) {
+	return l.collectFrom(nil, keep, olderFile, enough)
+}
+
+// collectFrom is collect that first skips, reading only their first event,
+// files for which skip reports true.
+func (l *stream) collectFrom(skip func(first Event) bool, keep func(Event) bool, olderFile func([]Event) bool, enough func([]Event) bool) ([]Event, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []Event
 	for i := 0; i <= l.keep; i++ {
+		if skip != nil && len(out) == 0 {
+			first, ok, err := readFirst(l.path(i))
+			if err != nil {
+				if os.IsNotExist(err) {
+					break
+				}
+				return nil, err
+			}
+			if ok && skip(first) {
+				continue
+			}
+		}
 		evs, err := readFile(l.path(i))
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -367,18 +388,41 @@ func (l *stream) collect(keep func(Event) bool, olderFile func([]Event) bool, en
 			}
 			return nil, err
 		}
-		kept := evs[:0]
+		// Decide on the file as read, before filtering: the filtered slice
+		// would hide the events that put this file at the window's edge.
+		older := olderFile != nil && olderFile(evs)
+		var kept []Event
 		for _, e := range evs {
 			if keep(e) {
 				kept = append(kept, e)
 			}
 		}
 		out = append(kept, out...)
-		if (olderFile != nil && olderFile(evs)) || (enough != nil && enough(out)) {
+		if older || (enough != nil && enough(out)) {
 			break
 		}
 	}
 	return out, nil
+}
+
+// readFirst returns the first parseable event in path.
+func readFirst(path string) (Event, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Event{}, false, err
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadBytes('\n')
+		var e Event
+		if len(line) > 0 && json.Unmarshal(line, &e) == nil {
+			return e, true, nil
+		}
+		if err != nil {
+			return Event{}, false, nil
+		}
+	}
 }
 
 func readFile(path string) ([]Event, error) {

@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -103,5 +104,54 @@ func TestDecisionsBeforeKeepsEqualTimesTogether(t *testing.T) {
 	}
 	if m := minutes(evs); len(m) != 1 || m[0] != 0 || more {
 		t.Fatalf("last page %v more=%v", m, more)
+	}
+}
+
+// Files wholly older than the window are never read: an unreadable older
+// file proves it. The same holds for history pages and files newer than
+// the cursor.
+func TestDecisionWindowsReadOnlyNeededFiles(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, 300, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	for i := 0; i < 24; i++ {
+		if err := l.Write(Event{Time: base.Add(time.Duration(i) * time.Minute), Type: "approve", Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var last int
+	for i := 1; ; i++ {
+		if _, err := os.Stat(l.decisions.path(i)); err != nil {
+			break
+		}
+		last = i
+	}
+	if last < 3 {
+		t.Fatalf("only %d rotated files", last)
+	}
+	active, err := readFile(l.decisions.path(0))
+	if err != nil || len(active) == 0 {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(l.decisions.path(2), 0); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root reads unreadable files")
+	}
+	got, err := l.DecisionsSince(active[len(active)-1].Time)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("window inside the active file: %d events, %v", len(got), err)
+	}
+	// A history page that file 1 completes does not read file 2.
+	evs1, err := readFile(l.decisions.path(1))
+	if err != nil || len(evs1) < 2 {
+		t.Fatal(err)
+	}
+	if _, _, err := l.DecisionsBefore(evs1[1].Time.Add(time.Nanosecond), 1); err != nil {
+		t.Fatalf("history page inside file 1: %v", err)
 	}
 }
