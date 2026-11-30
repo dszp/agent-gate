@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -149,6 +150,11 @@ type applyPlan struct {
 	needKey  bool
 	lookups  []*refLookup
 	outcomes map[string]refOutcome
+	// requirePRF runs the configured switch to PRF-only at commit, after
+	// the final budget check.
+	requirePRF bool
+	// committed is set once commitApply starts recording decisions.
+	committed bool
 }
 
 func pendingIdentity(p store.Pending) store.Pending {
@@ -160,16 +166,34 @@ func pendingIdentity(p store.Pending) store.Pending {
 // Clients wait behind it; owner-scale traffic makes that acceptable. start
 // is when the HTTP request arrived; the budget runs from there so the
 // response still fits the page's write deadline.
-func (b *broker) apply(start time.Time, p approve.Payload, pk store.Passkey, prf []byte, platform string) error {
+//
+// Nothing destructive happens before the final budget check: the switch to
+// PRF-only runs in commitApply. What can be saved before it (PRF results,
+// a provisioned wrap, the refreshed inventory) are facts, not decisions; a
+// refusal names each one that was saved (web.ApplyRefusal).
+func (b *broker) apply(start time.Time, p approve.Payload, pk store.Passkey, prf []byte, platform string) (err error) {
 	ctx, cancel := context.WithDeadline(b.ctx, start.Add(applyBudget))
 	defer cancel()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	defer b.lockIdle()
 	if ctx.Err() != nil {
-		return errBudget
+		return &web.ApplyRefusal{Reason: errBudget.Error()}
 	}
-	plan, err := b.prepareApply(ctx, p, pk, prf, platform)
+	before := b.durableState(pk.ID)
+	var plan *applyPlan
+	defer func() {
+		var verification *web.RefVerificationError
+		if err == nil || errors.As(err, &verification) || (plan != nil && plan.committed) {
+			return
+		}
+		reason := err.Error()
+		if errors.Is(err, errBudget) || ctx.Err() != nil {
+			reason = errBudget.Error()
+		}
+		err = &web.ApplyRefusal{Reason: reason, Changed: b.durableState(pk.ID).changesSince(before)}
+	}()
+	plan, err = b.prepareApply(ctx, p, pk, prf, platform)
 	if err != nil || plan == nil {
 		return err
 	}
@@ -180,7 +204,44 @@ func (b *broker) apply(start time.Time, p approve.Payload, pk store.Passkey, prf
 	return b.commitApply(plan)
 }
 
-var errBudget = errors.New("the approval took too long; nothing was changed")
+var errBudget = errors.New("the approval took too long")
+
+// durable is what an approval can save before its final budget check.
+type durable struct {
+	passkey     store.Passkey
+	wrap        string
+	names       store.NameCache
+	requirePRF  bool
+	machineWrap bool
+}
+
+func (b *broker) durableState(id string) durable {
+	d := durable{wrap: b.seal.PRFWrapFingerprint(id), names: b.store.Names(), requirePRF: b.seal.RequirePRFEnabled()}
+	d.names.Items = nil // display labels refresh on their own
+	for _, pk := range b.store.Passkeys() {
+		if pk.ID == id {
+			d.passkey = pk
+		}
+	}
+	return d
+}
+
+func (d durable) changesSince(before durable) []string {
+	var out []string
+	if !reflect.DeepEqual(d.passkey, before.passkey) {
+		out = append(out, "PRF results for this passkey")
+	}
+	if d.wrap != before.wrap {
+		out = append(out, "a new PRF wrap for this passkey")
+	}
+	if !reflect.DeepEqual(d.names, before.names) {
+		out = append(out, "the refreshed vault inventory")
+	}
+	if d.requirePRF != before.requirePRF {
+		out = append(out, "the switch to PRF-only (machine recovery removed)")
+	}
+	return out
+}
 
 // prepareApply runs with b.mu held. A nil plan with a nil error means the
 // payload was fully handled.
@@ -266,9 +327,11 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		}
 	}
 	if needKey {
-		if err := b.unlockVerified(pk, prf, platform); err != nil {
+		transition, err := b.unlockVerified(pk, prf, platform)
+		if err != nil {
 			return nil, err
 		}
+		plan.requirePRF = transition
 	}
 	if p.Unlock != nil && unlockNeedsDiscovery(p.Unlock, b.items) {
 		// An unlock that reads 1Password refreshes the inventory before
@@ -284,6 +347,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 				return nil, errBudget
 			}
 			return nil, err
+		}
+		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0) && len(b.names.SensitiveUnknown) > 0 {
+			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds", strings.Join(b.names.SensitiveUnknown, ", "))
 		}
 	}
 	b.planLookups(plan)
@@ -403,6 +469,14 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	if b.ctx.Err() != nil {
 		return errors.New("broker shutting down")
 	}
+	if plan.requirePRF {
+		// Ruling AR: the transition is resumable; a failure here leaves the
+		// marker for startup or reload to complete.
+		if err := b.seal.RequirePRF(b.prfEvidence()); err != nil {
+			return err
+		}
+	}
+	plan.committed = true
 	var verified, absent, unchecked, noncanonical []string
 	for _, id := range plan.ids {
 		row := plan.rows[id]
@@ -570,31 +644,35 @@ func (b *broker) prfTransitionReady() error {
 	return nil
 }
 
-func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) error {
-	required := b.cfg.RequirePRF || b.seal.RequirePRFEnabled()
+// unlockVerified opens the seal for an approval. It reports whether the
+// configured switch to PRF-only is ready to run; commitApply runs it.
+// Until the switch has run, the machine wrap still exists and unlocks work
+// as in machine mode: a deferred require_prf never locks the owner out.
+func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) (bool, error) {
+	required := b.seal.RequirePRFEnabled()
 	if len(prf) == 0 {
 		if err := b.store.RecordPRF(pk.ID, platform, false); err != nil {
-			return err
+			return false, err
 		}
 		if required {
-			return errors.New("a PRF-capable passkey is necessary")
+			return false, errors.New("a PRF-capable passkey is necessary")
 		}
-		return b.seal.Unlock(nil, "")
+		return false, b.seal.Unlock(nil, "")
 	}
 	if err := b.verifyPRFWrap(pk, prf, platform, !required); err != nil {
-		return err
+		return false, err
 	}
-	if b.cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
+	if b.cfg.RequirePRF && !required {
 		// The configured switch waits until every passkey is ready. The
 		// successful PRF unlock stands, so a wrapless passkey can gain and
 		// prove its wrap on a later approval.
 		if err := b.prfTransitionReady(); err != nil {
 			b.log(audit.Event{Type: "require-prf", Result: "deferred", Detail: err.Error()})
-			return nil
+			return false, nil
 		}
-		return b.seal.RequirePRF(b.prfEvidence())
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 func (b *broker) verifyPRFWrap(pk store.Passkey, prf []byte, platform string, provisionFromMachine bool) error {

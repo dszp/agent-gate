@@ -246,6 +246,9 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 		if token.Set == "sensitive" || b.names.SensitiveVaults[vaultID] {
 			return failure("locked", "sensitive vault")
 		}
+		if b.sensitiveUnknown(token.Account) {
+			return failure("locked", "sensitive vault inventory unavailable")
+		}
 		if cmd.write {
 			token = opcli.TokenKey{}
 			for _, route := range routes[cmd.set] {

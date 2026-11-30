@@ -209,7 +209,10 @@ func TestBudgetIsAnchoredToRequestStart(t *testing.T) {
 	time.Sleep(700 * time.Millisecond)
 	f.b.decisionMu.Unlock()
 	for _, w := range []*httptest.ResponseRecorder{slow, <-waited} {
-		if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "took too long; nothing was changed") {
+		// Final review I2: the refusal names what an earlier step saved
+		// rather than claiming nothing changed.
+		if body := w.Body.String(); w.Code == http.StatusOK || !strings.Contains(body, "took too long;") ||
+			(!strings.Contains(body, "nothing was changed") && !strings.Contains(body, "no approval, unlock or grant was recorded, but these were saved: PRF results for this passkey")) {
 			t.Fatalf("over-budget approval: %d %s", w.Code, w.Body.String())
 		}
 	}
@@ -344,7 +347,7 @@ func TestConfiguredRequirePRFWaitsForEveryPasskey(t *testing.T) {
 	prfA, prfB := bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x42}, 32)
 	f.b.mu.Lock()
 	for _, platform := range []string{"ios", "macos"} {
-		if err := f.b.unlockVerified(a.pk, prfA, platform); err != nil {
+		if err := f.b.unlockNow(a.pk, prfA, platform); err != nil {
 			t.Fatal(err)
 		}
 	}

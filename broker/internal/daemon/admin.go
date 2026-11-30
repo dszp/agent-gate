@@ -540,7 +540,7 @@ func (b *broker) enrollmentKey() error {
 	if b.seal.Unlocked() {
 		return nil
 	}
-	if b.cfg.RequirePRF || b.seal.RequirePRFEnabled() {
+	if b.seal.RequirePRFEnabled() {
 		return errors.New("unlock the broker with a PRF passkey first")
 	}
 	return b.seal.Unlock(nil, "")

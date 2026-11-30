@@ -306,7 +306,7 @@ func TestPRFOnlyRotationAndLatestEvidence(t *testing.T) {
 	selection := map[string]any{"arm": "1h"}
 	f.approve(a, selection, first)
 	f.b.mu.Lock()
-	if err := f.b.unlockVerified(a.pk, first, "macos"); err != nil {
+	if err := f.b.unlockNow(a.pk, first, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.b.seal.RequirePRF(f.b.store.PRFEvidence()); err != nil {

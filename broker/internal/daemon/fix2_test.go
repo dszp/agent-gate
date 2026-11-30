@@ -215,10 +215,10 @@ func TestEnrollmentPreconditionsPreserveApprovedRequest(t *testing.T) {
 	}
 	prf := bytes.Repeat([]byte{0x21}, 32)
 	f.b.mu.Lock()
-	if err := f.b.unlockVerified(key.pk, prf, "ios"); err != nil {
+	if err := f.b.unlockNow(key.pk, prf, "ios"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.b.unlockVerified(key.pk, prf, "macos"); err != nil {
+	if err := f.b.unlockNow(key.pk, prf, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.b.seal.RequirePRF(f.b.store.PRFEvidence()); err != nil {
@@ -244,10 +244,10 @@ func TestWraplessPasskeyApprovesWithoutOpeningSeal(t *testing.T) {
 	a, b := f.key(), f.key()
 	prf := bytes.Repeat([]byte{0x21}, 32)
 	f.b.mu.Lock()
-	if err := f.b.unlockVerified(a.pk, prf, "ios"); err != nil {
+	if err := f.b.unlockNow(a.pk, prf, "ios"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.b.unlockVerified(a.pk, prf, "macos"); err != nil {
+	if err := f.b.unlockNow(a.pk, prf, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.b.seal.RequirePRF(f.b.store.PRFEvidence()); err != nil {
@@ -270,10 +270,10 @@ func TestStartupPreservesWrapsAfterMissingOrMismatchedPasskeyRestore(t *testing.
 	key := f.key()
 	prf := bytes.Repeat([]byte{0x21}, 32)
 	f.b.mu.Lock()
-	if err := f.b.unlockVerified(key.pk, prf, "ios"); err != nil {
+	if err := f.b.unlockNow(key.pk, prf, "ios"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.b.unlockVerified(key.pk, prf, "macos"); err != nil {
+	if err := f.b.unlockNow(key.pk, prf, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.b.seal.RequirePRF(f.b.store.PRFEvidence()); err != nil {
@@ -311,10 +311,10 @@ func TestLegacyWrapFingerprintCannotAuthorizeRemovalUntilDurableRetry(t *testing
 	a, b := f.key(), f.key()
 	first, second := bytes.Repeat([]byte{0x21}, 32), bytes.Repeat([]byte{0x22}, 32)
 	f.b.mu.Lock()
-	if err := f.b.unlockVerified(a.pk, first, "ios"); err != nil {
+	if err := f.b.unlockNow(a.pk, first, "ios"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.b.unlockVerified(a.pk, first, "macos"); err != nil {
+	if err := f.b.unlockNow(a.pk, first, "macos"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.b.seal.RequirePRF(f.b.store.PRFEvidence()); err != nil {
@@ -383,7 +383,7 @@ func TestLiveValidationFlagsIrreversiblePRFTransition(t *testing.T) {
 	prf := bytes.Repeat([]byte{0x21}, 32)
 	f.approve(key, map[string]any{"arm": "1h"}, prf)
 	f.b.mu.Lock()
-	err := f.b.unlockVerified(key.pk, prf, "macos")
+	err := f.b.unlockNow(key.pk, prf, "macos")
 	f.b.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

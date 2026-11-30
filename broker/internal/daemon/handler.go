@@ -379,6 +379,9 @@ func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once boo
 	if b.names.SensitiveVaults[id] && key.Set != "sensitive" {
 		return policy.Decision{Word: "locked", Detail: "sensitive vault"}
 	}
+	if key.Set != "sensitive" && b.sensitiveUnknown(key.Account) {
+		return policy.Decision{Word: "locked", Detail: "sensitive vault inventory unavailable"}
+	}
 	d := policy.Decide(q, deps, *b.items, b.cfg, time.Now())
 	if !once && req.Once && !d.Allow {
 		q.OnceAvailable = true

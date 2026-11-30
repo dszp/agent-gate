@@ -165,6 +165,25 @@ func (e *RefVerificationError) Error() string {
 	return strings.Join(parts, "; ")
 }
 
+// ApplyRefusal reports an approval that was not applied: no approval,
+// unlock or grant was recorded. Changed names what was saved anyway before
+// the refusal (facts such as PRF results or a refreshed inventory), so the
+// page never says "nothing was changed" when something was.
+type ApplyRefusal struct {
+	Reason  string
+	Changed []string
+}
+
+func (e *ApplyRefusal) Error() string { return e.Message() }
+
+// Message is the page's text for the refusal.
+func (e *ApplyRefusal) Message() string {
+	if len(e.Changed) == 0 {
+		return e.Reason + "; nothing was changed"
+	}
+	return e.Reason + "; no approval, unlock or grant was recorded, but these were saved: " + strings.Join(e.Changed, ", ")
+}
+
 // WrapView is one passkey's PRF state: State is "proven" (an unwrap proved
 // the current durable wrap), "not yet" (a wrap exists, unproven) or "none";
 // PRF holds the per-platform unwrap results proven against that wrap.
@@ -1442,6 +1461,11 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": msg,
 				"failedRequestIds": nonNil(verification.IDs), "uncheckedRequestIds": nonNil(verification.Unchecked),
 				"noncanonicalRequestIds": nonNil(verification.NonCanonical)})
+			return
+		}
+		var refusal *ApplyRefusal
+		if errors.As(err, &refusal) {
+			apiError(w, http.StatusConflict, "Approval not applied: "+visible(refusal.Message())+".")
 			return
 		}
 		apiError(w, http.StatusInternalServerError, "approved, but applying it failed: "+visible(err.Error()))

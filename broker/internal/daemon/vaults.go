@@ -218,20 +218,39 @@ func (b *broker) discoverTokens(ctx context.Context, cfg *config.Config, items *
 	}
 	var failed []opcli.TokenKey
 	var failures []string
+	sensitiveFailed := false
 	for i, key := range keys {
 		if errs[i] != nil {
 			failed = append(failed, key)
 			failures = append(failures, key.Account+"/"+key.Set+" ("+errs[i].Error()+")")
 			b.log(audit.Event{Type: "vault-discovery", Result: "failed", Account: key.Account, Detail: key.Set})
-			for _, id := range slices.Sorted(maps.Keys(b.writeRoutes)) {
-				if slices.Contains(b.writeRoutes[id][key.Set], (store.TokenRef{Account: key.Account, Set: key.Set})) {
-					add(key, id, b.names.AccountVaults[key.Account][id])
+			previous := b.previousVaults(key)
+			for _, id := range previous {
+				name := b.names.AccountVaults[key.Account][id]
+				if name == "" {
+					name = b.names.Vaults[id]
+				}
+				add(key, id, name)
+			}
+			if key.Set == "sensitive" {
+				sensitiveFailed = true
+				if len(previous) == 0 && !slices.Contains(names.SensitiveUnknown, key.Account) {
+					names.SensitiveUnknown = append(names.SensitiveUnknown, key.Account)
 				}
 			}
 			continue
 		}
 		for _, id := range vms[i].IDs() {
 			add(key, id, vms[i].Name(id))
+		}
+	}
+	if sensitiveFailed {
+		// Fail closed: a vault never stops being sensitive because a listing
+		// failed, whichever token's entry it came from.
+		for id, sensitive := range b.names.SensitiveVaults {
+			if sensitive {
+				names.SensitiveVaults[id] = true
+			}
 		}
 	}
 	if _, err := validateSensitive(cfg, items, names, b.seal.Has); err != nil {
@@ -249,8 +268,49 @@ func (b *broker) discoverTokens(ctx context.Context, cfg *config.Config, items *
 	if len(failures) > 0 {
 		b.discoveryPending = "pending: vault discovery failed for " + strings.Join(failures, ", ") + "; the previous inventory for those tokens is kept and discovery runs again at the next unlock"
 	}
+	for _, account := range names.SensitiveUnknown {
+		b.discoveryPending += "\npending: sensitive vaults of account " + account + " are unknown (no earlier inventory); its vaults are not served and daily arm and open access are refused until discovery succeeds"
+	}
+	b.discoveryPending = strings.TrimPrefix(b.discoveryPending, "\n")
 	b.routesChanged()
 	return failed, nil
+}
+
+// previousVaults lists the vaults key routed in the last saved inventory:
+// the live routes, else the persisted ones, else the first-route table;
+// for a sensitive token, also every vault of its account recorded as
+// sensitive. It needs b.mu.
+func (b *broker) previousVaults(key opcli.TokenKey) []string {
+	ref := store.TokenRef{Account: key.Account, Set: key.Set}
+	seen := map[string]bool{}
+	routes := b.writeRoutes
+	if routes == nil {
+		routes = b.names.Routes
+	}
+	for id, bySet := range routes {
+		if slices.Contains(bySet[key.Set], ref) {
+			seen[id] = true
+		}
+	}
+	for id, r := range b.names.Accounts {
+		if r == ref {
+			seen[id] = true
+		}
+	}
+	if key.Set == "sensitive" {
+		for id := range b.names.AccountVaults[key.Account] {
+			if b.names.SensitiveVaults[id] {
+				seen[id] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// sensitiveUnknown reports whether account's sensitive vaults could not be
+// classified (see store.NameCache.SensitiveUnknown). It needs b.mu.
+func (b *broker) sensitiveUnknown(account string) bool {
+	return slices.Contains(b.names.SensitiveUnknown, account)
 }
 
 // unlockNeedsDiscovery reports whether an unlock activates anything that

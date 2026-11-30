@@ -1,12 +1,14 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -307,4 +311,130 @@ storage = "sealed"
 	if data, _ := os.ReadFile(log); strings.Count(string(data), "vault") != 2 {
 		t.Fatalf("listings: %q", data)
 	}
+}
+
+// unlockNow is unlockVerified followed by the transition commitApply would
+// run, for tests that drive the unlock directly.
+func (b *broker) unlockNow(pk store.Passkey, prf []byte, platform string) error {
+	transition, err := b.unlockVerified(pk, prf, platform)
+	if err != nil || !transition {
+		return err
+	}
+	return b.seal.RequirePRF(b.prfEvidence())
+}
+
+// Final review I2: the switch to PRF-only runs only after the final budget
+// check. An over-budget approval leaves machine recovery in place and names
+// what it saved.
+func TestTimedOutApprovalDoesNotSwitchToPRFOnly(t *testing.T) {
+	shortBudget(t, 600*time.Millisecond, 2*time.Second)
+	f := newFixture(t)
+	a := f.key()
+	prfA := bytes.Repeat([]byte{0x41}, 32)
+	f.b.mu.Lock()
+	for _, platform := range []string{"ios", "macos"} {
+		if err := f.b.unlockNow(a.pk, prfA, platform); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.b.seal.Lock()
+	f.b.cfg.RequirePRF = true
+	f.b.mu.Unlock()
+	putFile(t, f.manifest, fmt.Sprintf(`{"secrets":[%q,%q]}`, testRef, slowRef), 0600)
+	f.scriptOp()
+	ids := f.pendingIDs(testRef, slowRef)
+	begin := f.page("/api/begin", map[string]any{"approve": ids, "arm": "1h"})
+	w := f.finish(a, begin, prfA)
+	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "took too long;") {
+		t.Fatalf("over-budget approval: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "nothing was changed") && !strings.Contains(w.Body.String(), "inventory") {
+		// The arm refreshed the inventory before the slow lookup.
+		t.Fatalf("refusal hides the refreshed inventory: %s", w.Body.String())
+	}
+	sealed := filepath.Join(f.dir, "state", "sealed")
+	for _, path := range []string{"machine.key", filepath.Join("wraps", "machine.bin")} {
+		if _, err := os.Stat(filepath.Join(sealed, path)); err != nil {
+			t.Fatalf("%s gone after a refused approval: %v", path, err)
+		}
+	}
+	if f.b.seal.RequirePRFEnabled() || f.b.grants.Armed() {
+		t.Fatal("a refused approval switched to PRF-only or armed")
+	}
+}
+
+// reclassifyOp fails the sensitive token's listing while the project token
+// also lists the sensitive vault, the case where a listing failure could
+// otherwise reclassify a sensitive vault.
+func (f *fixture) reclassifyOp() {
+	f.t.Helper()
+	putFile(f.t, f.b.cfg.OpBin, `#!/bin/sh
+case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
+vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"},{"id":"`+testSensitive+`","name":"Example sensitive"}]';;
+vault:sensitive-token) echo "service account token revoked" >&2; exit 1;;
+item:*) printf '{"id":"%s","vault":{"id":"%s"},"title":"Example item","fields":[{"id":"password","label":"Password","value":"example-value"}]}' "$3" "${4#--vault=}";;
+*) exit 1;;
+esac
+`, 0700)
+}
+
+// Security review of I7: when the sensitive token's listing fails after an
+// earlier successful discovery, its vaults stay sensitive even with no
+// saved routes, and are not served under the daily arm or open access.
+func TestFailedSensitiveListingKeepsVaultsSensitive(t *testing.T) {
+	f := newFixture(t)
+	f.reclassifyOp()
+	f.b.mu.Lock()
+	f.b.writeRoutes, f.b.names.Routes = nil, nil
+	f.b.mu.Unlock()
+	f.approve(f.key(), map[string]any{"arm": "1h", "open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	f.b.mu.Lock()
+	sensitive, route := f.b.names.SensitiveVaults[testSensitive], f.b.names.Accounts[testSensitive]
+	f.b.mu.Unlock()
+	if !sensitive {
+		t.Fatalf("a failed listing made the sensitive vault non-sensitive (route %+v)", route)
+	}
+	if r := <-f.request(onceRef, 0); r.OK || r.Word == "" {
+		t.Fatalf("sensitive vault served under the arm: %+v", r)
+	}
+	r := f.send(rpc.Req{Op: "item.get", Args: []string{testItem, "--vault=" + testSensitive}})
+	if r.OK || r.Detail != "sensitive vault" {
+		t.Fatalf("sensitive vault served under open access: %+v", r)
+	}
+}
+
+// Security review of I7: with no earlier inventory, a failed sensitive
+// listing leaves its account's vaults unclassified: arm and open access
+// are refused and status says why.
+func TestUnknownSensitiveInventoryRefusesArm(t *testing.T) {
+	f := newFixture(t)
+	f.reclassifyOp()
+	f.b.mu.Lock()
+	f.b.names, f.b.writeRoutes = store.NameCache{}, nil
+	f.b.mu.Unlock()
+	w := f.page("/api/begin", map[string]any{"arm": "1h"})
+	if w = f.finish(f.key(), w, nil); w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "cannot classify the sensitive vaults of account example") {
+		t.Fatalf("arm with unknown sensitive inventory: %d %s", w.Code, w.Body.String())
+	}
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if f.b.grants.Armed() || !f.b.sensitiveUnknown("example") {
+		t.Fatal("armed, or the unknown inventory was not recorded")
+	}
+	if p := strings.Join(f.b.pendingSetup(), "\n"); !strings.Contains(p, "sensitive vaults of account example are unknown") {
+		t.Fatalf("pending setup: %q", p)
+	}
+	d := f.b.decide(rpc.Req{Op: "read"}, nil, refRequest{ref: mustRef(t, testRef), target: mustRef(t, testRef), account: "example", route: opcli.TokenKey{Account: "example", Set: "project"}, tokenName: "project"}, false)
+	if d.Allow || d.Word != "locked" {
+		t.Fatalf("decision for a vault of an unclassified account: %+v", d)
+	}
+}
+
+func mustRef(t *testing.T, s string) manifest.Ref {
+	t.Helper()
+	r, err := manifest.ParseRef(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

@@ -198,7 +198,7 @@ func TestRequirePRFNeedsProvenWrapForEveryPasskey(t *testing.T) {
 	prfA, prfB := bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x42}, 32)
 	f.b.mu.Lock()
 	for _, platform := range []string{"ios", "macos"} {
-		if err := f.b.unlockVerified(a.pk, prfA, platform); err != nil {
+		if err := f.b.unlockNow(a.pk, prfA, platform); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -218,9 +218,9 @@ func TestRequirePRFNeedsProvenWrapForEveryPasskey(t *testing.T) {
 		t.Fatalf("switch accepted with unproven passkeys: %+v", r)
 	}
 	f.b.mu.Lock()
-	err = f.b.unlockVerified(b.pk, prfB, "ios")
+	err = f.b.unlockNow(b.pk, prfB, "ios")
 	if err == nil {
-		err = f.b.unlockVerified(c.pk, bytes.Repeat([]byte{0x43}, 32), "ios")
+		err = f.b.unlockNow(c.pk, bytes.Repeat([]byte{0x43}, 32), "ios")
 	}
 	f.b.mu.Unlock()
 	if err != nil {

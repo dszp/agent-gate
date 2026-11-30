@@ -125,6 +125,11 @@ type NameCache struct {
 	Routes          map[string]map[string][]TokenRef `json:",omitempty"`
 	AccountVaults   map[string]map[string]string     `json:",omitempty"` // account -> vault ID -> name
 	SensitiveVaults map[string]bool                  `json:",omitempty"`
+	// SensitiveUnknown lists accounts whose sensitive token's vault listing
+	// failed with no earlier inventory to fall back on: which of their
+	// vaults are sensitive is unknown, so none of them is served through a
+	// non-sensitive route.
+	SensitiveUnknown []string `json:",omitempty"`
 }
 
 type deny struct {
@@ -751,7 +756,7 @@ func cloneNames(n NameCache) NameCache {
 			routes[vault][set] = slices.Clone(refs)
 		}
 	}
-	return NameCache{Routes: routes, AccountVaults: accountVaults, Vaults: cloneMap(n.Vaults), Accounts: cloneMap(n.Accounts), Items: cloneMap(n.Items), SensitiveVaults: cloneMap(n.SensitiveVaults)}
+	return NameCache{Routes: routes, AccountVaults: accountVaults, Vaults: cloneMap(n.Vaults), Accounts: cloneMap(n.Accounts), Items: cloneMap(n.Items), SensitiveVaults: cloneMap(n.SensitiveVaults), SensitiveUnknown: slices.Clone(n.SensitiveUnknown)}
 }
 
 // Names returns a copy of the names cache.
