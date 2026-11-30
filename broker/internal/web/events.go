@@ -39,7 +39,12 @@ type subscriber struct {
 	node string
 	seq  uint64        // admission order
 	ping chan struct{} // buffered 1: pings that arrive together merge
-	end  chan struct{} // closed by Reset or Close
+	end  chan struct{} // closed by Reset, Close or a replacing stream
+	// why is the event the page receives when end closes: "reset" (a
+	// reload or shutdown; prefetched challenges are gone) or "replaced"
+	// (a newer stream from the same device took this slot). Set before
+	// end is closed.
+	why string
 }
 
 func NewEvents() *Events {
@@ -97,11 +102,12 @@ func (e *Events) Close() {
 
 func (e *Events) endLocked() {
 	for s := range e.subs {
-		e.endOneLocked(s)
+		e.endOneLocked(s, "reset")
 	}
 }
 
-func (e *Events) endOneLocked(s *subscriber) {
+func (e *Events) endOneLocked(s *subscriber, why string) {
+	s.why = why
 	close(s.end)
 	delete(e.subs, s)
 	e.perNode[s.node]--
@@ -134,7 +140,7 @@ func (e *Events) subscribe(r *http.Request) (*subscriber, error) {
 				oldest = s
 			}
 		}
-		e.endOneLocked(oldest)
+		e.endOneLocked(oldest, "replaced")
 	} else if len(e.subs) >= eventsMax {
 		return nil, errFull
 	}
@@ -190,11 +196,14 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	beat := time.NewTicker(eventHeartbeat)
 	defer beat.Stop()
+	// ended tells the page why the stream is closing (best effort).
+	ended := func() { send("event: " + sub.why + "\ndata: \n\n") }
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-sub.end:
+			ended()
 			return
 		case <-sub.ping:
 			if !send("data: changed\n\n") {
@@ -203,6 +212,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 			select { // let a burst of changes settle into one more ping
 			case <-time.After(eventGap):
 			case <-sub.end:
+				ended()
 				return
 			case <-r.Context().Done():
 				return

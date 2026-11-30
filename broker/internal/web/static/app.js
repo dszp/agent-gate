@@ -224,7 +224,12 @@ function renderPending() {
   // Tick all returns the listed requests to the page's own rule (which,
   // while an admin request is pending, ticks only the newest admin request).
   if (ids.some((id) => unticked.has(id))) {
-    controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) unticked.delete(id); syncPending(); render(); } }, 'Tick all'));
+    controls.append(el('button', { type: 'button', onclick: () => {
+      for (const id of ids) unticked.delete(id);
+      syncPending();
+      pushedIn = false; // the owner's own action, not a pushed-in request
+      render();
+    } }, 'Tick all'));
   }
   // One "Deny all" per project with more than one row.
   const byProject = new Map();
@@ -421,6 +426,9 @@ let newLineKeys = new Set();
 let shownSince = 0;
 let settleTimer = null;
 let settleNote = '';
+// restartOnShow: the summary left the screen (a prompt, a reload); its next
+// display starts the full wait even if its lines are unchanged.
+let restartOnShow = false;
 
 // Every field of a line, so any change to what is displayed counts.
 const lineKey = (l) => JSON.stringify(l);
@@ -459,6 +467,10 @@ function noteShown(lines, source) {
   pushedIn = false;
   shownLineKeys = keys;
   shownSource = source;
+  if (restartOnShow) {
+    restartOnShow = false;
+    restartSettle();
+  }
   if (!added.length && !pushed) return false;
   newLineKeys = first ? new Set() : new Set(added);
   settleNote = !first && pushed ? 'New request added — review before approving.' : '';
@@ -527,8 +539,23 @@ function renew() {
 // from the server's remaining seconds, and redraws the bar then.
 function stampExpiry(b) {
   b.expiresAt = Date.now() + (Number.isFinite(b.ttl) ? b.ttl * 1000 : new Date(b.expires) - Date.now());
-  setTimeout(() => { renderBar(); if (!barAction) selectionChanged(); }, Math.max(0, b.expiresAt - Date.now() - 2000));
+  setTimeout(() => expired(b), Math.max(0, b.expiresAt - Date.now() - 2000));
   return b;
+}
+
+// expired drops a challenge that can no longer be used. A one-off action
+// must be started again; the selection is prepared again, but only while
+// the page is visible (a hidden tab waits until it is shown).
+function expired(b) {
+  if (barAction?.begin === b) {
+    barAction = null;
+    notice('bad', 'That approval expired; start it again.');
+  } else if (prepared?.begin === b) {
+    prepared = null;
+    if (document.hidden) { renewDue = true; renderBar(); return; }
+    selectionChanged();
+  }
+  renderBar();
 }
 // A challenge within 2 s of expiry is not offered: the prompt itself takes time.
 const live = (b) => Date.now() < b.expiresAt - 2000;
@@ -605,8 +632,7 @@ function renderBar() {
     barShownKey = '';
   }
   const waiting = shown && !settled();
-  const expired = !shown && (barAction || (prepared && prepared.key === selectionKey()));
-  const msg = (waiting && settleNote) || (expired ? 'This approval expired; preparing a new one.' : '') ||
+  const msg = (waiting && settleNote) ||
     (barAction ? '' : barMsg || (!shown && (preparing || beginTimer) ? 'Preparing the approval…' : ''));
   $('bar-msg').hidden = !msg;
   $('bar-msg').textContent = show(msg);
@@ -665,6 +691,7 @@ async function finishApproval(get, okText, fromSelection) {
     passkeyOperations--;
     discardPrepared(); // a used or refused challenge is never offered again
     restartSettle();   // the bar was behind the prompt
+    restartOnShow = true; // and the summary returns only after a new begin
     refresh();
   }
 }
@@ -819,19 +846,32 @@ function requestRefresh() {
 document.addEventListener('focusout', () => setTimeout(() => { if (refreshWanted) requestRefresh(); }, 0));
 
 // Pushed change pings; the 30 s poll below stays as the fallback.
-let events = null, eventsOpened = false, eventsRetry = null;
+let events = null, eventsOpened = false, eventsRetry = null, resetSeen = false;
 function connectEvents() {
   if (historyView || events || !('EventSource' in window)) return;
   const es = events = new EventSource('/api/events');
   es.onmessage = requestRefresh;
   // After a reconnect, catch up on what changed while the stream was down.
-  // A reconnect may follow a reload, which replaces the challenge table:
-  // drop prefetched challenges so the next Approve is not refused.
+  // "reset": a reload or shutdown ended the stream and replaced the
+  // challenge table, so the reconnect drops prefetched challenges. A plain
+  // network reconnect keeps them.
+  es.addEventListener('reset', () => { resetSeen = true; });
+  // "replaced": a newer page on this device took the stream. Stop here
+  // (the 30 s poll covers this page) and reconnect when shown again, so
+  // pages on one device do not take turns evicting each other.
+  es.addEventListener('replaced', () => {
+    es.close();
+    if (events === es) events = null;
+  });
   es.onopen = () => {
     if (eventsOpened) {
-      discardPrepared();
-      if (barAction) { barAction = null; notice('', 'The page reconnected; start that action again.'); }
-      selectionChanged();
+      if (resetSeen) {
+        resetSeen = false;
+        discardPrepared();
+        restartOnShow = true;
+        if (barAction) { barAction = null; notice('', 'opgate reloaded; start that action again.'); }
+        selectionChanged();
+      }
       requestRefresh();
     }
     eventsOpened = true;

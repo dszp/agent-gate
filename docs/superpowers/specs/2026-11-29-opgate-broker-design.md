@@ -437,8 +437,10 @@ Removing an item locks it.
     summary collapses to a one-line count and is open by default when it
     holds anything sensitive or an admin request. Begin is not an approval;
     the page renews the challenge 20 seconds before it expires while the
-    page is visible and discards it on any change, on expiry, and when the
-    event stream reconnects (a reload replaces the challenge table).
+    page is visible (a hidden tab renews when it is shown again) and
+    discards it on any change, on expiry, and after a reload (the stream's
+    `reset` event; a reload replaces the challenge table). An expired
+    revoke or passkey summary is withdrawn and the owner starts it again.
     `/api/begin` allows 60 calls a minute for the selection, with a
     separate budget for revoke and passkey changes, and returns the
     challenge's remaining seconds (`ttl`) so the page does not rely on its
@@ -455,8 +457,13 @@ Removing an item locks it.
     and a pushed-in request adds the note "New request added — review
     before approving." Time behind a passkey prompt, a confirm dialog or a
     hidden tab does not count: the full wait starts again when the bar is
-    back in view. Removing lines (unticking) does not restart the wait,
-    and Deny is never held.
+    back in view, and after a prompt the wait starts when the new summary
+    is drawn, not while the bar says "Preparing…". Removing lines
+    (unticking) does not restart the wait, and Deny is never held. An agent
+    that re-requests a ticked request with a different reason changes its
+    card and so restarts the wait each time; the owner can untick or deny
+    that request, which does not restart it. The owner's own "Tick all"
+    restarts the wait without the pushed-in note.
   - "Deny selected" denies the ticked pending requests, sent in batches of
     50 after one confirmation. It and "Deny all" ask
     `window.confirm("Deny N request(s) from …?")` before calling
@@ -467,8 +474,11 @@ Removing an item locks it.
   The page learns of changes from `GET /api/events`, a server-sent event
   stream behind the same node check as `/api/state`. It carries only a
   "changed" ping (and a comment every 25 seconds); the page then reads
-  `/api/state`. At most 8 streams are open, 2 per node (a third from the
-  same node replaces that node's oldest); a reload ends them
+  `/api/state`. At most 8 streams are open, 2 per node. A third from the
+  same node replaces that node's oldest, which first receives a `replaced`
+  event: that page stops listening and relies on the 30-second poll until
+  it is shown again, so pages on one device do not evict each other in
+  turn. A reload or shutdown sends `reset` to every stream and ends it
   so pages reconnect under the new `allowed_nodes`, and a stream checked by
   a page that a reload replaced is refused. The 30-second poll stays as a
   fallback. The page does not redraw while a passkey prompt is open or a

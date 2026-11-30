@@ -137,6 +137,7 @@ func TestEventsCloseEndsStreamsAndRefusesNew(t *testing.T) {
 	_, r := e.stream(srv)
 	next(t, r)
 	ev.Close()
+	next(t, r) // the reset event
 	ended := make(chan error, 1)
 	go func() {
 		_, err := r.ReadString('\n')
@@ -232,6 +233,9 @@ func TestEventsReplaceOldestStreamAtNodeCap(t *testing.T) {
 		t.Fatalf("new stream at the node cap: %d", resp.StatusCode)
 	}
 	next(t, r)
+	if got := next(t, oldest); got != "event: replaced\ndata: \n\n" {
+		t.Fatalf("evicted stream got %q, want a replaced event", got)
+	}
 	ended := make(chan error, 1)
 	go func() { _, err := oldest.ReadString('\n'); ended <- err }()
 	select {
@@ -241,5 +245,21 @@ func TestEventsReplaceOldestStreamAtNodeCap(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("oldest stream not ended")
+	}
+}
+
+// Reset and Close tell the page why its stream ended, so only a reload
+// discards prefetched challenges.
+func TestEventsResetAndCloseSendResetEvent(t *testing.T) {
+	for name, end := range map[string]func(*Events){"Reset": (*Events).Reset, "Close": (*Events).Close} {
+		t.Run(name, func(t *testing.T) {
+			e, ev, srv := newEventsEnv(t)
+			_, r := e.stream(srv)
+			next(t, r)
+			end(ev)
+			if got := next(t, r); got != "event: reset\ndata: \n\n" {
+				t.Fatalf("got %q", got)
+			}
+		})
 	}
 }
