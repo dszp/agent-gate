@@ -104,6 +104,9 @@ case "\$2" in
            fi;;
   consume|approval-status) [[ \$3 == req-42 && \$4 == --token-file && \$(stat -c '%a' "\$5") == 600 &&
                 \$(cat "\$5") == "$TOKEN" ]] || exit 79
+           if [[ -e "$TMP/probe_lock" ]]; then
+               if /usr/bin/flock -n "$R/var/lib/opgate-build" true; then echo free; else echo held; fi >"$TMP/lock_state"
+           fi
            if [[ -e "$TMP/hold_consume" ]]; then
                touch "$TMP/consuming"
                exec /usr/bin/sleep 30
@@ -301,7 +304,7 @@ test_install_consume_refuses() {
 }
 
 test_install_approved() {
-    dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/probe_lock"; echo 0 > "$TMP/consume_rc"
     echo "$C0" > "$R/var/lib/opgate-build/installed-commit"
     local out rc sha
     rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
@@ -315,6 +318,8 @@ test_install_approved() {
     assert_contains "request sha" "$(stub_log)" "--sha256 $sha"
     assert_contains "consume request" "$(stub_log)" "admin consume req-42 --token-file"
     assert_not_contains "consumed requests need no cancel" "$(stub_log)" "admin cancel"
+    # Final review m20: the build lock is free while the approval waits.
+    assert_eq "build lock released during approval" "$(cat "$TMP/lock_state" 2>/dev/null)" "free"
     local log; log="$(stub_log)"
     assert_contains "fetch by hash" "$log" "fetch --no-tags --quiet https://example.com/owner/agent-gate $C1"
     assert_contains "hooks off" "$log" "core.hooksPath=/dev/null"

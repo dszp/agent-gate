@@ -500,8 +500,14 @@ cmd_install() {
     sha="$(sha256_of "$new")"
 
     if approval_online; then
+        # The approval can take 10 minutes. The artifact is already in root's
+        # private $WORK, so release the shared build lock for the wait and
+        # take it back before promotion: a pending install must not block
+        # the owner's own install or config.
+        /usr/bin/flock -u 9
         request_grant 0 consume install --commit "$commit" --subject-file "$WORK/subject" \
             --diffstat-file "$WORK/diffstat" --sha256 "$sha"
+        /usr/bin/flock -n 9 || die "another opgate-admin started while this install waited; the approved install was not applied"
     else
         say "opgate is not running: bootstrap install."
         say "  commit:  $commit"
