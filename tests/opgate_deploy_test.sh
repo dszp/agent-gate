@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for broker/deploy: install.sh, opgate-admin, the unit and sudoers files.
 # Runs unprivileged: OPGATE_TEST=1 + OPGATE_ROOT=<temp root> make both scripts
-# prefix every path and use the stubs on PATH (git, systemd-run, systemctl, sudo, visudo).
+# prefix every path and use the stubs on PATH (git, setpriv, bwrap, systemctl, sudo, visudo).
 # Run: bash tests/opgate_deploy_test.sh
 set -euo pipefail
 # shellcheck source=tests/harness.sh
@@ -49,6 +49,14 @@ dsetup() {
     fi
     exec /usr/bin/timeout \"\$@\""
     stub getent 'exit 2'
+    stub setpriv "printf '%s\0' \"\$@\" >>'$TMP/argv.setpriv'
+while [[ \$# -gt 0 && \$1 != -- ]]; do shift; done
+[[ \${2:-} == /usr/bin/bwrap ]] || exit 91
+shift 2
+exec bwrap \"\$@\""
+    stub bwrap "[[ ! -e '$TMP/userns_disabled' ]]"
+    mkdir -p "$R/usr/bin"
+    cp "$TMP/bin/"{setpriv,bwrap} "$R/usr/bin/"
 }
 
 # A built tree for opgate-admin: config, build dir, installed binary stub, go stub.
@@ -57,7 +65,8 @@ admin_tree() { # [build_source line]
     mkdir -p "$R/etc/opgate" "$R/var/lib/opgate-build/agent-gate/broker" "$R/usr/local/libexec/opgate" "$R/usr/local/go/bin"
     mkdir -p "$R/etc/systemd/system" "$R/var/lib/opgate-build/modcache"
     cp "$DEPLOY"/opgate{.service,-admin.socket} "$R/etc/systemd/system/"
-    chmod 0700 "$R/var/lib/opgate-build" "$R/var/lib/opgate-build/agent-gate"
+    chmod 0710 "$R/var/lib/opgate-build"
+    chmod 0700 "$R/var/lib/opgate-build/agent-gate"
     printf 'module example.com/owner/agent-gate\n' > "$R/var/lib/opgate-build/agent-gate/broker/go.mod"
     printf 'op_bin = "/usr/bin/op"\n%s\nwait_max = "10m"\n' "$bs" > "$R/etc/opgate/opgate.toml"
     printf 'old = true\n' > "$R/etc/opgate/items.toml"
@@ -97,10 +106,10 @@ esac
 EOF
     echo "# OLD-BINARY" >> "$R/usr/local/libexec/opgate/opgate"
     chmod 0755 "$R/usr/local/libexec/opgate/opgate"
-    # Only the transient-unit stub invokes Go. The host scripts read its output.
+    # Only the sandbox stub invokes Go. The host scripts read its output.
     cat > "$R/usr/local/go/bin/go" <<EOF
 #!/usr/bin/env bash
-if [[ "\${FIXTURE_UNIT:-}" != 1 ]]; then
+if [[ "\${FIXTURE_BUILDER:-}" != 1 ]]; then
     echo 'host invoked the toolchain' >> "$L"
     exit 90
 fi
@@ -116,20 +125,21 @@ else
 fi
 EOF
     chmod 0755 "$R/usr/local/go/bin/go"
-    stub systemd-run "args=(\"\$@\")
-for arg; do
-    case \$arg in
-        --property=BindPaths=*)
-            binds=\${arg#--property=BindPaths=}
-            work=\${binds%%/cache:/cache:*}
-            ;;
-        /go/bin/go) shift; break;;
-    esac
+    stub bwrap "args=(\"\$@\")
+if [[ \${args[-1]} == /usr/bin/true ]]; then exit 0; fi
+while [[ \$# -gt 0 && \$1 != -- ]]; do
+    if [[ \$1 == --bind && \$3 == /out ]]; then output=\$2; fi
     shift
 done
-[[ -n \$work && -d \$work/output ]] || exit 91
+shift 2
+[[ -n \${output:-} && -d \$output ]] || exit 91
+work=\${output%/*}
+for dir in cache tmp output; do
+    [[ \$(stat -c '%a' \"\$work/\$dir\") == 700 ]] || exit 92
+done
+[[ \$(stat -c '%a' \"\$work\") == 710 && ! -e /proc/self/fd/9 ]] || exit 93
 printf '%s\0' \"\${args[@]}\" >'$TMP/argv.'\"\$1\"
-export FIXTURE_UNIT=1 FIXTURE_OUTPUT=\"\$work/output\"
+export FIXTURE_BUILDER=1 FIXTURE_OUTPUT=\"\$output\"
 exec '$R/usr/local/go/bin/go' \"\$@\""
     # git stub: HEAD is $TMP/head (default C1); log/diff print fixed text.
     stub git "head=\$(cat '$TMP/head' 2>/dev/null || echo '$C1')
@@ -285,46 +295,40 @@ test_install_approved() {
     assert_not_contains "subject escape stripped" "$(cat "$TMP/subject.seen" 2>/dev/null)" $'\033'
     assert_contains "subject sent" "$(cat "$TMP/subject.seen" 2>/dev/null)" "Add feature"
     assert_eq "checkout readable in sandbox" "$(stat -c '%a' "$R/var/lib/opgate-build/agent-gate")" "755"
-    assert_eq "checkout private on host" "$(stat -c '%a' "$R/var/lib/opgate-build")" "700"
+    assert_eq "only build group can traverse on host" "$(stat -c '%a' "$R/var/lib/opgate-build")" "710"
     teardown
 }
 
 assert_build_argv() {
-    local b="$R/var/lib/opgate-build" work arg
-    local -a actual common
+    local b="$R/var/lib/opgate-build" work="" i
+    local -a actual common launcher
     mapfile -d '' -t actual <"$TMP/argv.build"
-    for arg in "${actual[@]}"; do
-        if [[ "$arg" == --property=BindPaths=* ]]; then
-            work="${arg#--property=BindPaths=}"
-            work="${work%%/cache:/cache:*}"
+    for ((i = 0; i < ${#actual[@]} - 2; i++)); do
+        if [[ "${actual[i]}" == --bind && "${actual[i+2]}" == /out ]]; then
+            work="${actual[i+1]%/*}"
             break
         fi
     done
-    assert_eq "unit gets fresh private build paths" "${work%/*}" "$b"
+    assert_eq "sandbox gets fresh private build paths" "${work%/*}" "$b"
     assert_eq "fresh build directory naming" "${work##*/install.????????}" ""
-    common=(--wait --pipe --collect
-        --property=DynamicUser=yes --property=TemporaryFileSystem=/
-        --property=DevicePolicy=closed "--property=DeviceAllow=/dev/null rw"
-        --property=BindLogSockets=no --property=PrivateNetwork=yes
-        --property=NoNewPrivileges=yes --property=CapabilityBoundingSet=
-        --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker
-        "--property=BindReadOnlyPaths=$b/agent-gate:/src:norbind $R/usr/local/go:/go:norbind $b/modcache:/modcache:norbind /dev/null"
-        "--property=BindPaths=$work/cache:/cache:norbind $work/tmp:/build-tmp:norbind $work/output:/out:norbind"
-        --property=ExecSearchPath=/go/bin --property=MountAPIVFS=no
-        --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp
-        --setenv=XDG_CONFIG_HOME=/build-tmp/config
-        --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly
-        --setenv=GOTOOLCHAIN=local --setenv=GOPROXY=off --setenv=GOSUMDB=off
-        --setenv=GOENV=off --setenv=GOWORK=off --setenv=CGO_ENABLED=0 /go/bin/go)
-    assert_eq "exact systemd-run build argv" "$(tr '\0' '\n' <"$TMP/argv.build")" \
+    common=(--unshare-all --die-with-parent --new-session --clearenv --tmpfs /
+        --ro-bind "$R/usr/local/go" /go --ro-bind "$b/modcache" /modcache --ro-bind "$b/agent-gate" /src
+        --bind "$work/cache" /cache --bind "$work/tmp" /build-tmp --bind "$work/output" /out
+        --dev-bind /dev/null /dev/null --proc /proc --chdir /src/broker
+        --setenv HOME /build-tmp --setenv TMPDIR /build-tmp --setenv GOCACHE /cache
+        --setenv GOTMPDIR /build-tmp --setenv GOPATH /build-tmp --setenv GOMODCACHE /modcache
+        --setenv GOFLAGS -mod=readonly --setenv GOPROXY off --setenv GOSUMDB off
+        --setenv GOTOOLCHAIN local --setenv CGO_ENABLED 0 --setenv GOENV off --setenv GOWORK off
+        --setenv PATH /go/bin -- /go/bin/go)
+    assert_eq "exact bubblewrap build argv" "$(tr '\0' '\n' <"$TMP/argv.build")" \
         "$(printf '%s\n' "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
-    assert_eq "exact systemd-run module check argv" "$(tr '\0' '\n' <"$TMP/argv.mod")" \
+    assert_eq "exact bubblewrap module check argv" "$(tr '\0' '\n' <"$TMP/argv.mod")" \
         "$(printf '%s\n' "${common[@]}" mod edit -json)"
-    local properties
-    properties="$(printf '%s\n' "${actual[@]}")"
-    assert_not_contains "builder omits PrivateDevices" "$properties" '--property=PrivateDevices='
-    assert_not_contains "builder omits RootDirectory" "$properties" '--property=RootDirectory='
-    assert_contains "builder disables journal socket binds" "$properties" '--property=BindLogSockets=no'
+    launcher=(--reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs
+        --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap)
+    assert_eq "exact setpriv argv for both invocations" "$(tr '\0' '\n' <"$TMP/argv.setpriv")" \
+        "$(printf '%s\n' "${launcher[@]}" "${common[@]}" mod edit -json \
+            "${launcher[@]}" "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
 }
 
 test_build_artifact_checks() {
@@ -344,34 +348,44 @@ test_build_artifact_checks() {
     teardown
 }
 
+smoke_build() (
+    # shellcheck source=broker/deploy/opgate-deploy-common
+    source "$DEPLOY/opgate-deploy-common"
+    # The fixture already runs unprivileged. Root's credential drop is checked by argv.
+    build_as_user() { /usr/bin/setpriv --no-new-privs -- /usr/bin/bwrap "$@"; }
+    build_sandbox "$1" "$TMP/modcache" "$TMP/checkout" "$TMP/cache" "$TMP/tmp" "$TMP/out" \
+        /go/bin/go build -trimpath -buildvcs=false -o /out/probe .
+)
+
 test_external_assembly_include() {
     local go goroot out rc=0
-    if ! go="$(command -v go)" || ! command -v bwrap >/dev/null; then
+    if ! go="$(command -v go)" || [[ ! -x /usr/bin/bwrap || ! -x /usr/bin/setpriv ]]; then
         echo "note: Go or bubblewrap unavailable, skipped assembly namespace smoke test"
         return
     fi
     goroot="$("$go" env GOROOT)"
-    local -a isolated=(bwrap --unshare-net --dev /dev --ro-bind "$goroot" /go
-        --clearenv --setenv PATH /go/bin --setenv GOROOT /go)
-    if ! "${isolated[@]}" /go/bin/go version >/dev/null 2>&1; then
-        echo "note: isolated Go unavailable, skipped assembly namespace smoke test"
+    if ! /usr/bin/bwrap --unshare-all --tmpfs / --proc /proc --ro-bind "$goroot" /go -- /go/bin/go version >/dev/null 2>&1; then
+        echo "note: unprivileged bubblewrap unavailable, skipped assembly namespace smoke test"
         return
     fi
     dsetup
-    mkdir "$TMP/checkout" "$TMP/out"
+    mkdir -p "$TMP/checkout/broker" "$TMP/out" "$TMP/modcache" "$TMP/cache" "$TMP/tmp/.config/go/telemetry"
+    printf 'off\n' >"$TMP/tmp/.config/go/telemetry/mode"
+    printf 'module example.com/opgate-smoke\n\ngo 1.23.0\n' >"$TMP/checkout/broker/go.mod"
+    printf 'package main\nfunc main() {}\n' >"$TMP/checkout/broker/main.go"
     printf '#define FIXTURE_VALUE 42\n' >"$TMP/host.inc"
-    printf '#include "%s"\n' "$TMP/host.inc" >"$TMP/checkout/probe.s"
-    "$go" tool asm -o "$TMP/out/host.o" "$TMP/checkout/probe.s" || rc=$?
+    printf '#include "%s"\n' "$TMP/host.inc" >"$TMP/checkout/broker/probe.s"
+    "$go" tool asm -o "$TMP/out/host.o" "$TMP/checkout/broker/probe.s" || rc=$?
     assert_exit "assembler can read synthetic include on host" "$rc" "0"
-    isolated+=(--ro-bind "$TMP/checkout" /src --bind "$TMP/out" /out --chdir /src)
-    rc=0; out="$("${isolated[@]}" /go/bin/go tool asm -o /out/isolated.o probe.s 2>&1)" || rc=$?
-    assert_exit "assembler rejects external include in isolated root" "$rc" "1"
+    rc=0; out="$(smoke_build "$goroot" 2>&1)" || rc=$?
+    assert_exit "isolated Go build rejects external assembly include" "$rc" "1"
     assert_contains "missing include is the synthetic host file" "$out" "${TMP#/}/host.inc"
-    mv "$TMP/host.inc" "$TMP/checkout/local.inc"
-    printf '#include "local.inc"\n' >"$TMP/checkout/probe.s"
-    rc=0; out="$("${isolated[@]}" /go/bin/go tool asm -o /out/isolated.o probe.s 2>&1)" || rc=$?
-    assert_exit "assembler accepts an include in the mounted checkout" "$rc" "0"
+    cp "$TMP/host.inc" "$TMP/checkout/broker/local.inc"
+    printf '#include "local.inc"\n' >"$TMP/checkout/broker/probe.s"
+    rc=0; out="$(smoke_build "$goroot" 2>&1)" || rc=$?
+    assert_exit "isolated Go build accepts an include in the mounted checkout" "$rc" "0"
     if [[ $rc -ne 0 ]]; then printf '%s\n' "$out"; fi
+    assert_eq "isolated Go build produced a regular executable" "$(test -f "$TMP/out/probe" && test -x "$TMP/out/probe" && printf built)" "built"
     teardown
 }
 
@@ -520,12 +534,43 @@ test_install_sh_dry_run() {
     assert_exit "dry-run exit" "$rc" "0"
     for p in "${install_paths[@]}"; do assert_contains "dry-run lists $p" "$out" "$p"; done
     assert_contains "dry-run user opgate" "$out" "create system user opgate"
+    assert_contains "dry-run builder system user and group" "$out" "useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin --password * opgate-build"
     assert_contains "dry-run user deploy" "$out" "create system user deploy"
     assert_contains "dry-run group" "$out" "create group opgate-clients"
     assert_contains "dry-run owner join" "$out" "add someone to opgate-clients"
     assert_contains "dry-run visudo" "$out" "visudo -cf"
-    assert_eq "dry-run changed nothing" "$(find "$R" -mindepth 1 | wc -l)" "0"
+    assert_file_absent "dry-run created no state" "$R/var"
     assert_not_contains "dry-run ran no mutations" "$(stub_log)" "systemctl daemon-reload"
+    teardown
+}
+
+test_builder_preflight() {
+    dsetup
+    local out tool rc=0
+    for tool in bwrap setpriv; do
+        mv "$R/usr/bin/$tool" "$TMP/$tool"
+        out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+        assert_exit "installer requires $tool" "$rc" "2"
+        assert_contains "installer identifies missing tool" "$out" "/usr/bin/$tool is required"
+        mv "$TMP/$tool" "$R/usr/bin/$tool"
+        chmod 0775 "$R/usr/bin/$tool"
+        rc=0; out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
+        assert_exit "installer refuses writable $tool" "$rc" "2"
+        assert_contains "installer reports untrusted tool" "$out" "group- or world-writable path: $R/usr/bin/$tool"
+        chmod 0755 "$R/usr/bin/$tool"
+        rc=0
+    done
+    touch "$TMP/userns_disabled"
+    out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
+    assert_exit "installer fails closed without the builder namespace" "$rc" "1"
+    assert_contains "preflight identifies the namespace requirement" "$out" "unprivileged user namespaces must be enabled"
+    assert_eq "exact builder preflight argv" "$(tr '\0' '\n' <"$TMP/argv.setpriv")" \
+        "$(printf '%s\n' --reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs \
+            --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap --unshare-all --clearenv --tmpfs / \
+            --ro-bind /usr/bin/true /usr/bin/true --ro-bind /usr/lib /lib \
+            --ro-bind-try /usr/lib64 /lib64 -- /usr/bin/true)"
+    assert_file_absent "failed preflight creates no service state" "$R/var"
+    assert_not_contains "failed preflight prevents completion" "$out" "Done."
     teardown
 }
 
@@ -534,7 +579,7 @@ test_install_sh_apply() {
     local out rc p
     rc=0; out="$(setsid -w bash "$INSTALL" --owner someone </dev/null 2>&1)" || rc=$?
     assert_exit "install without tty refused" "$rc" "2"
-    assert_eq "no-tty changed nothing" "$(find "$R" -mindepth 1 | wc -l)" "0"
+    assert_file_absent "no-tty created no state" "$R/var"
     rc=0; out="$(printf 'yes\n' | script -qec "bash '$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
     assert_exit "install apply" "$rc" "0"
     for p in "${install_paths[@]}"; do
@@ -542,7 +587,7 @@ test_install_sh_apply() {
     done
     assert_eq "state 0700"   "$(stat -c '%a' "$R/var/lib/opgate")" "700"
     assert_eq "log 0750"     "$(stat -c '%a' "$R/var/log/opgate")" "750"
-    assert_eq "build 0700"   "$(stat -c '%a' "$R/var/lib/opgate-build")" "700"
+    assert_eq "build 0710"   "$(stat -c '%a' "$R/var/lib/opgate-build")" "710"
     assert_eq "etc 0755"     "$(stat -c '%a' "$R/etc/opgate")" "755"
     assert_eq "admin 0755"   "$(stat -c '%a' "$R/usr/local/sbin/opgate-admin")" "755"
     assert_eq "sudoers 0440" "$(stat -c '%a' "$R/etc/sudoers.d/opgate")" "440"
@@ -921,6 +966,7 @@ test_enrolment_local_only
 test_status
 test_install_sh_guards
 test_install_sh_dry_run
+test_builder_preflight
 test_install_sh_apply
 test_unit_file
 test_unsafe_paths

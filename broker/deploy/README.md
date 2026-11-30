@@ -27,6 +27,8 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
    Root launchers must start with a clean environment. Invoke the privileged scripts directly so their `#!/bin/bash -p` shebang disables environment-driven Bash startup, including `BASH_ENV` and imported functions. Use a clean environment and `bash -p` if invoking Bash explicitly. Keep sudo's default environment filtering for `opgate-admin`.
 
+   Install Bubblewrap and util-linux so `/usr/bin/bwrap` and `/usr/bin/setpriv` are present. The installer checks both executables and their parent paths for root ownership and write permissions. The host must allow unprivileged user namespaces. The installer tests Bubblewrap as `opgate-build` before applying the service setup. On a fresh host it creates the build account first.
+
 2. Preview the changes, then apply them.
 
    ```bash
@@ -63,6 +65,7 @@ This directory installs opgate on a host. It is the only part of opgate that run
 
 - System user `opgate`: shell `/usr/sbin/nologin`, home `/var/lib/opgate`.
 - System user `deploy`: shell `/bin/sh` (it only runs the forced command), home `/var/lib/opgate-deploy`, password field `*`.
+- System user and private group `opgate-build`. The account has shell `/usr/sbin/nologin`, password field `*` and no home directory.
 - Group `opgate-clients`, with the owner and `opgate` as members.
 
 | Path | Mode | Owner |
@@ -71,7 +74,7 @@ This directory installs opgate on a host. It is the only part of opgate that run
 | `/var/log/opgate` | 0750 | opgate:opgate-clients |
 | `/etc/opgate` | 0755 | root:root |
 | `/usr/local/libexec/opgate` | 0755 | root:root |
-| `/var/lib/opgate-build` | 0700 | root:root |
+| `/var/lib/opgate-build` | 0710 | root:opgate-build |
 | `/var/lib/opgate-deploy`, `/var/lib/opgate-deploy/.ssh` | 0750 | root:deploy |
 | `/var/lib/opgate-deploy/.ssh/authorized_keys` | 0640 | root:deploy |
 
@@ -104,8 +107,8 @@ While opgate runs, commands that change state wait for a one-time approval on th
 1. Fetches the commit by hash into root's clone `/var/lib/opgate-build/agent-gate` over HTTPS with hooks, submodule recursion, tags and redirects disabled.
 2. Checks it out detached, removes untracked files, and verifies `HEAD`. The `broker` directory and relative symlink targets must resolve inside the checkout and outside Git metadata. Absolute symlinks and local Go module replacements are refused.
 3. Reads the subject and `git diff --stat` against the installed commit (recorded in `/var/lib/opgate-build/installed-commit`) from root's clone, with terminal control characters removed.
-4. Runs both the Go module check and `go build -trimpath -buildvcs=false` as a dynamic unprivileged user in transient systemd units. The builder starts with an empty root filesystem containing only the read-only checkout, pinned toolchain, module cache and `/dev/null`, plus fresh writable cache, temporary and output directories. The device policy is closed, with read/write access to `/dev/null`, and journal socket binds are disabled. An external `#include` in assembly cannot reach host files outside the mounts. The build runs without network access or capabilities and sets `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. Missing dependencies fail the offline build. The minimum supported systemd version is 257.
-5. Reads the build output into root's private staging area, hashes it, and asks for approval of the commit, subject, diff stat and SHA-256.
+4. Uses `setpriv` to run Bubblewrap as `opgate-build`, with no supplementary groups, no new privileges and an empty capability bounding set. Bubblewrap isolates the network and starts with an empty filesystem root. It mounts the checkout, pinned static Go toolchain and module cache read-only, and mounts fresh builder-owned cache, temporary and output directories read/write. It also mounts `/dev/null` and a proc filesystem for its own PID namespace. An assembly `#include` cannot reach host files outside these mounts. Both the module check and build run with a cleared environment, sandbox-local Go paths, and `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. Missing dependencies fail the offline build.
+5. Revokes the builder's access to the output, copies the regular file into root's private staging area, hashes it, and asks for approval of the commit, subject, diff stat and SHA-256. The admin helper does not execute the build output.
 6. Copies the binary to an exclusive temporary file in `/usr/local/libexec/opgate`, verifies the approved hash, and atomically installs it as root 0755. It records the commit and restarts opgate.
 
 Installs and config updates share a lock. The install reads `build_source` after acquiring it.
@@ -149,7 +152,7 @@ The unit applies the sandboxing in the design spec. If `op` fails under `MemoryD
 
 ### T18 live builder check
 
-On the deployment host, run this as root after seeding the toolchain and module cache. `go run` builds and runs a small probe with the builder's transient unit properties. It succeeds only when both readable host sentinels are absent inside the unit.
+On the deployment host, run this as root after seeding the toolchain and module cache. The probe uses the installed builder launcher and checks that both readable host sentinels are absent inside Bubblewrap. It performs the equivalent of `cat /proc/self/mountinfo` inside the builder. The mount points should be the tmpfs root, `/go`, `/modcache`, `/src`, `/cache`, `/build-tmp`, `/out`, `/dev/null` and the sandbox's `/proc` filesystem.
 
 ```bash
 (
@@ -165,15 +168,16 @@ On the deployment host, run this as root after seeding the toolchain and module 
     printf 'opgate T18 sentinel\n' >"$runtime"
     chmod 0644 "$shm" "$runtime"
     mkdir -m 0755 -p "$work/src/broker"
-    mkdir -m 0777 "$work/cache" "$work/tmp" "$work/output"
-    install -d -m 0755 "$work/tmp/config/go/telemetry"
-    printf 'off\n' >"$work/tmp/config/go/telemetry/mode"
+    mkdir -m 0700 "$work/cache" "$work/tmp" "$work/output"
+    install -d -m 0755 "$work/tmp/.config/go/telemetry"
+    printf 'off\n' >"$work/tmp/.config/go/telemetry/mode"
     printf 'module example.com/opgate-t18\n\ngo 1.23.0\n' >"$work/src/broker/go.mod"
     cat >"$work/src/broker/main.go" <<'EOF'
 package main
 
 import (
     "fmt"
+    "io"
     "os"
 )
 
@@ -185,24 +189,26 @@ func main() {
         }
         fmt.Printf("absent inside the builder: %s\n", path)
     }
+    mounts, err := os.Open("/proc/self/mountinfo")
+    if err == nil {
+        defer mounts.Close()
+        _, err = io.Copy(os.Stdout, mounts)
+    }
+    if err != nil {
+        fmt.Fprintln(os.Stderr, err)
+        os.Exit(1)
+    }
 }
 EOF
     chmod -R a+rX "$work/src"
-    chmod 0644 "$work/tmp/config/go/telemetry/mode"
-    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/systemd-run --wait --pipe --collect \
-        --property=DynamicUser=yes --property=TemporaryFileSystem=/ \
-        --property=DevicePolicy=closed --property="DeviceAllow=/dev/null rw" \
-        --property=BindLogSockets=no --property=PrivateNetwork=yes \
-        --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
-        --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker \
-        --property="BindReadOnlyPaths=$work/src:/src:norbind /usr/local/go:/go:norbind $build/modcache:/modcache:norbind /dev/null" \
-        --property="BindPaths=$work/cache:/cache:norbind $work/tmp:/build-tmp:norbind $work/output:/out:norbind" \
-        --property=ExecSearchPath=/go/bin --property=MountAPIVFS=no \
-        --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp \
-        --setenv=XDG_CONFIG_HOME=/build-tmp/config \
-        --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly \
-        --setenv=GOTOOLCHAIN=local --setenv=GOPROXY=off --setenv=GOSUMDB=off \
-        --setenv=GOENV=off --setenv=GOWORK=off --setenv=CGO_ENABLED=0 \
-        /go/bin/go run -trimpath -buildvcs=false . "$shm" "$runtime" </dev/null
+    chmod 0644 "$work/tmp/.config/go/telemetry/mode"
+    chgrp opgate-build "$work"
+    chmod 0710 "$work"
+    chown opgate-build:opgate-build "$work/cache" "$work/tmp" "$work/output"
+    TEST=0
+    source /usr/local/libexec/opgate/opgate-deploy-common
+    build_sandbox /usr/local/go "$build/modcache" "$work/src" \
+        "$work/cache" "$work/tmp" "$work/output" \
+        /go/bin/go run -trimpath -buildvcs=false . "$shm" "$runtime"
 )
 ```

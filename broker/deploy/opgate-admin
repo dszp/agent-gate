@@ -26,7 +26,7 @@ deny() { printf 'opgate-admin: refused: %s\n' "$*" >&2; exit 2; }
 say()  { printf '%s\n' "$*"; }
 
 # Test mode (OPGATE_TEST=1) prefixes every path with OPGATE_ROOT and keeps the
-# caller's PATH so stubs answer for git, systemd-run, systemctl and sudo. It never runs
+# caller's PATH so stubs answer for git, setpriv, systemctl and sudo. It never runs
 # as root. In production both variables are ignored and PATH is fixed.
 R=""
 TEST=0
@@ -125,7 +125,10 @@ clean() { /usr/bin/tr -d '\000-\010\013-\037\177'; }
 
 check_build_dir() {
     trusted_path "$B" dir
-    check_mode "$B" 700
+    check_mode "$B" 710
+    if [[ $TEST -eq 0 ]]; then
+        [[ "$(/usr/bin/stat -c '%G' -- "$B")" == opgate-build ]] || deny "$B must belong to group opgate-build"
+    fi
 }
 
 private_dir() {
@@ -372,24 +375,8 @@ check_checkout() {
 }
 
 run_go() {
-    local runner=/usr/bin/systemd-run
-    if [[ $TEST -eq 1 ]]; then runner="$(command -v systemd-run)"; fi
-    # ExecSearchPath makes systemd-run defer executable lookup to the unit.
-    /usr/bin/env -i PATH="$PATH" "$runner" --wait --pipe --collect \
-        --property=DynamicUser=yes --property=TemporaryFileSystem=/ \
-        --property=DevicePolicy=closed --property="DeviceAllow=/dev/null rw" \
-        --property=BindLogSockets=no --property=PrivateNetwork=yes \
-        --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
-        --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker \
-        --property="BindReadOnlyPaths=$CLONE:/src:norbind $R/usr/local/go:/go:norbind $B/modcache:/modcache:norbind /dev/null" \
-        --property="BindPaths=$WORK/cache:/cache:norbind $WORK/tmp:/build-tmp:norbind $WORK/output:/out:norbind" \
-        --property=ExecSearchPath=/go/bin --property=MountAPIVFS=no \
-        --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp \
-        --setenv=XDG_CONFIG_HOME=/build-tmp/config \
-        --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly \
-        --setenv=GOTOOLCHAIN=local --setenv=GOPROXY=off --setenv=GOSUMDB=off \
-        --setenv=GOENV=off --setenv=GOWORK=off --setenv=CGO_ENABLED=0 \
-        /go/bin/go "$@" </dev/null
+    build_sandbox "$R/usr/local/go" "$B/modcache" "$CLONE" \
+        "$WORK/cache" "$WORK/tmp" "$WORK/output" /go/bin/go "$@" 9<&-
 }
 
 promote() { # source target mode [approved SHA-256]
@@ -429,6 +416,7 @@ cmd_install() {
     check_service_units
     trusted_path "$dst" file optional
     trusted_path "${dst%/*}" dir
+    check_builder_tools
     trusted_path "$GO" file
     check_tree "$R/usr/local/go"
     trusted_path "$B/modcache" dir
@@ -462,16 +450,20 @@ cmd_install() {
     ds="$(clean <"$WORK/diffstat.full")"
     printf '%s\n' "${ds:0:16384}" >"$WORK/diffstat"
 
-    # The host parent stays root-only. The sandbox binds these directories
-    # directly, so the dynamic user can read inputs and write only its scratch areas.
+    # Give the build group traversal without listing the root-owned parent.
+    # Approval files stay root-only. Scratch paths are writable only by the builder.
     /usr/bin/find "$CLONE" -path "$CLONE/.git" -prune -o \
         \( -type d -o -type f \) -exec /usr/bin/chmod a+rX -- {} +
     /usr/bin/chmod -R a+rX -- "$B/modcache"
-    /usr/bin/mkdir -m 0777 -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
-    # The private root has no /proc/self/exe for Go's telemetry sidecar.
-    /usr/bin/install -d -m 0755 -- "$WORK/tmp/config/go/telemetry"
-    printf 'off\n' >"$WORK/tmp/config/go/telemetry/mode"
-    /usr/bin/chmod 0644 -- "$WORK/tmp/config/go/telemetry/mode"
+    /usr/bin/mkdir -m 0700 -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
+    /usr/bin/install -d -m 0755 -- "$WORK/tmp/.config/go/telemetry"
+    printf 'off\n' >"$WORK/tmp/.config/go/telemetry/mode"
+    /usr/bin/chmod 0644 -- "$WORK/tmp/.config/go/telemetry/mode"
+    if [[ $TEST -eq 0 ]]; then
+        /usr/bin/chgrp opgate-build -- "$WORK"
+        /usr/bin/chown opgate-build:opgate-build -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
+    fi
+    /usr/bin/chmod 0710 -- "$WORK"
 
     # Let the pinned Go parser handle quoted directives, comments, and blocks.
     # A replacement with no New.Version is a filesystem path.
@@ -481,8 +473,10 @@ cmd_install() {
         replacement && /^[[:space:]]*}/ { replacement = 0 }
     ' || deny "invalid go.mod or local module replacement"
     run_go build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate
-    # The unit has exited. Read a regular artifact into root's private staging
-    # area before hashing it, so approval and promotion use the same snapshot.
+    # Bubblewrap has exited. Revoke traversal before reading a regular artifact
+    # into root's staging area so approval and promotion use the same snapshot.
+    /usr/bin/chmod 0700 -- "$WORK"
+    own_root 0700 "$WORK/output"
     [[ -f "$WORK/output/opgate" && ! -L "$WORK/output/opgate" ]] || die "missing regular build artifact"
     /usr/bin/cat -- "$WORK/output/opgate" >"$new"
     sha="$(sha256_of "$new")"

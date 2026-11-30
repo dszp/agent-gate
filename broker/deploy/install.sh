@@ -32,11 +32,11 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$OWNER" ]] || usage
 [[ "$OWNER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || deny "owner must be a plain user name"
-case "$OWNER" in root|opgate|deploy) deny "owner cannot be $OWNER";; esac
+case "$OWNER" in root|opgate|opgate-build|deploy) deny "owner cannot be $OWNER";; esac
 
 # Test mode (OPGATE_TEST=1): every path is prefixed with OPGATE_ROOT, user and
 # group changes and chown are printed instead of run, and the caller's PATH
-# supplies stubs for systemctl and visudo. It never runs as root.
+# supplies stubs for setpriv, systemctl and visudo. It never runs as root.
 R="" TEST=0
 if [[ "${OPGATE_TEST:-}" == 1 ]]; then
     TEST=1
@@ -102,8 +102,8 @@ own() { # user:group path
 
 sha() { local s; s="$(/usr/bin/sha256sum <"$1")"; printf '%.16s' "$s"; }
 
-verify_deploy_account() { # uid gid
-    local uid="$1" gid="$2" limits min max group shadow password
+verify_restricted_account() { # name uid gid
+    local name="$1" uid="$2" gid="$3" limits min max group shadow password
     local account
     trusted_path "$R/etc/login.defs" file optional
     limits="$(/usr/bin/awk '
@@ -118,20 +118,26 @@ verify_deploy_account() { # uid gid
     }
     read -r min max <<<"$limits"
     [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ &&
-       "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || deny "invalid deploy UID/GID or system UID range"
-    (( uid >= 10#$min && uid <= 10#$max )) || deny "deploy must have a system UID"
-    account="$(helper /usr/bin/getent passwd "$uid")" || deny "cannot resolve deploy UID"
-    [[ "${account%%:*}" == deploy ]] || deny "deploy UID belongs to another account"
-    helper /usr/bin/getent passwd | /usr/bin/awk -F: -v uid="$uid" '
-        $3 == uid { found++; if ($1 != "deploy") exit 1 }
+       "$min" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || deny "invalid $name UID/GID or system UID range"
+    (( uid >= 10#$min && uid <= 10#$max )) || deny "$name must have a system UID"
+    account="$(helper /usr/bin/getent passwd "$uid")" || deny "cannot resolve $name UID"
+    [[ "${account%%:*}" == "$name" ]] || deny "$name UID belongs to another account"
+    helper /usr/bin/getent passwd | /usr/bin/awk -F: -v uid="$uid" -v name="$name" '
+        $3 == uid { found++; if ($1 != name) exit 1 }
         END { if (found != 1) exit 1 }
-    ' || deny "deploy must have a unique UID"
-    group="$(helper /usr/bin/getent group "$gid")" || deny "cannot resolve deploy primary group"
-    [[ "${group%%:*}" == deploy && "$(helper /usr/bin/id -G deploy)" == "$gid" ]] \
-        || deny "deploy must belong only to its own primary group"
-    shadow="$(helper /usr/bin/getent shadow deploy)" || deny "cannot verify deploy password state"
+    ' || deny "$name must have a unique UID"
+    group="$(helper /usr/bin/getent group "$gid")" || deny "cannot resolve $name primary group"
+    [[ "${group%%:*}" == "$name" && "$(helper /usr/bin/id -G "$name")" == "$gid" ]] \
+        || deny "$name must belong only to its own primary group"
+    shadow="$(helper /usr/bin/getent shadow "$name")" || deny "cannot verify $name password state"
     IFS=: read -r account password _ <<<"$shadow"
-    [[ "$account" == deploy && "$password" == '*' ]] || deny "deploy password field must be '*'"
+    [[ "$account" == "$name" && "$password" == '*' ]] || deny "$name password field must be '*'"
+    if [[ "$name" == opgate-build ]]; then
+        [[ -z "${group##*:}" ]] || deny "opgate-build group must have no supplementary members"
+        helper /usr/bin/getent passwd | /usr/bin/awk -F: -v gid="$gid" '
+            $4 == gid && $1 != "opgate-build" { exit 1 }
+        ' || deny "opgate-build group must be dedicated to the builder"
+    fi
 }
 
 # Current "mode user group" of a path, or "mode" alone in test mode.
@@ -160,9 +166,9 @@ ensure_user() { # user home shell [password-field]
             else
                 [[ "$cur" == "$shell" ]] || deny "existing user $u has shell $cur, expected $shell"
         fi
-        if [[ "$u" == deploy ]]; then
-            [[ "$passwd" == x ]] || deny "deploy must use a shadow password field"
-            verify_deploy_account "$uid" "$gid"
+        if [[ "$u" == deploy || "$u" == opgate-build ]]; then
+            [[ "$passwd" == x ]] || deny "$u must use a shadow password field"
+            verify_restricted_account "$u" "$uid" "$gid"
         fi
         return 0
     fi
@@ -327,7 +333,20 @@ do_systemd() {
     if [[ -d "$RELOAD_MARKER" ]]; then /usr/bin/rmdir -- "$RELOAD_MARKER"; fi
 }
 
+preflight_builder() {
+    # Only this trusted no-op needs the host's dynamic loader and libraries.
+    build_as_user --unshare-all --clearenv --tmpfs / --ro-bind /usr/bin/true /usr/bin/true \
+        --ro-bind /usr/lib /lib --ro-bind-try /usr/lib64 /lib64 -- /usr/bin/true </dev/null \
+        || die "bubblewrap preflight failed as opgate-build; unprivileged user namespaces must be enabled"
+}
+
 steps() {
+    check_builder_tools
+    ensure_user opgate-build /nonexistent nologin '*'
+    if [[ "$MODE" == apply ]] || helper /usr/bin/getent passwd opgate-build >/dev/null; then
+        preflight_builder
+    fi
+
     ensure_group opgate-clients
     ensure_user opgate /var/lib/opgate nologin
     ensure_user deploy /var/lib/opgate-deploy /bin/sh '*'
@@ -342,7 +361,7 @@ steps() {
     ensure_parent /usr/local/bin
     ensure_parent /etc/systemd/system
     ensure_parent /etc/sudoers.d
-    ensure_dir /var/lib/opgate-build      0700 root root
+    ensure_dir /var/lib/opgate-build      0710 root opgate-build
     ensure_dir /var/lib/opgate-deploy      0750 root deploy
     ensure_dir /var/lib/opgate-deploy/.ssh 0750 root deploy
     ensure_auth_keys

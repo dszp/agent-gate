@@ -9,6 +9,29 @@ helper() {
     "$executable" "$@"
 }
 
+build_as_user() {
+    local setpriv=/usr/bin/setpriv
+    if [[ $TEST -eq 1 ]]; then setpriv="$(command -v setpriv)"; fi
+    /usr/bin/env -i PATH="$PATH" "$setpriv" \
+        --reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs \
+        --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap "$@"
+}
+
+# Both the module check and build use the same mounts and pinned environment.
+build_sandbox() { # toolchain modcache checkout cache tmp output command [args...]
+    local toolchain="$1" modcache="$2" checkout="$3" cache="$4" tmp="$5" output="$6"
+    shift 6
+    build_as_user --unshare-all --die-with-parent --new-session --clearenv --tmpfs / \
+        --ro-bind "$toolchain" /go --ro-bind "$modcache" /modcache --ro-bind "$checkout" /src \
+        --bind "$cache" /cache --bind "$tmp" /build-tmp --bind "$output" /out \
+        --dev-bind /dev/null /dev/null --proc /proc --chdir /src/broker \
+        --setenv HOME /build-tmp --setenv TMPDIR /build-tmp --setenv GOCACHE /cache \
+        --setenv GOTMPDIR /build-tmp --setenv GOPATH /build-tmp --setenv GOMODCACHE /modcache \
+        --setenv GOFLAGS -mod=readonly --setenv GOPROXY off --setenv GOSUMDB off \
+        --setenv GOTOOLCHAIN local --setenv CGO_ENABLED 0 --setenv GOENV off --setenv GOWORK off \
+        --setenv PATH /go/bin -- "$@" </dev/null
+}
+
 # Walk from the trusted root down, before inspecting any deeper component.
 # "optional" permits a missing suffix so the installer can plan new paths.
 # The service's state and log directories may have their service UID at the leaf.
@@ -64,6 +87,15 @@ trusted_path() { # absolute-path dir|file|link|socket [required|optional] [leaf-
 
 check_mode() {
     [[ "$(/usr/bin/stat -c '%a' -- "$1")" == "$2" ]] || deny "$1 must have mode $2"
+}
+
+check_builder_tools() {
+    local tool
+    for tool in /usr/bin/bwrap /usr/bin/setpriv; do
+        [[ -e "$R$tool" || -L "$R$tool" ]] || deny "$tool is required for the opgate builder"
+        trusted_path "$R$tool" file
+        [[ -x "$R$tool" ]] || deny "$tool must be executable"
+    done
 }
 
 check_config_file() { # path [required|optional]
