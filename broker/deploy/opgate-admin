@@ -8,6 +8,7 @@
 #   opgate-admin config opgate|items      new file on stdin; approve the diff, install, reload
 #   opgate-admin restart | reload
 #   opgate-admin enroll-code | enroll-token <account> <set> | enroll-pushover
+#                                         (enroll-token also over --ssh, token on stdin)
 #   opgate-admin ssh-import <group> | ssh-new <group>        (owner as root on a terminal only)
 #
 # Once opgate runs, every verb except status needs a one-time approval on the
@@ -94,6 +95,11 @@ ssh_allowed() { # words...
         1:status|1:restart|1:reload) return 0;;
         2:install) [[ "$2" =~ ^[0-9a-f]{40}$ ]];;
         2:config)  [[ "$2" == opgate || "$2" == items ]];;
+        # The token arrives on stdin; the daemon still requires a page
+        # approval. The SSH filter in ssh_mode admits only lowercase letters,
+        # digits and inner hyphens, so account names with other characters
+        # are not reachable this way.
+        3:enroll-token) valid_name "$2" && [[ "$3" == project || "$3" == sensitive || "$3" == shared ]];;
         *) return 1;;
     esac
 }
@@ -101,9 +107,10 @@ ssh_allowed() { # words...
 ssh_mode() {
     [[ $# -eq 0 ]] || deny "--ssh takes no arguments"
     local cmd="${SSH_ORIGINAL_COMMAND:-}" words
-    # Only lowercase letters, digits and single spaces: no shell metacharacters,
-    # no newlines, nothing a later word-split could reinterpret.
-    [[ -n "$cmd" && ${#cmd} -le 128 && "$cmd" =~ ^[a-z0-9]+( [a-z0-9]+)*$ ]] \
+    # Only lowercase letters, digits, single spaces and inner hyphens (for
+    # enroll-token): no shell metacharacters, no newlines, nothing a later
+    # word-split could reinterpret, and no word that starts like an option.
+    [[ -n "$cmd" && ${#cmd} -le 128 && "$cmd" =~ ^[a-z0-9][a-z0-9-]*( [a-z0-9][a-z0-9-]*)*$ ]] \
         || deny "command not allowed"
     read -r -a words <<<"$cmd"
     ssh_allowed "${words[@]}" || deny "command not allowed: ${words[0]}"
@@ -113,8 +120,9 @@ ssh_mode() {
     else
         trusted_path "$SUDO_PATH" file
     fi
-    # Arguments go to sudo as separate argv. Only config reads stdin.
-    if [[ "${words[0]}" == config ]]; then
+    # Arguments go to sudo as separate argv. Only config and enroll-token
+    # read stdin.
+    if [[ "${words[0]}" == config || "${words[0]}" == enroll-token ]]; then
         exec "$sudo_bin" -n "$SUDO_PATH" "${words[@]}"
     fi
     exec "$sudo_bin" -n "$SUDO_PATH" "${words[@]}" </dev/null
@@ -735,8 +743,22 @@ cmd_enroll_token() {
     if [[ $# -ne 2 ]] || ! valid_name "$1" || ! valid_name "$2"; then
         deny "usage: enroll-token <account> <set> (token on stdin)"
     fi
-    enrol_prepare enroll-token "$1" "$2"
-    pipe_secret enroll-token "$1" "$2" "${ENROL_CREDENTIAL[@]}"
+    if [[ "${SUDO_USER:-}" != deploy ]]; then
+        enrol_prepare enroll-token "$1" "$2"
+        pipe_secret enroll-token "$1" "$2" "${ENROL_CREDENTIAL[@]}"
+        return
+    fi
+    # Over deploy SSH (ssh_allowed checked the arguments): read the token
+    # from stdin before the approval wait, into memory only, then pass it to
+    # the daemon after the owner approves on the page.
+    local tok
+    tok="$("$TIMEOUT" --foreground --signal=KILL "$UPLOAD_SECONDS" /usr/bin/head -c "$((MAX_STDIN + 1))")" \
+        || deny "token upload stalled or failed"
+    (( ${#tok} <= MAX_STDIN )) || deny "input larger than $MAX_STDIN bytes"
+    [[ -n "${tok//[[:space:]]/}" ]] || deny "pipe the token on stdin"
+    daemon_active || die "opgate is not running"
+    request_grant 0 approval-status admin --op enroll-token "$1" "$2"
+    printf '%s\n' "$tok" | admin enroll-token "$1" "$2" "${ENROL_CREDENTIAL[@]}"
 }
 
 cmd_enroll_pushover() {

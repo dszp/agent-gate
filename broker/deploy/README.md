@@ -107,17 +107,18 @@ The `*` shadow password field disables Unix password authentication and allows k
 
 ## Admin path
 
-The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@localhost <command>`. Only the unprivileged `deploy` account can use `opgate-admin --ssh`. The wrapper reads `$SSH_ORIGINAL_COMMAND`, accepts only lowercase letters, digits and single spaces, and allows exactly these commands:
+The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@localhost <command>`. Only the unprivileged `deploy` account can use `opgate-admin --ssh`. The wrapper reads `$SSH_ORIGINAL_COMMAND`, accepts only lowercase letters, digits, hyphens inside a word and single spaces, and allows exactly these commands:
 
 - `status`
 - `install <40-hex commit>`
 - `config opgate` or `config items`, with the new file on stdin
 - `restart`
 - `reload`
+- `enroll-token <account> <set>`, with the token on stdin. `<set>` is `project`, `sensitive` or `shared`. The account name must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` and also pass the SSH character filter, so an account whose name has uppercase letters, dots or underscores, or starts with a hyphen, cannot be enrolled over SSH; enrol it as root on a terminal. `opgate-admin` reads the token before it queues the request, then waits for the page approval as for any other enrolment.
 
 Anything else, including extra words, is refused with exit 2 before anything runs. An allowed command is re-run as `sudo -n /usr/local/sbin/opgate-admin <words…>`, with each word as a separate argument and no shell in between. When `SUDO_USER` is `deploy`, `opgate-admin` applies the same allowlist again.
 
-The enrolment commands (`enroll-code`, `enroll-token <account> <set>`, `enroll-pushover`, `ssh-import <group>`, `ssh-new <group>`) are not available through SSH. They run only as root on a terminal. `ssh-import` reads the private key from stdin and the passphrase from the terminal; it takes no path argument.
+The other enrolment commands (`enroll-code`, `enroll-pushover`, `ssh-import <group>`, `ssh-new <group>`) are not available through SSH. They run only as root on a terminal, as does `enroll-token` when run without SSH. `ssh-import` reads the private key from stdin and the passphrase from the terminal; it takes no path argument.
 
 While opgate runs, commands that change state wait for a one-time approval on the opgate page, with the first passkey enrolment exception described below. `opgate-admin` prints the request ID and polls every 3 seconds within one 10-minute elapsed-time budget that includes the request and each poll. If the daemon is down, `deploy` cannot initiate changes. The owner can confirm `install`, `config` or `restart` with `yes` on a root terminal.
 

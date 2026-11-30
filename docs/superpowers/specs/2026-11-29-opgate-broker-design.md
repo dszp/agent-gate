@@ -242,6 +242,11 @@ Enrolling a token: `opgate enroll-token` reads the token from stdin of a
 process run by root or by `opgate` (via the install script, or `sudo -u opgate
 opgate enroll-token <set> <account>`), never from the owner's user. A token
 pasted into the owner's terminal would be readable by agents.
+(2026-11-30) `enroll-token <account> <set>` is also allowed through the
+deploy SSH forced command, with the token on stdin, for a token the agent
+already holds; it still needs the page approval, which names the account
+and set. Only account names that pass the SSH character filter (lowercase,
+digits, inner hyphens) can be enrolled this way.
 
 Enrolments that write sealed data (`enroll-token`, `ssh-import`, `ssh-new`)
 open the seal themselves; the owner does not unlock first. When an unlock,
@@ -582,7 +587,8 @@ build, never general root access.
   public key. A sudoers line lets `deploy` run `/usr/local/sbin/opgate-admin`
   as root and nothing else. `opgate-admin` is root-owned and accepts only:
   `install <artifact>`, `restart`, `reload`, `status`, `enroll-code`, and the
-  root-only enrollment commands (`enroll-token`, `ssh import`).
+  root-only enrollment commands (`enroll-token`, `ssh import`); since
+  2026-11-30 `enroll-token` is also accepted over SSH (Enrolling a token).
 - **Before opgate runs (bootstrap):** the admin key is in the owner's
   1Password on their Mac. The agent reaches `deploy@localhost` through the
   forwarded 1Password SSH agent, so every connection needs Touch ID on the
