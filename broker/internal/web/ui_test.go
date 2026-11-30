@@ -204,3 +204,25 @@ func TestStateCarriesApproveSettle(t *testing.T) {
 		t.Fatalf("approveSettleMs %d", s.ApproveSettleMs)
 	}
 }
+
+// Prefetching for the selection cannot use up the budget for owner-started
+// actions (revoke, passkey changes), and begin reports the challenge's
+// remaining life in seconds so the page does not trust its own clock.
+func TestOwnerActionsHaveTheirOwnBeginBudget(t *testing.T) {
+	e := newEnv(t)
+	e.withPasskey()
+	second := e.withPasskey()
+	for i := 0; i < beginN; i++ {
+		e.begin(map[string]any{"arm": "1h"})
+	}
+	if w := e.do(http.MethodPost, "/api/begin", map[string]any{"arm": "1h"}); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("prefetch past its budget: %d", w.Code)
+	}
+	var b struct {
+		TTL int `json:"ttl"`
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", map[string]any{"removePasskey": second.id()}), http.StatusOK, &b)
+	if b.TTL < 100 || b.TTL > 120 {
+		t.Fatalf("ttl %d", b.TTL)
+	}
+}

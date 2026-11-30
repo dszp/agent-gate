@@ -32,10 +32,12 @@ type Events struct {
 	// epoch counts Reset and Close calls. A stream admitted under an older
 	// epoch was checked by a page that has since been replaced.
 	epoch uint64
+	seq   uint64
 }
 
 type subscriber struct {
 	node string
+	seq  uint64        // admission order
 	ping chan struct{} // buffered 1: pings that arrive together merge
 	end  chan struct{} // closed by Reset or Close
 }
@@ -95,12 +97,16 @@ func (e *Events) Close() {
 
 func (e *Events) endLocked() {
 	for s := range e.subs {
-		close(s.end)
-		delete(e.subs, s)
-		e.perNode[s.node]--
-		if e.perNode[s.node] <= 0 {
-			delete(e.perNode, s.node)
-		}
+		e.endOneLocked(s)
+	}
+}
+
+func (e *Events) endOneLocked(s *subscriber) {
+	close(s.end)
+	delete(e.subs, s)
+	e.perNode[s.node]--
+	if e.perNode[s.node] <= 0 {
+		delete(e.perNode, s.node)
 	}
 }
 
@@ -118,10 +124,22 @@ func (e *Events) subscribe(r *http.Request) (*subscriber, error) {
 	if epoch, ok := r.Context().Value(epochKey{}).(uint64); e.closed || (ok && epoch != e.epoch) {
 		return nil, errStale
 	}
-	if len(e.subs) >= eventsMax || e.perNode[node] >= eventsPerNode {
+	// A device at its cap gets the new stream and its oldest one ends: a
+	// phone that slept may hold streams nobody reads until a heartbeat
+	// write fails.
+	if e.perNode[node] >= eventsPerNode {
+		var oldest *subscriber
+		for s := range e.subs {
+			if s.node == node && (oldest == nil || s.seq < oldest.seq) {
+				oldest = s
+			}
+		}
+		e.endOneLocked(oldest)
+	} else if len(e.subs) >= eventsMax {
 		return nil, errFull
 	}
-	s := &subscriber{node: node, ping: make(chan struct{}, 1), end: make(chan struct{})}
+	e.seq++
+	s := &subscriber{node: node, seq: e.seq, ping: make(chan struct{}, 1), end: make(chan struct{})}
 	e.subs[s] = struct{}{}
 	e.perNode[node]++
 	return s, nil

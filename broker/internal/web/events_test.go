@@ -117,8 +117,8 @@ func TestEventsCapPerNodeAndTotal(t *testing.T) {
 			t.Fatalf("stream %d: %d", i, code)
 		}
 	}
-	if code := open(goodNode); code != http.StatusTooManyRequests {
-		t.Fatalf("third stream from one node: %d", code)
+	if code := open(goodNode); code != http.StatusOK {
+		t.Fatalf("third stream from one node (replaces its oldest): %d", code)
 	}
 	for _, n := range []string{"n2", "n3", "n4"} {
 		for i := 0; i < eventsPerNode; i++ {
@@ -214,5 +214,32 @@ func TestEventsRefuseStaleEpoch(t *testing.T) {
 	t.Cleanup(current.Close)
 	if resp, _ := e.stream(current); resp.StatusCode != http.StatusOK {
 		t.Fatalf("current epoch refused: %d", resp.StatusCode)
+	}
+}
+
+// A device at its stream cap gets the new stream; its oldest one ends (a
+// sleeping phone's dead streams must not lock the page out of pushes).
+func TestEventsReplaceOldestStreamAtNodeCap(t *testing.T) {
+	e, _, srv := newEventsEnv(t)
+	_, oldest := e.stream(srv)
+	next(t, oldest)
+	for i := 1; i < eventsPerNode; i++ {
+		_, r := e.stream(srv)
+		next(t, r)
+	}
+	resp, r := e.stream(srv)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new stream at the node cap: %d", resp.StatusCode)
+	}
+	next(t, r)
+	ended := make(chan error, 1)
+	go func() { _, err := oldest.ReadString('\n'); ended <- err }()
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Fatal("oldest stream still open")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("oldest stream not ended")
 	}
 }

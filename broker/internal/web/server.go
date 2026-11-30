@@ -281,8 +281,11 @@ type server struct {
 	static  fs.FS
 	mux     *http.ServeMux
 
-	beginRate, regRate, refusedRate limiter
-	decisionMu                      *DecisionLock
+	// beginRate covers the selection the page prefetches; actionRate the
+	// owner-started revoke and passkey changes, so prefetching after a burst
+	// of pushed requests cannot use up their budget.
+	beginRate, actionRate, regRate, refusedRate limiter
+	decisionMu                                  *DecisionLock
 
 	mu   sync.Mutex
 	regs map[string]regEntry // registration challenge -> how it was authorized
@@ -1180,12 +1183,16 @@ func uniq(ids []string, what string) error {
 }
 
 func (s *server) begin(w http.ResponseWriter, r *http.Request) {
-	if !s.beginRate.allow(s.d.Clock.Now()) {
-		apiError(w, http.StatusTooManyRequests, "too many requests; wait a minute")
-		return
-	}
 	var sel selection
 	if !decode(w, r, &sel, true) {
+		return
+	}
+	rate := &s.beginRate
+	if len(sel.Revoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
+		rate = &s.actionRate
+	}
+	if !rate.allow(s.d.Clock.Now()) {
+		apiError(w, http.StatusTooManyRequests, "too many requests; wait a minute")
 		return
 	}
 	p, extra, err := s.build(sel)
@@ -1220,6 +1227,9 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		"summary":   summary,
 		"allow":     allow,
 		"expires":   stamp(stored.Exp),
+		// Seconds the challenge has left, so the page times its renewal
+		// without trusting its own clock against the server's.
+		"ttl": int(stored.Exp.Sub(s.d.Clock.Now()) / time.Second),
 	}
 	if stored.PRFRequested {
 		resp["prfSalt"] = base64.RawURLEncoding.EncodeToString(s.d.PRFSalt)
