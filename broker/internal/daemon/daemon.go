@@ -482,7 +482,33 @@ func prepareDir(path string, gid int, mode os.FileMode) error {
 			return err
 		}
 	}
-	return os.Chmod(path, mode)
+	return ensureMode(path, mode)
+}
+
+// chmod is os.Chmod, replaceable in tests.
+var chmod = os.Chmod
+
+// ensureMode sets path's permission and setgid bits to mode, calling chmod
+// only when they differ. The unit's RestrictSUIDSGID=yes makes any chmod that
+// sets S_ISGID fail with EPERM, so a setgid bit the daemon needs must already
+// be in place: install.sh creates the audit directory as 2750. Outside
+// that sandbox (tests, a manual run) the chmod can still add it.
+func ensureMode(path string, mode os.FileMode) error {
+	const bits = os.ModePerm | os.ModeSetgid
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&bits == mode&bits {
+		return nil
+	}
+	if err := chmod(path, mode&bits); err != nil {
+		if mode&os.ModeSetgid != 0 {
+			return fmt.Errorf("%w (want %v; under systemd the daemon cannot set setgid, rerun install.sh)", err, mode&bits)
+		}
+		return err
+	}
+	return nil
 }
 
 func listenUnix(path string, gid int, mode os.FileMode) (*net.UnixListener, error) {

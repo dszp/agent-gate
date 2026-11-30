@@ -294,3 +294,28 @@ func TestRefusalFloodKeepsDecisions(t *testing.T) {
 		t.Fatalf("decisions.jsonl: %v %v", fi, err)
 	}
 }
+
+// Under the unit's RestrictSUIDSGID=yes a chmod that keeps S_ISGID fails, so
+// Open must not chmod an install.sh-made 2750 directory.
+func TestOpenLeavesCorrectSetgidDirAlone(t *testing.T) {
+	prev := chmod
+	chmod = func(name string, mode os.FileMode) error {
+		if mode&os.ModeSetgid != 0 {
+			return &os.PathError{Op: "chmod", Path: name, Err: os.ErrPermission}
+		}
+		return prev(name, mode)
+	}
+	t.Cleanup(func() { chmod = prev })
+	dir := filepath.Join(t.TempDir(), "log")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o750|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(dir, 1<<20, 2)
+	if err != nil {
+		t.Fatalf("Open on a 2750 dir: %v", err)
+	}
+	l.Close()
+}

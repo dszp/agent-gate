@@ -122,6 +122,9 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// chmod is os.Chmod, replaceable in tests.
+var chmod = os.Chmod
+
 // Log is the audit log: dir/audit.jsonl with every event, and
 // dir/decisions.jsonl with a copy of every decision event (IsDecision). Each
 // file rotates on its own. It is safe for concurrent use.
@@ -153,8 +156,12 @@ func Open(dir string, maxBytes int64, keep int) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(dir, dirMode|info.Mode()&os.ModeSetgid); err != nil {
-		return nil, fmt.Errorf("audit: chmod dir: %w", err)
+	// Skip a chmod that changes nothing: under RestrictSUIDSGID=yes any chmod
+	// that keeps the directory's setgid bit fails with EPERM.
+	if info.Mode().Perm() != dirMode {
+		if err := chmod(dir, dirMode|info.Mode()&os.ModeSetgid); err != nil {
+			return nil, fmt.Errorf("audit: chmod dir: %w", err)
+		}
 	}
 	l := &Log{
 		main:      &stream{dir: dir, base: baseName, maxBytes: maxBytes, keep: keep},
