@@ -696,6 +696,7 @@ type eventView struct {
 	Type     string `json:"type"`
 	Project  string `json:"project,omitempty"`
 	Ref      string `json:"ref,omitempty"`
+	Account  string `json:"account,omitempty"`
 	Item     string `json:"item,omitempty"`
 	Tier     string `json:"tier,omitempty"`
 	Result   string `json:"result,omitempty"`
@@ -807,11 +808,13 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		v.Approved = append(v.Approved, projectView{visible(p), refs})
 	}
 
-	if events, err := s.d.Audit.Tail(activityN); err == nil {
+	// Decisions only: refusals any local agent can cause would otherwise
+	// push them off the list.
+	if events, err := s.d.Audit.TailDecisions(activityN); err == nil {
 		for i := len(events) - 1; i >= 0; i-- {
 			e := events[i]
 			ew := eventView{
-				Time: stamp(e.Time), Type: visible(e.Type), Project: visible(e.Project), Ref: visible(e.Ref),
+				Time: stamp(e.Time), Type: visible(e.Type), Project: visible(e.Project), Ref: visible(e.Ref), Account: visible(e.Account),
 				Item: visible(e.Item), Tier: visible(e.Tier), Result: visible(e.Result), Word: visible(e.Word),
 				Reason: visible(e.Reason), Detail: visible(e.Detail),
 			}

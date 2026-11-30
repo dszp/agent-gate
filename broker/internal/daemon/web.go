@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -173,7 +174,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if err := b.store.RevokeApprovals(p.Approvals); err != nil {
 			return nil, err
 		}
-		b.log(audit.Event{Type: "revoke", Passkey: pk.ID, Result: "ok"})
+		for _, a := range p.Approvals {
+			b.log(audit.Event{Type: "revoke", Passkey: pk.ID, Project: a.Project, Ref: a.Ref, Account: a.Account, Result: "ok"})
+		}
 		return nil, nil
 	case "admin":
 		if id, ok := strings.CutPrefix(p.Admin, "remove-passkey "); ok {
@@ -407,7 +410,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			return err
 		}
 		b.cancelOpenIfChanged()
-		b.log(audit.Event{Type: "unlock", Passkey: pk.ID, Result: "ok"})
+		b.logUnlock(*p.Unlock, pk.ID)
 	}
 	if failed {
 		if p.Unlock != nil {
@@ -422,14 +425,36 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	for _, id := range p.Once {
 		b.answer(id, "", true)
 	}
-	if len(plan.ids) > 0 {
-		b.log(audit.Event{Type: "approve", Passkey: pk.ID, Result: "ok"})
+	for _, a := range p.Approvals {
+		b.log(audit.Event{Type: "approve", Passkey: pk.ID, Project: a.Project, Ref: a.Ref, Account: a.Account, Result: "ok"})
+	}
+	for _, id := range p.Once {
+		row := plan.rows[id]
+		e := audit.Event{Type: "approve", Passkey: pk.ID, Project: row.Project, Ref: row.Ref, Account: row.Account, Result: "ok", Detail: "once " + id}
+		if row.Ref == "" {
+			e.Item = row.Action
+		}
+		b.log(e)
 	}
 	if plan.needKey {
 		b.scheduleDisplay(true)
 	}
 	b.wake()
 	return nil
+}
+
+// logUnlock writes one event per unlocked tier or item, with its duration.
+func (b *broker) logUnlock(u grants.Unlock, passkey string) {
+	if u.Arm > 0 {
+		b.log(audit.Event{Type: "unlock", Passkey: passkey, Tier: "arm", Duration: u.Arm, Result: "ok"})
+	}
+	if u.Open > 0 {
+		sets := slices.Sorted(slices.Values(u.OpenSets))
+		b.log(audit.Event{Type: "unlock", Passkey: passkey, Tier: "open", Duration: u.Open, Detail: "sets " + strings.Join(sets, ","), Result: "ok"})
+	}
+	for _, name := range slices.Sorted(maps.Keys(u.Items)) {
+		b.log(audit.Event{Type: "unlock", Passkey: passkey, Item: name, Duration: u.Items[name], Result: "ok"})
+	}
 }
 
 func (b *broker) removePasskey(pk store.Passkey, id string) error {

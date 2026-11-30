@@ -292,7 +292,7 @@ func (b *broker) requestAdmin(p approve.Payload) AdminResponse {
 	b.admin[id] = a
 	b.notify(row, false)
 	b.wake()
-	b.log(audit.Event{Type: "admin-request", Result: "pending", Detail: what + " " + id})
+	b.log(audit.Event{Type: "admin-request", Result: "pending", Detail: adminDetail(p, id)})
 	return AdminResponse{Out: id + " " + tok + "\n"}
 }
 
@@ -343,8 +343,21 @@ func (b *broker) approveAdmin(p approve.Payload, pk string) error {
 		return err
 	}
 	a.status = store.AdminApproved
-	b.log(audit.Event{Type: "approve", Passkey: pk, Result: "ok", Detail: p.Action + " " + id})
+	b.log(audit.Event{Type: "approve", Passkey: pk, Result: "ok", Detail: adminDetail(a.payload, id)})
 	return nil
+}
+
+// adminDetail names what an admin approval covers: the commit and binary
+// SHA-256 of an install, the file and new SHA-256 of a config change, or the
+// operation.
+func adminDetail(p approve.Payload, id string) string {
+	switch {
+	case p.Install != nil:
+		return "install commit " + p.Install.Commit + " sha256 " + p.Install.SHA256 + " request " + id
+	case p.Config != nil:
+		return "config " + p.Config.File + " sha256 " + p.Config.NewSHA256 + " request " + id
+	}
+	return p.Action + " " + p.Admin + " request " + id
 }
 
 func enrollmentTarget(op string, args []string) (string, bool) {
@@ -398,7 +411,7 @@ func (b *broker) redeemAdmin(id, tok, target string, consume bool) AdminResponse
 	if err != nil {
 		return adminError(70, "could not durably consume approval")
 	}
-	b.log(audit.Event{Type: "admin-consume", Result: "ok", Detail: a.payload.Action + " " + id})
+	b.log(audit.Event{Type: "admin-consume", Result: "ok", Detail: adminDetail(a.payload, id)})
 	return AdminResponse{}
 }
 

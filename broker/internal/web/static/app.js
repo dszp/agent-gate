@@ -256,7 +256,7 @@ function renderActivity() {
   }
   const ul = el('ul', { class: 'events' });
   for (const e of S.activity) {
-    const parts = [e.type, e.result || e.word, e.project, e.ref || e.item || e.tier, e.duration, e.reason, e.detail].filter(Boolean);
+    const parts = [e.type, e.result || e.word, e.project, e.account, e.ref || e.item || e.tier, e.duration, e.reason, e.detail].filter(Boolean);
     ul.append(el('li', {}, el('span', { class: 'meta' }, when(e.time) + '  '), parts.join(' · ')));
   }
   b.append(ul);
