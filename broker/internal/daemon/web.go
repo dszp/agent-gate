@@ -40,7 +40,8 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
 			Apply: b.apply, Deny: b.deny, AddPasskey: b.addPasskey, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
-			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what, nil) },
+			Events: b.events,
+			Lock:   func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what, nil) },
 		})
 	}
 	if len(pages) == 0 {

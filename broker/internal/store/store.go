@@ -142,6 +142,9 @@ type Store struct {
 	dir           string
 	syncDirectory func(*os.File) error
 
+	// onChange runs after every committed write; see SetOnChange.
+	onChange func()
+
 	mu        sync.Mutex
 	approvals []Approval
 	passkeys  []Passkey
@@ -227,6 +230,11 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 
+// SetOnChange registers f to run after every committed write, usually
+// with a store lock held: f must not block or call back into the store.
+// Call it before the store is shared.
+func (s *Store) SetOnChange(f func()) { s.onChange = f }
+
 func (s *Store) load(name string, into any) error {
 	b, err := os.ReadFile(filepath.Join(s.dir, name))
 	if errors.Is(err, os.ErrNotExist) {
@@ -284,6 +292,10 @@ func (s *Store) writeSnapshot(name string, v any, publish func()) (err error) {
 	}
 	if publish != nil {
 		publish()
+	}
+	// The new file is in place; readers wait for the caller's lock.
+	if s.onChange != nil {
+		s.onChange()
 	}
 	if syncErr := s.syncDirectory(d); syncErr != nil {
 		if publish != nil {

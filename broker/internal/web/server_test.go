@@ -169,6 +169,12 @@ func testItems() *config.Items {
 
 func newEnv(t *testing.T, extraNodes ...string) *env {
 	t.Helper()
+	return newEnvWith(t, nil, extraNodes...)
+}
+
+// newEnvWith is newEnv with mod applied to the page's Deps before New.
+func newEnvWith(t *testing.T, mod func(*Deps), extraNodes ...string) *env {
+	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +196,7 @@ func newEnv(t *testing.T, extraNodes ...string) *env {
 		Tiers:        map[string]config.Tier{"arm": {Default: 10 * time.Hour, Max: 24 * time.Hour}, "open": {Default: 2 * time.Hour, Max: 12 * time.Hour}},
 		ReasonMax:    300,
 	}
-	e.h = New(Deps{
+	d := Deps{
 		Config: cfg, Items: testItems(), Store: st, Grants: e.gr, Audit: au,
 		Challenges: approve.NewChallenges(clk), Verifier: v, PRFSalt: e.salt, Clock: clk,
 		WhoIs: func(string) (string, error) { return e.node, e.whoErr },
@@ -214,7 +220,11 @@ func newEnv(t *testing.T, extraNodes ...string) *env {
 			}
 			return false
 		},
-	})
+	}
+	if mod != nil {
+		mod(&d)
+	}
+	e.h = New(d)
 	return e
 }
 

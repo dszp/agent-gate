@@ -137,6 +137,10 @@ type Deps struct {
 	// DecisionMu serializes decisions across every origin's page (Ruling S).
 	// Nil gives this page its own.
 	DecisionMu *DecisionLock
+	// Events carries change pings to open pages (/api/events). The daemon
+	// shares one across pages and calls Notify on every state change. Nil
+	// gives this page its own, which nothing notifies.
+	Events *Events
 }
 
 // RefVerificationError reports deferred references that kept an approval
@@ -298,6 +302,9 @@ func New(d Deps) http.Handler {
 	if s.decisionMu == nil {
 		s.decisionMu = &DecisionLock{}
 	}
+	if s.d.Events == nil {
+		s.d.Events = NewEvents()
+	}
 	for _, n := range d.Config.AllowedNodes {
 		if n != "" {
 			s.allowed[n] = true
@@ -309,6 +316,7 @@ func New(d Deps) http.Handler {
 		s.mux.HandleFunc("GET /"+f, s.asset(f))
 	}
 	s.mux.HandleFunc("GET /api/state", s.state)
+	s.mux.HandleFunc("GET /api/events", s.events)
 	s.mux.HandleFunc("POST /api/begin", s.begin)
 	s.mux.HandleFunc("POST /api/finish", s.finish)
 	s.mux.HandleFunc("POST /api/deny", s.deny)
@@ -362,7 +370,15 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 	}
-	s.mux.ServeHTTP(w, r)
+	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), nodeKey{}, node)))
+}
+
+type nodeKey struct{}
+
+// nodeOf is the allowed tailnet node the gate identified for r.
+func nodeOf(r *http.Request) string {
+	node, _ := r.Context().Value(nodeKey{}).(string)
+	return node
 }
 
 func (s *server) refuse(w http.ResponseWriter, r *http.Request, detail string) {

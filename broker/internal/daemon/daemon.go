@@ -63,6 +63,7 @@ type broker struct {
 	budgetReservations map[budgetReservation]int
 	webMu              sync.RWMutex
 	decisionMu         web.DecisionLock // shared by every origin's page
+	events             *web.Events      // change pings to open pages, shared by every origin's page
 	ctx                context.Context
 	mu                 sync.Mutex
 	cfg                *config.Config
@@ -157,6 +158,8 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
 	b.writeRoutes = b.names.Routes
 	b.missing = map[string]time.Time{}
+	b.events = web.NewEvents()
+	st.SetOnChange(b.events.Notify)
 	if sweepDeferred {
 		b.log(audit.Event{Type: "wrap-sweep-deferred", Result: "deferred", Detail: "a registered PRF wrap is unproven; orphaned wraps kept"})
 	}
@@ -191,6 +194,7 @@ func validateOpBin(path string) error {
 }
 
 func (b *broker) wake() {
+	b.events.Notify()
 	select {
 	case b.changed <- struct{}{}:
 	default:
@@ -442,6 +446,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		if admin != nil {
 			admin.Close()
 		}
+		b.events.Close()
 		httpServer.Close()
 		b.webMu.Lock()
 		defer b.webMu.Unlock()
@@ -604,6 +609,9 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	b.clearOnce()
 	b.cfg, b.items, b.page = cfg, items, h
+	// Open streams were admitted by the old page; pages reconnect and are
+	// checked against the new allowed_nodes.
+	b.events.Reset()
 	b.cancelOpenIfChanged()
 	b.lockIdle()
 	b.log(audit.Event{Type: "config-reload", Result: "ok"})
@@ -651,6 +659,20 @@ func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {
 	arrived := time.Now()
 	if !b.rlockWebBy(arrived.Add(web.AdmissionMax)) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if r.URL.Path == "/api/events" {
+		// An event stream stays open for as long as the page does. Holding
+		// webMu for it would stall every reload behind open pages, so the
+		// stream runs on the page that admitted it and a reload ends it
+		// (Events.Reset).
+		page := b.page
+		b.webMu.RUnlock()
+		if b.ctx.Err() != nil {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		page.ServeHTTP(w, r)
 		return
 	}
 	defer b.webMu.RUnlock()
