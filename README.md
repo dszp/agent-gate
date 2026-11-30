@@ -1,5 +1,7 @@
 # agent-gate
 
+New here? Start with [docs/how-it-works.md](docs/how-it-works.md).
+
 ## What it is
 
 agent-gate is a set of shell commands that let an AI agent use SSH keys, 1Password, and other secrets without ever holding them itself. The owner unlocks a gate by typing a passphrase for a limited time; while it's unlocked, the agent can use the secret through a small set of wrapper commands, and once it expires (or the owner locks it early) the agent has nothing again. See [`docs/security-model.md`](docs/security-model.md) for what this does and doesn't protect against.

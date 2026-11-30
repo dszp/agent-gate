@@ -1,0 +1,216 @@
+# How opgate works
+
+opgate lets an AI coding agent use 1Password secrets and SSH keys without ever holding a token or a private key. The agent asks opgate for one thing at a time, and you approve on a web page with a passkey.
+
+The screenshots on this page come from the real approval page running against made-up data. Every account, vault, item, project and ID in them is fictional.
+
+## What opgate does
+
+opgate is a small daemon that runs on the same host as your agents, under its own Unix user, `opgate`. It holds the 1Password service-account tokens and the SSH private keys. No file that your agents' Unix user can read contains them.
+
+An agent never gets a token or a key. Through the `opgate` command (or `1p` and `gate-ssh`, which forward to it), it asks for exactly one of these:
+
+- one secret value, such as `op://<vault-id>/<item-id>/password`
+- one SSH signature, to log in to a host with a key that stays inside opgate
+- one allowed 1Password operation, such as listing or creating an item
+
+opgate answers only within what you have approved. You approve on a page that opgate serves on its own tailnet name, for example `https://opgate.example.ts.net`, and only to the devices you list. Each approval is one passkey assertion that covers exactly what the page showed you. Locking never needs a passkey, and restarting opgate locks everything.
+
+### Vault sets
+
+Each 1Password account that opgate serves has up to three sets of vaults. Each set has its own service account, so 1Password itself keeps the sets apart.
+
+| Set | Example vault | Holds |
+|---|---|---|
+| `shared` | `Agents-Shared` | The vaults your agents already use. |
+| `project` | `Agents-Projects` | Secrets that approved projects read on every run. |
+| `sensitive` | `Agents-Sensitive` | High-value items: SSH keys, infrastructure API tokens, vault passwords. Open access never reaches this set. |
+
+### What you can unlock, and for how long
+
+| Unlock | Serves | Default / maximum |
+|---|---|---|
+| **Daily arm** | Project refs you have already approved, read-only, from the `shared` and `project` sets. | 10h / 24h |
+| **Open access** | Reads and writes in the `shared` set, the `project` set or both, for any agent, without a project. | 2h / 12h |
+| **Sensitive items** | One named item each, such as an Ansible vault password, and only for the projects that item lists. A preset unlocks several at once. | Set per item |
+| **SSH groups** | One SSH key per group. opgate signs logins while the group is unlocked. | Set per group |
+
+An item can also be limited to a number of uses, or need an approval for every use.
+
+### Projects
+
+A project is a directory with a manifest, `.agents/vault.json`, that lists the refs the project needs:
+
+```json
+{ "secrets": ["op://demovaultprojects000000001/demoitemstagingdb000000001/password"] }
+```
+
+Refs in a manifest use 1Password IDs, so a committed manifest names no account, vault or item. The first time a project asks for a ref, opgate refuses and queues a request for you. You approve each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, without asking again.
+
+Every agent on the host runs as the same Unix user, so any agent can claim to be any project. Approve a ref for a project only if you would let every agent on the host read it while the daily arm is on.
+
+## The pieces
+
+```mermaid
+flowchart LR
+  subgraph host["Agent host"]
+    agent["AI agent<br/>runs as your Unix user"]
+    client["opgate, 1p or gate-ssh<br/>client commands"]
+    sock[("Unix sockets in /run/opgate<br/>opgate-clients group only")]
+    daemon["opgate daemon<br/>runs as user opgate"]
+    sealed[("Sealed tokens and SSH keys<br/>/var/lib/opgate")]
+    log[("Audit log<br/>/var/log/opgate")]
+  end
+  op["1Password<br/>one service account per vault set"]
+  push["Pushover<br/>optional"]
+  device["Your phone or desktop<br/>with a passkey"]
+  page["Approval page<br/>opgate's own tailnet node"]
+
+  agent --> client --> sock --> daemon
+  daemon --> sealed
+  daemon --> log
+  daemon -- "reads and writes" --> op
+  daemon -- "new request" --> push -- "notification" --> device
+  device -- "HTTPS over the tailnet<br/>listed devices only" --> page
+  page --- daemon
+```
+
+Two layers decide which devices can open the page: your tailnet policy, and the `allowed_nodes` list in opgate's configuration. Set the tailnet policy so the agents' host can't reach the page at all. Even a device that can open the page needs a registered passkey to approve anything.
+
+## One request, start to finish
+
+This is the path of a project ref the first time an agent asks for it.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Agent
+  participant C as opgate client
+  participant D as opgate daemon
+  participant N as Pushover
+  participant O as You, on the page
+  participant P as 1Password
+
+  A->>C: opgate read op://vault-id/item-id/password
+  C->>D: request with the project and OPGATE_REASON
+  D->>D: ref is in the manifest but not approved, so queue it
+  D-->>C: not_approved with a request ID
+  C-->>A: opgate: not_approved: queued as request ID
+  D->>N: new request, linking to /r/request-id
+  N->>O: notification
+  O->>D: open the page
+  D-->>O: pending request, pre-ticked
+  O->>D: begin an approval for the ticked selection
+  D-->>O: challenge and summary for the sticky bar
+  O->>O: review the summary, press Approve, confirm the passkey
+  O->>D: passkey assertion
+  D->>D: verify the assertion, record the approval and any unlock
+  A->>C: you say it is approved, so the agent runs the command again
+  C->>D: same request
+  D->>P: read with the project set's service account
+  P-->>D: secret value
+  D-->>C: secret value
+  C-->>A: value on stdout
+```
+
+The passkey signs a challenge for the exact payload opgate built when the page asked for it. opgate then carries out that stored payload, never anything sent with the signature.
+
+## Walkthrough: approving a request
+
+The example below follows an agent working in `/home/alex/projects/webshop`. Its manifest lists two refs, `staging-db / password` and `smtp-relay / credential`, in the `Agents-Projects` vault of the `example-org` account. Nothing is approved yet, and the daily arm is off.
+
+### 1. The agent asks and is refused
+
+The agent sets a one-line reason and asks for the secret:
+
+```console
+$ OPGATE_REASON="run the staging migration: needs the staging database password" \
+    opgate read 'op://demovaultprojects000000001/demoitemstagingdb000000001/password'
+opgate: not_approved: queued as request Qd7mWx2PbR9kTn4sLh8vZa; approve on the opgate page
+$ echo $?
+77
+```
+
+Nothing waits by default: the command fails at once, and the request stays queued for you. The agent tells you the request ID and what the secret is for, then carries on with other work. If you're in the session and say you'll approve now, the agent can add `--wait 3m` to hold the request open until you decide.
+
+If Pushover is enrolled, opgate sends a notification that links straight to the request, at `https://opgate.example.ts.net/r/<request-id>`. If the page is already open in a background tab with **Notify me** turned on, the browser shows a notification too.
+
+### 2. Review the pending requests
+
+Open the page. Each pending request shows the project, the readable name of the ref, the raw ID-only ref and the agent's reason. Every pending request is already ticked. Untick any you don't want, one at a time or with **Untick all**.
+
+![The opgate page on a desktop browser. Status says everything is locked. Two pending requests from /home/alex/projects/webshop are ticked: smtp-relay / credential and staging-db / password in Agents-Projects, each with the agent's reason. The Unlock section starts below them, and a sticky bar at the bottom reads "2 items to approve" with Deny selected (2) and Approve (2) buttons.](images/how-it-works/desktop-pending.png)
+
+On a phone the same page stacks into one column, with the sticky bar at the bottom of the screen:
+
+![The opgate page at phone width. Three ticked pending requests from /home/alex/projects/webshop are listed one under another, and the sticky bar at the bottom shows "3 items to approve", Deny selected (3) and Approve (3).](images/how-it-works/phone-pending.png)
+
+### 3. Choose any unlocks
+
+An approved project ref is served only while the daily arm is on. If the arm is off, tick **Daily arm** in the Unlock section and pick a duration. Unlocks are never ticked for you.
+
+![The Unlock section. Daily arm is ticked with 10h selected. Below it are Open access with Shared, Project and Both scopes, the sensitive items "Ansible vault password" and "Deploy SSH key", and an "Ops" preset, each unticked with duration chips.](images/how-it-works/desktop-unlock.png)
+
+The other rows work the same way:
+
+- **Open access** lets any agent read and write in the chosen set, without a project. Choose **Shared**, **Project** or **Both**.
+- **Sensitive items** unlock one item each, for the projects that item lists.
+- **Presets** unlock a group of sensitive items together.
+
+### 4. Check the summary bar, then approve
+
+The sticky bar shows what the passkey will sign. opgate builds this summary from the exact payload, so it is the authority, not the cards above it. Open it to see each line.
+
+![The sticky bar expanded. Under "Unlock" it lists "Daily arm for 10h". Under "Approve" it lists the two webshop refs, each with account example-org, the vault, item and field names, and the raw op:// ref. The Approve (3) button is enabled.](images/how-it-works/desktop-summary-bar.png)
+
+Press **Approve**, or press Return when no field, button or link has focus. Your browser or operating system then shows its passkey prompt for `opgate.example.ts.net`, for example Face ID, Touch ID or a password manager. Confirm it. One passkey assertion approves everything in the summary.
+
+The screenshots can't show the passkey prompt, because it belongs to the browser and the operating system rather than to the page.
+
+If a new request arrives while the page is open, opgate holds **Approve** and Return off for a short wait, 2 seconds by default. The bar opens, marks the new lines **New** and shows "New request added — review before approving.", so a request that arrived a moment ago can't be approved by a keypress you meant for something else. Loading the page and your own ticks never start this wait.
+
+![The sticky bar during the wait. A third request, payment-sandbox / credential, is marked NEW. The bar says "New request added — review before approving." and the Approve (3) button is greyed out.](images/how-it-works/desktop-new-request-settle.png)
+
+To refuse instead, leave the requests ticked and press **Deny selected**. The browser asks you to confirm, for example "Deny 2 requests from /home/alex/projects/webshop?". Denying needs no passkey. A waiting agent gets `denied` at once, and the same ref can't be requested again for 5 minutes.
+
+### 5. See what is now served
+
+After the approval, Status shows the daily arm and when it ends. Each unlock has its own **Lock** button, and **Lock all** locks everything.
+
+![The Status section showing "Daily arm, until 01:00 AM (10h 0m left)" with a Lock button, and a Lock all button below.](images/how-it-works/desktop-status-armed.png)
+
+Approved refs lists every approval by project. Each ref has one status line: "Served now" with what serves it and until when, or "Not served" with what is missing, such as "Daily arm off".
+
+![The Approved refs section. /home/alex/projects/infra has monitoring-api / credential in Agents-Shared, and /home/alex/projects/webshop has smtp-relay / credential and staging-db / password in Agents-Projects. Each ref shows "Served now · Daily arm until 01:00" and a Revoke button.](images/how-it-works/desktop-approved-refs.png)
+
+**Revoke** removes a single approval. Revoking needs a passkey, like any other approval.
+
+### 6. The agent runs the command again
+
+Once you tell the agent the request is approved, it runs the same command again and gets the value on stdout:
+
+```console
+$ OPGATE_REASON="run the staging migration: needs the staging database password" \
+    opgate read 'op://demovaultprojects000000001/demoitemstagingdb000000001/password'
+<the secret value>
+```
+
+From now on, this project gets this ref whenever the daily arm is on, with no new request. opgate records the approval and every value it serves in `/var/log/opgate/`. The page's Activity section lists the decisions from the last 3 days.
+
+## What you set up
+
+You set opgate up once per host, as root, from a login that does not come from your own account. [`broker/deploy/README.md`](../broker/deploy/README.md) has the steps in order:
+
+1. In each 1Password account, create the vaults and one service account per vault set.
+2. Install opgate, which creates the `opgate` user, its systemd units and the admin tools.
+3. Start opgate so it joins your tailnet, restrict the page to your approval devices, and register the first passkey.
+4. Enrol the service-account tokens. opgate keeps them in its sealed store, and each enrolment needs a page approval.
+5. Add sensitive items, SSH groups and presets.
+6. Optionally, enrol a Pushover application for notifications.
+7. Turn on `require_prf`, so the sealed store opens only with a passkey.
+8. Connect your own account: log in again so you're in the `opgate-clients` group, and point SSH at any SSH groups you use.
+9. Set up projects: the agent writes each project's `.agents/vault.json` manifest, and you approve its refs once.
+
+After that, give your agents [`broker/skill/opgate.md`](../broker/skill/opgate.md). It tells them how to write ID-only refs, when to give a reason, when to wait for an approval and what each failure word means.
+
+Before you point opgate at an agent you don't fully trust, read [`docs/security-model.md`](security-model.md). It covers what opgate protects, what it needs from the host, and what it can't stop.
