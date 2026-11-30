@@ -922,7 +922,10 @@ function connectEvents() {
   };
 }
 
-const canPull = () => window.scrollY === 0 && !typingFocus() && !passkeyOperations && !activeRefresh;
+// Pull to refresh for the Home Screen app only: standalone mode has no
+// browser pull-to-refresh, and in a browser tab the native one must win.
+const standalone = navigator.standalone === true || window.matchMedia?.('(display-mode: standalone)').matches;
+const canPull = () => standalone && window.scrollY === 0 && !typingFocus() && !passkeyOperations && !activeRefresh;
 const pullHint = $('pull-hint');
 let pullStart = null;
 function showPullHint(on) {
