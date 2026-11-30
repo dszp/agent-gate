@@ -856,6 +856,10 @@ storage = "sealed"
 	}
 	defer f.b.closeSSH()
 	f.b.mu.Lock()
+	// An open seal is used as it is, so the stub redemption suffices.
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		t.Fatal(err)
+	}
 	enrolled := f.b.enroll(AdminRequest{Op: "ssh-new", Args: []string{"example"}}, func() AdminResponse { return AdminResponse{} })
 	f.b.mu.Unlock()
 	if enrolled.Code != 0 {

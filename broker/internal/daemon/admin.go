@@ -353,21 +353,36 @@ func (b *broker) approveAdmin(p approve.Payload, pk string, prf []byte) error {
 	if !bytes.Equal(approve.Canonical(signed), approve.Canonical(a.payload)) {
 		return errors.New("admin approval payload changed")
 	}
+	// An enrolment that writes sealed data keeps the approval's PRF output
+	// only in PRF-only mode, the one mode where enrollmentKey reads it. The
+	// output is unauthenticated: only the wrap unwrap trusts it.
+	var keep []byte
+	issue := ""
+	if a.payload.Action == "admin" && approve.AdminNeedsSeal(a.payload.Admin) {
+		switch {
+		case !b.seal.RequirePRFEnabled():
+			issue = "PRF-only mode started after the approval, so it holds no PRF output"
+		case len(prf) == 0:
+			issue = "the approval carried no PRF output (this passkey or browser did not return one)"
+		case b.seal.CheckPRFWrap(pk, prf) != nil:
+			issue = "the approving passkey's PRF output does not open a seal wrap (it has none yet, or it is stale)"
+		default:
+			keep = prf
+		}
+		if keep == nil && b.seal.RequirePRFEnabled() && !b.seal.Unlocked() {
+			// Nothing else could open the seal right now: refuse here, so
+			// the owner sees why on the page and can use another passkey.
+			// The request stays pending.
+			return errors.New("this enrolment needs the seal, and " + issue + "; approve it with a passkey that has a PRF wrap")
+		}
+	}
 	if err := b.store.ResolvePending([]string{id}, nil, 0); err != nil {
 		return err
 	}
 	a.status = store.AdminApproved
-	if a.payload.Action == "admin" && approve.AdminNeedsSeal(a.payload.Admin) {
-		// Checked now, used only if the seal is closed when the enrolment
-		// runs. The output is unauthenticated: only the wrap unwrap trusts it.
-		switch {
-		case len(prf) == 0:
-			a.prfIssue = "the approval carried no PRF output (this passkey or browser did not return one)"
-		case b.seal.CheckPRFWrap(pk, prf) != nil:
-			a.prfIssue = "the approving passkey's PRF output does not open a seal wrap (it has none yet, or it is stale)"
-		default:
-			a.prf, a.prfPasskey = bytes.Clone(prf), pk
-		}
+	a.prfIssue = issue
+	if keep != nil {
+		a.prf, a.prfPasskey = bytes.Clone(keep), pk
 	}
 	b.log(audit.Event{Type: "approve", Passkey: pk, Result: "ok", Detail: adminDetail(a.payload, id)})
 	return nil
@@ -580,27 +595,33 @@ func (b *broker) validateCandidate(kind string, data []byte) (bool, error) {
 // creates no unlock, grant or window; the caller's deferred lockIdle closes
 // it again because nothing holds it. Every such opening is audited.
 //
-// In PRF-only mode the request credential is checked (not consumed) first,
-// so a wrong token cannot use another request's PRF output and a failure
-// here keeps the approval redeemable. The caller's redeem consumes it.
+// The request credential is checked (not consumed) before the seal opens,
+// so a wrong token neither opens it nor is audited as opening it, cannot use
+// another request's PRF output, and a failure here keeps the approval
+// redeemable. The caller's redeem consumes it.
 func (b *broker) enrollmentKey(req AdminRequest) error {
 	if b.seal.Unlocked() {
 		return nil
 	}
 	target := strings.Join(append([]string{req.Op}, req.Args...), " ")
+	if r := b.redeemAdmin(req.RequestID, req.Token, target, false); r.Code != 0 {
+		b.log(audit.Event{Type: "admin-refused", Result: "refused", Word: "denied", Detail: req.Op})
+		return enrollmentRefused{r}
+	}
+	a := b.admin[req.RequestID]
+	if a.payload.Action != "admin" || a.payload.Admin != target {
+		return enrollmentRefused{adminError(78, "enrollment target does not match the approval")}
+	}
 	passkey := ""
 	if !b.seal.RequirePRFEnabled() {
 		if err := b.seal.Unlock(nil, ""); err != nil {
 			return err
 		}
 	} else {
-		if r := b.redeemAdmin(req.RequestID, req.Token, target, false); r.Code != 0 {
-			b.log(audit.Event{Type: "admin-refused", Result: "refused", Word: "denied", Detail: req.Op})
-			return enrollmentRefused{r}
-		}
-		a := b.admin[req.RequestID]
-		if a.payload.Action != "admin" || a.payload.Admin != target {
-			return enrollmentRefused{adminError(78, "enrollment target does not match the approval")}
+		if len(a.prf) > 0 && !slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool { return pk.ID == a.prfPasskey }) {
+			// The approving passkey was removed since: its output no longer counts.
+			clear(a.prf)
+			a.prf, a.prfIssue = nil, "the approving passkey was removed after the approval"
 		}
 		if len(a.prf) == 0 {
 			issue := a.prfIssue

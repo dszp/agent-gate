@@ -258,9 +258,14 @@ PRF on such an approval (the begin response carries the salt), and the
 broker keeps that output in memory, attached to the approved request, until
 the request is consumed, cancelled or expires; a restart drops it. Opening
 the seal this way creates no unlock, grant or window, and is audited as
-`seal` `open-for <operation> <arguments>`. In PRF-only mode an approval that
-carried no PRF output, or one that does not open the approving passkey's
-wrap, fails the enrolment with that cause and writes nothing. When no
+`seal` `open-for <operation> <arguments>`, only after the request
+credential checks out. The output is kept only in PRF-only mode, and is
+dropped if the approving passkey is removed before the enrolment runs. In
+PRF-only mode with the seal closed, an approval that carries no PRF output,
+or one that does not open the approving passkey's wrap, is refused on the
+page with that cause and the request stays pending. If the seal was open at
+approval and has closed since, the enrolment fails with the cause and
+writes nothing. When no
 registered passkey has a PRF wrap and the seal is closed, the request is
 refused before it is queued. `enroll-pushover` writes under the permanent
 machine key and never needs the seal.
