@@ -301,17 +301,11 @@ done
 via_opgate() { # <verb> <args...> -> exec the opgate client; -p <profile> becomes --account
     [[ -x "$GATE_OPGATE_CLIENT" ]] \
         || die "1p: opgate is running, but its client is not installed at $GATE_OPGATE_CLIENT."
-    local verb="$1" a; shift
+    local verb="$1"; shift
     if [[ -n "$FORCE" ]]; then
-        # Go's flag parser accepts -account and --account, with or without =,
-        # and the last one wins; refuse a second selector instead of guessing.
-        for a in "$@"; do
-            case "$a" in -account|--account|-account=*|--account=*)
-                die "1p: use either -p <profile> or --account <name>, not both.";;
-            esac
-        done
         # Flags go straight after the verb: the client stops parsing flags at
         # the first positional argument (for item/document, the subcommand).
+        # The client itself refuses a second --account before that point.
         OPGATE_SOCKET="$GATE_OPGATE_SOCK" exec "$GATE_OPGATE_CLIENT" "$verb" --account "$FORCE" "$@"
     fi
     OPGATE_SOCKET="$GATE_OPGATE_SOCK" exec "$GATE_OPGATE_CLIENT" "$verb" "$@"

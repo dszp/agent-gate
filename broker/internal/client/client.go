@@ -142,7 +142,16 @@ func (s *session) flagSet(name string, o *opts) *flag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.DurationVar(&o.wait, "wait", 0, "")
 	fs.BoolVar(&o.once, "once", false, "")
-	fs.StringVar(&o.account, "account", "", "")
+	// A second --account would silently win under flag's last-value rule
+	// (for example after 1p turned -p into one); refuse it instead.
+	accountSet := false
+	fs.Func("account", "", func(v string) error {
+		if accountSet {
+			return errors.New("--account given more than once")
+		}
+		accountSet, o.account = true, v
+		return nil
+	})
 	return fs
 }
 

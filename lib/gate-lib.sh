@@ -78,8 +78,9 @@ gate_conf_load() {
 #
 # A socket counts only if it is a socket this user can write and the opgate user
 # owns it. The production locations are fixed here, not read from the
-# environment. OPGATE_SOCKET can only narrow the choice to another socket that
-# passes the same check; it cannot hide the production broker.
+# environment. OPGATE_SOCKET (an absolute path only) can only narrow the choice
+# to another socket that passes the same check; it cannot hide the production
+# broker.
 #
 # gate_opgate_classify decides once per process and caches the answer:
 #   GATE_OPGATE        present | unreachable | absent
@@ -88,13 +89,18 @@ gate_conf_load() {
 # "unreachable": opgate is installed (its runtime directory exists, which systemd
 # removes when opgate stops), but no usable socket was found.
 _GATE_OPGATE_DONE=""
+# Only bash builtins and /usr/bin/stat by absolute path take part, so a command
+# shadowed on PATH cannot change the routing decision.
 _gate_opgate_ok() { # <socket> <owner>
-    [[ -S "$1" && -w "$1" && "$(stat -c %U -- "$1" 2>/dev/null)" == "$2" ]]
+    [[ -S "$1" && -w "$1" && "$(/usr/bin/stat -c %U -- "$1" 2>/dev/null)" == "$2" ]]
 }
 gate_opgate_classify() {
     [[ -n "$_GATE_OPGATE_DONE" ]] && return 0
     local dir=/run/opgate owner=opgate client=/usr/local/bin/opgate # production; tests rewrite this line
     local prod="$dir/opgate.sock" want="${OPGATE_SOCKET:-}"
+    # Only an absolute filesystem path: the Go client reads "@name" as an
+    # abstract socket, and a relative path depends on the working directory.
+    [[ "$want" == /* ]] || want=""
     # shellcheck disable=SC2034 # read by bin/1p
     GATE_OPGATE_CLIENT="$client"
     if [[ -n "$want" ]] && _gate_opgate_ok "$want" "$owner"; then

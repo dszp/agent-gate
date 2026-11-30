@@ -17,7 +17,7 @@ setup() {
           GATE_RT_BASE GATE_DIR GATE_1P_RT GATE_PASSPHRASE GATE_1P_PASSPHRASE OP_BIN \
           CLAUDE_UNLOCK_TIMEOUT CLAUDE_1P_TIMEOUT CLAUDE_1P_PASSPHRASE 2>/dev/null
     # The sandbox's opgate locations stay absent until a test creates them.
-    unset OPGATE_SOCKET; gate_sandbox_reset
+    unset OPGATE_SOCKET AGENT_GATE_BIN_DIR; gate_sandbox_reset
     stub systemd-run 'exit 0'
     stub systemctl   'exit 0'
 }

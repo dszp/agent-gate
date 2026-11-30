@@ -490,7 +490,9 @@ test_install_seeds_and_never_overwrites() {
     setup
     mkdir -p "$HOME/.local/bin"
     printf 'GATE_OWNER=Keep\n' > "$XDG_CONFIG_HOME/agent-gate/config"
-    out="$(bash "$REPO/install.sh" 2>&1)"; rc=$?
+    # Name the bin dir explicitly: an inherited AGENT_GATE_BIN_DIR would point the
+    # installer at a live directory and link it to this sandbox copy.
+    out="$(AGENT_GATE_BIN_DIR="$HOME/.local/bin" bash "$REPO/install.sh" 2>&1)"; rc=$?
     assert_exit "install rc" "$rc" "0"
     for b in unlock lock gate-ssh 1p; do
         assert_eq "symlink $b" "$(readlink -f "$HOME/.local/bin/$b")" "$(readlink -f "$REPO/bin/$b")"
@@ -498,7 +500,7 @@ test_install_seeds_and_never_overwrites() {
     assert_eq "config untouched" "$(cat "$XDG_CONFIG_HOME/agent-gate/config")" "GATE_OWNER=Keep"
     [[ -d "$XDG_CONFIG_HOME/agent-gate/1p" ]] && PASS=$((PASS+1)) || { FAIL=$((FAIL+1)); echo "FAIL 1p dir"; }
     rm "$XDG_CONFIG_HOME/agent-gate/config"
-    bash "$REPO/install.sh" >/dev/null 2>&1
+    AGENT_GATE_BIN_DIR="$HOME/.local/bin" bash "$REPO/install.sh" >/dev/null 2>&1
     assert_contains "config seeded from example" "$(cat "$XDG_CONFIG_HOME/agent-gate/config")" "GATE_SSH_KEY"
     teardown
 }

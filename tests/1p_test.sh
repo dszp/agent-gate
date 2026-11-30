@@ -462,13 +462,11 @@ test_opgate_profile_becomes_account() {
     assert_eq "opgate -p argv" "$(opgate_argv)" $'read\n--account\nacme\nop://x/y/z'
     run --profile acme item list --vault V >/dev/null
     assert_eq "opgate --profile argv" "$(opgate_argv)" $'item\n--account\nacme\nlist\n--vault\nV'
-    rm -f "$XDG_RUNTIME_DIR/opgate.argv"
-    for sel in "--account other" "--account=other" "-account other" "-account=other"; do
-        out="$(run -p acme read $sel op://x/y/z 2>&1)"; rc=$?
-        assert_exit "opgate -p with '$sel' exit" "$rc" "2"
-        assert_contains "opgate -p with '$sel' text" "$out" "not both"
-    done
-    not_routed "conflicting account selectors"
+    # The wrapper keeps every other argument intact; repeated selectors are
+    # the client's to refuse (broker/internal/client), so a title that reads
+    # "--account" still reaches it as data.
+    run -p acme item create --title --account >/dev/null
+    assert_eq "opgate -p keeps a flag-like value" "$(opgate_argv)" $'item\n--account\nacme\ncreate\n--title\n--account'
     run read --account other op://x/y/z >/dev/null   # --account alone is fine
     assert_eq "opgate --account alone" "$(opgate_argv)" $'read\n--account\nother\nop://x/y/z'
     teardown
@@ -483,6 +481,18 @@ test_opgate_ignores_path_and_bad_override() {
     assert_exit "bad override still routes exit" "$rc" "0"
     assert_contains "bad override: client gets the production socket" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "SOCKET=$OPGATE_TEST_DIR/opgate.sock"
     [[ -e "$XDG_RUNTIME_DIR/path-opgate-ran" ]] && { FAIL=$((FAIL+1)); echo "FAIL PATH opgate was executed"; } || PASS=$((PASS+1))
+    # a stat shadowed on PATH cannot make the production socket look foreign
+    printf '#!/usr/bin/env bash\necho nobody\n' > "$TMP/bin/stat"; chmod +x "$TMP/bin/stat"
+    out="$(run read op://x/y/z 2>&1)"; rc=$?
+    assert_exit "shadowed stat still routes exit" "$rc" "0"
+    assert_eq "shadowed stat still routes" "$out" "opgate-ran"
+    rm -f "$TMP/bin/stat"
+    # relative and abstract-looking overrides are ignored, never narrowed to
+    python3 -c "$SOCK_UP" "$TMP/rel.sock"
+    for bad in rel.sock @rel.sock; do
+        (cd "$TMP" && OPGATE_SOCKET="$bad" bash "$ONEP" read op://x/y/z >/dev/null 2>&1)
+        assert_contains "override '$bad' ignored" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "SOCKET=$OPGATE_TEST_DIR/opgate.sock"
+    done
     # an override that passes the check narrows to it
     python3 -c "$SOCK_UP" "$TMP/alt.sock"
     OPGATE_SOCKET="$TMP/alt.sock" run read op://x/y/z >/dev/null 2>&1

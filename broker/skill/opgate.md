@@ -124,7 +124,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 - `project is not listed for this item`: nothing was queued. The sensitive item does not list this project; only the owner can change that.
 - `recently denied`: nothing was queued. The owner denied this ref a few minutes ago. Ask them in chat before asking again.
 - `too many waiting clients`: nothing was queued. Try later without `--wait`, or ask the owner.
-- `approval wait expired`: your `--wait` ended without an answer. The request stays pending on the page; tell the owner.
+- `approval wait expired`: your `--wait` ended without an answer, and the error carries no request ID. A request may or may not be pending: with several refs, the wait can run out before the next one is queued. Ask the owner to check the opgate page before you treat it as pending. If it was a `--once` request, that approval can no longer be used; agree with the owner, then make a new request.
 - From `check`: a ref is not available yet. `check` never queues anything.
 
 Secret values appear only on stdout, in an `-o` file, or in a `run` child's environment. Keep them out of chat, logs and commits.

@@ -88,16 +88,23 @@ Approve and unlock only what you would let every agent on the host use for that 
 
 The sealed store in `/var/lib/opgate/sealed/` encrypts every secret under one data key. Before `require_prf`, that data key is wrapped twice: under `machine.key` (`wraps/machine.bin`) and under each passkey's PRF output. Turning on `require_prf` deletes `machine.key` and `wraps/machine.bin`, so from then on only a passkey's PRF output can unwrap the data key. It does not replace the data key. A backup taken before the change still holds `machine.key` and `wraps/machine.bin`, and those still unwrap the data key. That opens every secret in the backup, and every secret sealed later under the same data key, if the backup's holder ever gets a copy of the newer files.
 
-When you turn on `require_prf`, destroy every backup of `/var/lib/opgate` taken before the change. If you can't account for every copy, treat the sealed secrets as exposed and replace them under a new data key:
+The same backup also holds `machine-always.key` and `always/pushover.bin`. That separate, permanent key seals the Pushover application token, which stays readable while opgate is locked so notifications still work. Whoever holds the backup, and also knows the owner's Pushover user key, can send notifications under opgate's Pushover application. A forged notification cannot approve anything: every approval needs the owner's passkey on the real opgate page. It can still phish, for example with a link to a look-alike page, so approve only on the opgate hostname you registered.
 
-1. Stop opgate, then move `/var/lib/opgate/sealed/` aside and destroy it as root. opgate creates a new data key when it starts with an empty sealed store.
-2. In 1Password, revoke the old service-account tokens and issue new ones. Enrol each with `opgate-admin enroll-token`. (The Pushover token is sealed under a separate permanent key, not the data key, so it is not affected.)
-3. For each SSH key group, create a new key with `opgate-admin ssh-new`. Install the new public key on every destination host, then remove the old public key from each host's `authorized_keys`. Until you remove it, the old private key in the backup still logs in.
-4. Turn `require_prf` on again once each passkey has a PRF wrap.
+When you turn on `require_prf`, destroy every backup of `/var/lib/opgate` taken before the change. If you can't account for every copy, treat the sealed secrets as exposed and rebuild the sealed store under a new data key:
+
+1. Stop opgate.
+2. If `/etc/opgate/opgate.toml` has `require_prf = true`, set it to `false` in that file as root. Without this, opgate refuses to start: the passkeys in `state/` stay registered, but the new store has no PRF wraps for them.
+3. As root, move `/var/lib/opgate/sealed/` aside and destroy it.
+4. Start opgate. It creates a new data key and a new `machine-always.key`.
+5. In 1Password, revoke the old service-account tokens and issue new ones. Enrol each with `opgate-admin enroll-token`.
+6. In Pushover, replace opgate's application token so the copy in the backup stops working. Enrol the new one with `opgate-admin enroll-pushover`. Until you do, opgate sends no notifications.
+7. For each SSH group whose key opgate seals, create a new key with `opgate-admin ssh-new`. Install the new public key on every destination host, then remove the old public key from each host's `authorized_keys`. Until you remove it, the old private key in the backup still logs in. `ssh-new` does not apply to groups whose key lives in a 1Password item; rotate those keys in 1Password and update the group's `public_key`.
+8. Unlock once from the iPhone and once from the Mac, so each passkey gets a new PRF wrap. The audit log shows a `prf-wrap-add` event for each.
+9. While that PRF unlock is still active, set `require_prf = true` again with `opgate-admin config opgate` and approve the change on the page.
 
 ### How `1p` changes when opgate runs
 
-`1p` and `unlock` look for opgate once per command. They use opgate only if `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and this user can write. `OPGATE_SOCKET` can point them at another socket that passes the same check; it cannot hide the production one. They run the installed client, `/usr/local/bin/opgate`, not whatever `opgate` is first on `PATH`. The client then makes its own `SO_PEERCRED` check.
+`1p` and `unlock` look for opgate once per command. They use opgate only if `/run/opgate/opgate.sock` is a socket that the `opgate` user owns and this user can write. `OPGATE_SOCKET` can point them at another socket, given as an absolute path, that passes the same check; it cannot hide the production one. The ownership check uses `/usr/bin/stat` by absolute path, so a command shadowed on `PATH` cannot change the decision. They run the installed client, `/usr/local/bin/opgate`, not whatever `opgate` is first on `PATH`. The client then makes its own `SO_PEERCRED` check.
 
 When opgate is in use, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run the client with the same arguments. `1p unlock`, `1p enroll` and `1p internal-token` refuse and say where to go instead, and `unlock 1p` and `lock 1p` print where to unlock and lock. A failure after that point, such as `unavailable` or `locked`, is the client's answer; `1p` does not fall back.
 
