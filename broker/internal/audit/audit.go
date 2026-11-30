@@ -321,6 +321,66 @@ func (l *stream) tail(n int) ([]Event, error) {
 	return out, nil
 }
 
+// DecisionsSince returns the decision events at or after since, oldest
+// first, reading rotated files only as far back as needed.
+func (l *Log) DecisionsSince(since time.Time) ([]Event, error) {
+	return l.decisions.collect(
+		func(e Event) bool { return !e.Time.Before(since) },
+		func(file []Event) bool { return len(file) > 0 && file[0].Time.Before(since) },
+		nil)
+}
+
+// DecisionsBefore returns up to n of the newest decision events strictly
+// before before, oldest first, and whether older ones exist. Events that
+// share the oldest returned time are never split across pages, so a page
+// can hold more than n; the next page is DecisionsBefore(page[0].Time, n).
+func (l *Log) DecisionsBefore(before time.Time, n int) ([]Event, bool, error) {
+	evs, err := l.decisions.collect(
+		func(e Event) bool { return e.Time.Before(before) },
+		nil,
+		// Stop once an event older than the page's boundary is in hand: every
+		// event sharing the boundary time has then been read.
+		func(all []Event) bool { return len(all) > n && all[0].Time.Before(all[len(all)-n].Time) })
+	if err != nil || len(evs) <= n {
+		return evs, false, err
+	}
+	boundary := evs[len(evs)-n].Time
+	i := len(evs) - n
+	for i > 0 && evs[i-1].Time.Equal(boundary) {
+		i--
+	}
+	return evs[i:], i > 0, nil
+}
+
+// collect reads files newest first, keeping matching events in file order
+// (oldest first overall). It stops after a file for which olderFile reports
+// true, or once enough reports true for what was kept.
+func (l *stream) collect(keep func(Event) bool, olderFile func([]Event) bool, enough func([]Event) bool) ([]Event, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []Event
+	for i := 0; i <= l.keep; i++ {
+		evs, err := readFile(l.path(i))
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return nil, err
+		}
+		kept := evs[:0]
+		for _, e := range evs {
+			if keep(e) {
+				kept = append(kept, e)
+			}
+		}
+		out = append(kept, out...)
+		if (olderFile != nil && olderFile(evs)) || (enough != nil && enough(out)) {
+			break
+		}
+	}
+	return out, nil
+}
+
 func readFile(path string) ([]Event, error) {
 	f, err := os.Open(path)
 	if err != nil {
