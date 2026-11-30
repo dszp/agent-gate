@@ -26,7 +26,7 @@ deny() { printf 'opgate-admin: refused: %s\n' "$*" >&2; exit 2; }
 say()  { printf '%s\n' "$*"; }
 
 # Test mode (OPGATE_TEST=1) prefixes every path with OPGATE_ROOT and keeps the
-# caller's PATH so stubs answer for git, setpriv, systemctl and sudo. It never runs
+# caller's PATH so stubs answer for builder tools, git, systemctl and sudo. It never runs
 # as root. In production both variables are ignored and PATH is fixed.
 R=""
 TEST=0
@@ -418,13 +418,14 @@ cmd_install() {
     trusted_path "${dst%/*}" dir
     check_builder_tools
     trusted_path "$GO" file
-    check_tree "$R/usr/local/go"
     trusted_path "$B/modcache" dir
+    trusted_path "$CLONE" dir optional
+    check_builder_mounts "$R/usr/local/go" "$B/modcache" "$CLONE"
+    check_tree "$R/usr/local/go"
     check_tree "$B/modcache"
     WORK="$(/usr/bin/mktemp -d -- "$B/install.XXXXXXXX")"
     new="$WORK/opgate"
 
-    trusted_path "$CLONE" dir optional
     /usr/bin/mkdir -p -- "$CLONE"
     check_tree "$CLONE" checkout
     trusted_path "$CLONE/.git" dir optional

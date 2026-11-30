@@ -36,7 +36,7 @@ case "$OWNER" in root|opgate|opgate-build|deploy) deny "owner cannot be $OWNER";
 
 # Test mode (OPGATE_TEST=1): every path is prefixed with OPGATE_ROOT, user and
 # group changes and chown are printed instead of run, and the caller's PATH
-# supplies stubs for setpriv, systemctl and visudo. It never runs as root.
+# supplies stubs for builder tools, systemctl and visudo. It never runs as root.
 R="" TEST=0
 if [[ "${OPGATE_TEST:-}" == 1 ]]; then
     TEST=1
@@ -335,7 +335,7 @@ do_systemd() {
 
 preflight_builder() {
     # Only this trusted no-op needs the host's dynamic loader and libraries.
-    build_as_user --unshare-all --clearenv --tmpfs / --ro-bind /usr/bin/true /usr/bin/true \
+    build_as_user -- --unshare-all --clearenv --tmpfs / --ro-bind /usr/bin/true /usr/bin/true \
         --ro-bind /usr/lib /lib --ro-bind-try /usr/lib64 /lib64 -- /usr/bin/true </dev/null \
         || die "bubblewrap preflight failed as opgate-build; unprivileged user namespaces must be enabled"
 }

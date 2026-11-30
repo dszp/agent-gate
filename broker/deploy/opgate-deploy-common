@@ -9,19 +9,52 @@ helper() {
     "$executable" "$@"
 }
 
-build_as_user() {
-    local setpriv=/usr/bin/setpriv
-    if [[ $TEST -eq 1 ]]; then setpriv="$(command -v setpriv)"; fi
-    /usr/bin/env -i PATH="$PATH" "$setpriv" \
-        --reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs \
-        --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap "$@"
+check_builder_mounts() { # bound directories...
+    local findmnt=/usr/bin/findmnt targets target source
+    if [[ $TEST -eq 1 ]]; then findmnt="$(command -v findmnt)"; fi
+    if ! targets="$(/usr/bin/env -i PATH="$PATH" LC_ALL=C "$findmnt" -rn -o TARGET)" || [[ -z "$targets" ]]; then
+        deny "cannot read the builder mount table"
+    fi
+    while IFS= read -r target; do
+        # findmnt's raw format hex-escapes unsafe characters in mount paths.
+        printf -v target '%b' "$target"
+        for source in "$@"; do
+            [[ "$target" != "$source/"* ]] || deny "nested mount under $source: ${target@Q}"
+        done
+    done <<<"$targets"
+}
+
+build_as_user() { # bound directories... -- Bubblewrap arguments...
+    local unshare=/usr/bin/unshare setpriv=/usr/bin/setpriv
+    if [[ $TEST -eq 1 ]]; then
+        unshare="$(command -v unshare)"
+        setpriv="$(command -v setpriv)"
+    fi
+    # Read the mount table after propagation is disabled, then exec the
+    # credential drop in the same namespace.
+    # shellcheck disable=SC2016 # Expand the script in the child Bash.
+    /usr/bin/env -i PATH="$PATH" LC_ALL=C TEST="$TEST" \
+        "$unshare" --mount --propagation private -- /bin/bash -p -euo pipefail -c '
+            deny() { printf "opgate builder: refused: %s\n" "$*" >&2; exit 2; }
+            source "$1"
+            setpriv="$2"
+            shift 2
+            sources=()
+            while [[ "$1" != -- ]]; do sources+=("$1"); shift; done
+            shift
+            if (( ${#sources[@]} )); then check_builder_mounts "${sources[@]}"; fi
+            exec "$setpriv" --reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs \
+                --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap \
+                --unshare-user --disable-userns "$@"
+        ' opgate-builder "${BASH_SOURCE[0]}" "$setpriv" "$@"
 }
 
 # Both the module check and build use the same mounts and pinned environment.
 build_sandbox() { # toolchain modcache checkout cache tmp output command [args...]
     local toolchain="$1" modcache="$2" checkout="$3" cache="$4" tmp="$5" output="$6"
     shift 6
-    build_as_user --unshare-all --die-with-parent --new-session --clearenv --tmpfs / \
+    build_as_user "$toolchain" "$modcache" "$checkout" "$cache" "$tmp" "$output" -- \
+        --unshare-all --die-with-parent --new-session --clearenv --tmpfs / \
         --ro-bind "$toolchain" /go --ro-bind "$modcache" /modcache --ro-bind "$checkout" /src \
         --bind "$cache" /cache --bind "$tmp" /build-tmp --bind "$output" /out \
         --dev-bind /dev/null /dev/null --proc /proc --chdir /src/broker \
@@ -91,7 +124,7 @@ check_mode() {
 
 check_builder_tools() {
     local tool
-    for tool in /usr/bin/bwrap /usr/bin/setpriv; do
+    for tool in /usr/bin/bwrap /usr/bin/setpriv /usr/bin/unshare /usr/bin/findmnt; do
         [[ -e "$R$tool" || -L "$R$tool" ]] || deny "$tool is required for the opgate builder"
         trusted_path "$R$tool" file
         [[ -x "$R$tool" ]] || deny "$tool must be executable"

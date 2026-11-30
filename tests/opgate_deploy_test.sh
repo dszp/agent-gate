@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for broker/deploy: install.sh, opgate-admin, the unit and sudoers files.
 # Runs unprivileged: OPGATE_TEST=1 + OPGATE_ROOT=<temp root> make both scripts
-# prefix every path and use the stubs on PATH (git, setpriv, bwrap, systemctl, sudo, visudo).
+# prefix every path and use the builder, Git, systemctl, sudo and visudo stubs on PATH.
 # Run: bash tests/opgate_deploy_test.sh
 set -euo pipefail
 # shellcheck source=tests/harness.sh
@@ -49,6 +49,18 @@ dsetup() {
     fi
     exec /usr/bin/timeout \"\$@\""
     stub getent 'exit 2'
+    stub unshare "[[ \${*:1:4} == '--mount --propagation private --' ]] || exit 91
+printf '%s\0' \"\${@:1:4}\" >>'$TMP/argv.unshare'
+shift 4
+touch '$TMP/private_mount_ns'
+exec \"\$@\""
+    stub findmnt "[[ \$# == 3 && \$1 == -rn && \$2 == -o && \$3 == TARGET ]] || exit 91
+if [[ -e '$TMP/findmnt_fails' ]]; then exit 1; fi
+printf '/\n'
+if [[ -e '$TMP/mount_targets' ]]; then cat '$TMP/mount_targets'; fi
+if [[ -e '$TMP/private_mount_ns' && -e '$TMP/private_mount_targets' ]]; then
+    cat '$TMP/private_mount_targets'
+fi"
     stub setpriv "printf '%s\0' \"\$@\" >>'$TMP/argv.setpriv'
 while [[ \$# -gt 0 && \$1 != -- ]]; do shift; done
 [[ \${2:-} == /usr/bin/bwrap ]] || exit 91
@@ -56,7 +68,7 @@ shift 2
 exec bwrap \"\$@\""
     stub bwrap "[[ ! -e '$TMP/userns_disabled' ]]"
     mkdir -p "$R/usr/bin"
-    cp "$TMP/bin/"{setpriv,bwrap} "$R/usr/bin/"
+    cp "$TMP/bin/"{unshare,findmnt,setpriv,bwrap} "$R/usr/bin/"
 }
 
 # A built tree for opgate-admin: config, build dir, installed binary stub, go stub.
@@ -311,7 +323,7 @@ assert_build_argv() {
     done
     assert_eq "sandbox gets fresh private build paths" "${work%/*}" "$b"
     assert_eq "fresh build directory naming" "${work##*/install.????????}" ""
-    common=(--unshare-all --die-with-parent --new-session --clearenv --tmpfs /
+    common=(--unshare-user --disable-userns --unshare-all --die-with-parent --new-session --clearenv --tmpfs /
         --ro-bind "$R/usr/local/go" /go --ro-bind "$b/modcache" /modcache --ro-bind "$b/agent-gate" /src
         --bind "$work/cache" /cache --bind "$work/tmp" /build-tmp --bind "$work/output" /out
         --dev-bind /dev/null /dev/null --proc /proc --chdir /src/broker
@@ -329,6 +341,34 @@ assert_build_argv() {
     assert_eq "exact setpriv argv for both invocations" "$(tr '\0' '\n' <"$TMP/argv.setpriv")" \
         "$(printf '%s\n' "${launcher[@]}" "${common[@]}" mod edit -json \
             "${launcher[@]}" "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
+    assert_eq "private mount namespace for both invocations" "$(tr '\0' '\n' <"$TMP/argv.unshare")" \
+        "$(printf '%s\n' --mount --propagation private -- --mount --propagation private --)"
+}
+
+test_builder_mounts() {
+    dsetup; admin_tree; touch "$TMP/active"
+    local toolchain="$R/usr/local/go" out rc=0
+    printf '%s\n' "$toolchain" "$toolchain-other/submount" "$toolchain/bin/nested\x20mount" >"$TMP/mount_targets"
+    out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "refuses nested mount under toolchain" "$rc" "2"
+    assert_contains "reports nested mount under toolchain" "$out" "nested mount under $toolchain: '$toolchain/bin/nested mount'"
+    assert_not_contains "nested mount refused before checkout" "$(stub_log)" "git "
+    assert_file_absent "no builder launch with a nested mount" "$TMP/argv.unshare"
+
+    printf '%s\n' "$toolchain" "$toolchain-other/submount" >"$TMP/mount_targets"
+    printf '%s\n' "$toolchain/bin/private" >"$TMP/private_mount_targets"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "refuses nested mount in the private namespace" "$rc" "2"
+    assert_contains "reports private namespace's nested mount" "$out" "nested mount under $toolchain: '$toolchain/bin/private'"
+    assert_file_absent "no credential drop or build with a private nested mount" "$TMP/argv.setpriv"
+
+    touch "$TMP/findmnt_fails"
+    rc=0; out="$(bash "$ADMIN" install "$C1" 2>&1)" || rc=$?
+    assert_exit "refuses unreadable mount table" "$rc" "2"
+    assert_contains "reports unreadable mount table" "$out" "cannot read the builder mount table"
+    assert_file_absent "no module check on mount refusal" "$TMP/argv.mod"
+    assert_file_absent "no build on mount refusal" "$TMP/argv.build"
+    teardown
 }
 
 test_build_artifact_checks() {
@@ -352,7 +392,11 @@ smoke_build() (
     # shellcheck source=broker/deploy/opgate-deploy-common
     source "$DEPLOY/opgate-deploy-common"
     # The fixture already runs unprivileged. Root's credential drop is checked by argv.
-    build_as_user() { /usr/bin/setpriv --no-new-privs -- /usr/bin/bwrap "$@"; }
+    build_as_user() {
+        while [[ "$1" != -- ]]; do shift; done
+        shift
+        /usr/bin/setpriv --no-new-privs -- /usr/bin/bwrap --unshare-user --disable-userns "$@"
+    }
     build_sandbox "$1" "$TMP/modcache" "$TMP/checkout" "$TMP/cache" "$TMP/tmp" "$TMP/out" \
         /go/bin/go build -trimpath -buildvcs=false -o /out/probe .
 )
@@ -364,7 +408,8 @@ test_external_assembly_include() {
         return
     fi
     goroot="$("$go" env GOROOT)"
-    if ! /usr/bin/bwrap --unshare-all --tmpfs / --proc /proc --ro-bind "$goroot" /go -- /go/bin/go version >/dev/null 2>&1; then
+    if ! /usr/bin/bwrap --unshare-user --disable-userns --unshare-all --tmpfs / --proc /proc \
+        --ro-bind "$goroot" /go -- /go/bin/go version >/dev/null 2>&1; then
         echo "note: unprivileged bubblewrap unavailable, skipped assembly namespace smoke test"
         return
     fi
@@ -547,7 +592,7 @@ test_install_sh_dry_run() {
 test_builder_preflight() {
     dsetup
     local out tool rc=0
-    for tool in bwrap setpriv; do
+    for tool in bwrap setpriv unshare findmnt; do
         mv "$R/usr/bin/$tool" "$TMP/$tool"
         out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || rc=$?
         assert_exit "installer requires $tool" "$rc" "2"
@@ -566,9 +611,12 @@ test_builder_preflight() {
     assert_contains "preflight identifies the namespace requirement" "$out" "unprivileged user namespaces must be enabled"
     assert_eq "exact builder preflight argv" "$(tr '\0' '\n' <"$TMP/argv.setpriv")" \
         "$(printf '%s\n' --reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs \
-            --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap --unshare-all --clearenv --tmpfs / \
+            --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap \
+            --unshare-user --disable-userns --unshare-all --clearenv --tmpfs / \
             --ro-bind /usr/bin/true /usr/bin/true --ro-bind /usr/lib /lib \
             --ro-bind-try /usr/lib64 /lib64 -- /usr/bin/true)"
+    assert_eq "private mount namespace for builder preflight" "$(tr '\0' '\n' <"$TMP/argv.unshare")" \
+        "$(printf '%s\n' --mount --propagation private --)"
     assert_file_absent "failed preflight creates no service state" "$R/var"
     assert_not_contains "failed preflight prevents completion" "$out" "Done."
     teardown
@@ -955,6 +1003,7 @@ test_install_bad_commit
 test_build_source_rejected
 test_install_consume_refuses
 test_install_approved
+test_builder_mounts
 test_build_artifact_checks
 test_external_assembly_include
 test_install_head_mismatch
