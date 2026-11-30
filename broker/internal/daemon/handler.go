@@ -79,6 +79,7 @@ type refRequest struct {
 	account   string
 	route     opcli.TokenKey
 	tokenName string
+	verified  bool
 }
 
 var templateRef = regexp.MustCompile(`\{\{[ \t]*(op://[^{}\r\n]+?)[ \t]*\}\}`)
@@ -249,7 +250,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 				break
 			}
 			if pending == nil {
-				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive, VerifiedRef: true}
+				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive, VerifiedRef: r.verified}
 				if row.Kind == store.KindAction {
 					row.Action = req.Op + " " + d.Key
 				}

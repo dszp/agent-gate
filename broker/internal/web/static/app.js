@@ -50,7 +50,11 @@ async function api(path, body, signal) {
   let j = {};
   try { j = await r.json(); } catch { /* non-JSON error */ }
   if (signal?.aborted) throw signal.reason;
-  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  if (!r.ok) {
+    const error = new Error(j.error || `HTTP ${r.status}`);
+    error.failedRequestIds = j.failedRequestIds;
+    throw error;
+  }
   return j;
 }
 
@@ -162,6 +166,7 @@ function renderPending() {
     box.addEventListener('change', () => { box.checked ? sel.approve.add(p.id) : sel.approve.delete(p.id); updateReview(); });
     const kind = p.kind === 'action' ? `One-time ${p.action || 'use'}` : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
+    if (p.unverified) meta.push('not yet verified');
     if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
     if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);
     if (p.waiting > 0) meta.push(p.waiting === 1 ? 'an agent is waiting' : `${p.waiting} agents waiting`);
@@ -332,6 +337,7 @@ function showConfirm(b) {
       l.operation && el('div', {}, 'Operation ', field('code', 'operation', l.operation)),
       field('div', 'display', l.display),
       field('code', 'ref', l.ref),
+      l.unverified && el('div', { class: 'meta' }, 'not yet verified'),
       l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
       l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
       field('pre', 'signed-details', l.signedDetails),
@@ -385,6 +391,11 @@ async function run(s, okText) {
     return true;
   } catch (e) {
     notice('bad', e.message || String(e));
+    if (e.failedRequestIds?.length) {
+      const ids = el('ul', {}, e.failedRequestIds.map((id) =>
+        el('li', {}, el('a', { href: '#p-' + id }, id))));
+      $('notice').append(ids);
+    }
     return false;
   } finally {
     passkeyOperations--;

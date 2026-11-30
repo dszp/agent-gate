@@ -11,6 +11,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -43,8 +44,13 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 		r := &refs[i]
 		b.mu.Lock()
 		cfg := b.cfg
+		idOnly := r.ref.IsIDOnly()
+		if !idOnly && !b.seal.Unlocked() {
+			b.mu.Unlock()
+			return failure("locked", "unlock to verify the reference")
+		}
 		if project != nil {
-			if cfg.RequireIDRefs && !r.ref.IsIDOnly() {
+			if cfg.RequireIDRefs && !idOnly {
 				b.mu.Unlock()
 				return failure("name_ref", "use IDs, not names")
 			}
@@ -56,17 +62,13 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 				b.mu.Unlock()
 				return failure("not_approved", "reference is not in the project manifest")
 			}
-			if req.Op != "check" && !r.ref.IsIDOnly() && (strings.TrimSpace(req.Reason) == "" || utf8.RuneCountInString(req.Reason) > cfg.ReasonMax) {
+			if req.Op != "check" && !idOnly && (strings.TrimSpace(req.Reason) == "" || utf8.RuneCountInString(req.Reason) > cfg.ReasonMax) {
 				b.mu.Unlock()
 				return failure("no_reason", "a reason within the configured limit is required")
 			}
 		} else if !req.Once && !b.grants.OpenFor("shared") && !b.grants.OpenFor("project") {
 			b.mu.Unlock()
 			return failure("locked", "not unlocked")
-		}
-		if !b.seal.Unlocked() {
-			b.mu.Unlock()
-			return failure("locked", "unlock to verify the reference")
 		}
 		v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
 		id := r.ref.Vault
@@ -83,7 +85,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 			}
 			return refFailure(opcli.ErrNotFound)
 		}
-		if !r.ref.IsIDOnly() {
+		if !idOnly {
 			if b.names.SensitiveVaults[id] || key.Set == "sensitive" {
 				b.mu.Unlock()
 				return failure("name_ref", "use IDs, not names")
@@ -96,7 +98,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 		r.route = key
 		r.tokenName = tokenName(cfg, key)
 		r.account = key.Account
-		if r.ref.IsIDOnly() {
+		if idOnly {
 			r.target = r.ref
 			d := b.decide(req, project, *r, false)
 			if !d.Allow && !d.Pend {
@@ -106,6 +108,9 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 		}
 		token, err := b.seal.Get(r.tokenName)
 		b.mu.Unlock()
+		if idOnly && errors.Is(err, seal.ErrLocked) {
+			continue
+		}
 		if err != nil {
 			return failure("locked", "token unavailable")
 		}
@@ -116,8 +121,30 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 		if err != nil {
 			return refFailure(err)
 		}
+		r.verified = true
 	}
 	return rpc.Resp{}
+}
+
+// verifyPendingRef checks the exact account and ref that the owner signed.
+// The caller holds b.mu so routing cannot change before the approval commits.
+func (b *broker) verifyPendingRef(ctx context.Context, row store.Pending) bool {
+	ref, err := manifest.ParseRef(row.Ref)
+	if err != nil || !ref.IsIDOnly() || row.Account == "" || ctx.Err() != nil {
+		return false
+	}
+	v := accountVaults{vaults{b.names}, row.Account, b.writeRoutes}
+	key, ok := v.ByID(ref.Vault)
+	if !ok || (b.names.SensitiveVaults[ref.Vault] && key.Set != "sensitive") {
+		return false
+	}
+	token, err := b.seal.Get(tokenName(b.cfg, key))
+	if err != nil {
+		return false
+	}
+	defer clear(token)
+	resolved, err := b.runner(b.cfg).Resolve(ctx, token, ref)
+	return err == nil && resolved == ref
 }
 
 func opFailureWord(err error) string {

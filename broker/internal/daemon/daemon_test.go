@@ -235,8 +235,16 @@ func (f *fixture) approve(key softwareKey, selection map[string]any, prf []byte)
 	if w.Code != 200 {
 		f.t.Fatalf("begin: %d %s", w.Code, w.Body.String())
 	}
+	w = f.finish(key, w, prf)
+	if w.Code != 200 {
+		f.t.Fatalf("finish: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func (f *fixture) finish(key softwareKey, begin *httptest.ResponseRecorder, prf []byte) *httptest.ResponseRecorder {
+	f.t.Helper()
 	var x struct{ Challenge string }
-	if err := json.Unmarshal(w.Body.Bytes(), &x); err != nil {
+	if err := json.Unmarshal(begin.Body.Bytes(), &x); err != nil {
 		f.t.Fatal(err)
 	}
 	cd, _ := json.Marshal(map[string]string{"type": "webauthn.get", "challenge": x.Challenge, "origin": "https://" + testHost})
@@ -249,10 +257,7 @@ func (f *fixture) approve(key softwareKey, selection map[string]any, prf []byte)
 		f.t.Fatal(err)
 	}
 	enc := base64.RawURLEncoding.EncodeToString
-	w = f.page("/api/finish", map[string]string{"id": key.pk.ID, "clientDataJSON": enc(cd), "authenticatorData": enc(ad), "signature": enc(sig), "prf": enc(prf)})
-	if w.Code != 200 {
-		f.t.Fatalf("finish: %d %s", w.Code, w.Body.String())
-	}
+	return f.page("/api/finish", map[string]string{"id": key.pk.ID, "clientDataJSON": enc(cd), "authenticatorData": enc(ad), "signature": enc(sig), "prf": enc(prf)})
 }
 
 func (f *fixture) arm() {
@@ -278,11 +283,31 @@ func wantValue(t *testing.T, r rpc.Resp) {
 
 func TestEndToEndProjectFlow(t *testing.T) {
 	f := newFixture(t)
-	wantWord(t, <-f.request(testRef, 0), "locked")
-	f.arm()
 	r := <-f.request(testRef, 0)
 	wantWord(t, r, "not_approved")
-	f.approveAndArm(r.RequestID)
+	rows := f.b.store.Pending()
+	if len(rows) != 1 || rows[0].ID != r.RequestID || rows[0].VerifiedRef ||
+		rows[0].Account != "example" || rows[0].Ref != testRef {
+		t.Fatalf("expected an account-qualified unverified row, got %+v", rows)
+	}
+	state := httptest.NewRequest(http.MethodGet, "https://"+testHost+"/api/state", nil)
+	state.RemoteAddr = "100.64.0.9:41000"
+	w := httptest.NewRecorder()
+	f.b.page.ServeHTTP(w, state)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"unverified":true`) {
+		t.Fatalf("state: %d %s", w.Code, w.Body.String())
+	}
+	key := f.key()
+	w = f.page("/api/begin", map[string]any{"approve": []string{r.RequestID}, "arm": "1h"})
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"unverified":true`) {
+		t.Fatalf("confirmation: %d %s", w.Code, w.Body.String())
+	}
+	if w = f.finish(key, w, nil); w.Code != 200 {
+		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
+	}
+	if len(f.b.store.Pending()) != 0 || !f.b.store.IsApprovedAccount("example", testRef, "example") {
+		t.Fatal("verified request was not approved")
+	}
 	wantValue(t, <-f.request(testRef, 0))
 	events, err := f.b.audit.Tail(20)
 	if err != nil {
@@ -300,7 +325,6 @@ func TestEndToEndProjectFlow(t *testing.T) {
 }
 func TestWaitApproved(t *testing.T) {
 	f := newFixture(t)
-	f.arm()
 	ch := f.request(testRef, 5*time.Second)
 	id := f.waiting(1)
 	time.Sleep(time.Second)
@@ -734,7 +758,6 @@ max = "1h"
 
 func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 	f := newFixture(t)
-	f.arm()
 	messages := make(chan [2]string, 1)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {

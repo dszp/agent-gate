@@ -110,6 +110,7 @@ func TestNamedReferenceRequiresArmAndReturnsFixedResolutionDetail(t *testing.T) 
 	f := newFixture(t)
 	ref := "op://" + testVault + "/Example item/Example field"
 	putFile(t, f.manifest, fmt.Sprintf(`{"secrets":[%q]}`, ref), 0600)
+	wantWord(t, <-f.request(ref, 0), "locked")
 	f.b.mu.Lock()
 	f.b.cfg.RequireIDRefs = false
 	f.b.mu.Unlock()

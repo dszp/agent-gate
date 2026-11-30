@@ -141,9 +141,9 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		if row.ID == "" || b.admin[id] != nil {
 			return errors.New("a request is no longer pending")
 		}
-		if row.Ref != "" {
+		if row.Ref != "" && row.VerifiedRef {
 			ref, err := manifest.ParseRef(row.Ref)
-			if !row.VerifiedRef || row.Account == "" || err != nil || !ref.IsIDOnly() {
+			if row.Account == "" || err != nil || !ref.IsIDOnly() {
 				return errors.New("request predates resolved identities; submit it again")
 			}
 		}
@@ -192,8 +192,19 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 			return err
 		}
 	}
-	if err := b.store.ResolvePending(ids, p.Approvals, 0); err != nil {
-		return err
+	ctx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
+	defer cancel()
+	var failed []string
+	for _, id := range ids {
+		row := rows[id]
+		if row.Ref != "" && !row.VerifiedRef && !b.verifyPendingRef(ctx, row) {
+			failed = append(failed, id)
+		}
+	}
+	if len(failed) == 0 {
+		if err := b.store.ResolvePending(ids, p.Approvals, 0); err != nil {
+			return err
+		}
 	}
 	if p.Unlock != nil {
 		if err := b.grants.Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
@@ -201,6 +212,13 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		}
 		b.cancelOpenIfChanged()
 		b.log(audit.Event{Type: "unlock", Passkey: pk.ID, Result: "ok"})
+	}
+	if len(failed) > 0 {
+		if p.Unlock != nil {
+			b.scheduleDisplay(true)
+			b.wake()
+		}
+		return &web.RefVerificationError{IDs: failed, Unlocked: p.Unlock != nil}
 	}
 	for _, id := range p.Pending {
 		b.answer(id, "", false)

@@ -104,8 +104,9 @@ type Deps struct {
 	// Action "admin" with Admin "remove-passkey <id>" (remove the passkey and
 	// its seal wrap). Approval.Passkey is left empty in the payload because
 	// the signing key is not known when it is issued; record pk.ID.
-	// Apply is all-or-nothing and must error if any referenced pending ID
-	// is no longer pending.
+	// Pending decisions are all-or-nothing. Apply must error if any referenced
+	// pending ID is no longer pending. A RefVerificationError can report that
+	// an explicitly selected unlock was applied independently.
 	//
 	// add-passkey payloads are not passed to Apply: only this package holds
 	// the new credential, and it stores it after checking it against the
@@ -122,6 +123,17 @@ type Deps struct {
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
+}
+
+// RefVerificationError identifies every deferred reference that failed
+// verification. The pending decisions were left intact.
+type RefVerificationError struct {
+	IDs      []string
+	Unlocked bool
+}
+
+func (e *RefVerificationError) Error() string {
+	return "could not verify the 1Password references for requests " + strings.Join(e.IDs, ", ")
 }
 
 type regEntry struct {
@@ -579,17 +591,18 @@ func stamp(t time.Time) string {
 
 type pendingView struct {
 	refFields
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Action    string `json:"action,omitempty"`
-	Reason    string `json:"reason"`
-	Sensitive bool   `json:"sensitive"`
-	First     string `json:"first"`
-	Last      string `json:"last"`
-	Count     int    `json:"count"`
-	Waiting   int    `json:"waiting"`
-	Selected  bool   `json:"selected"`
-	Truncated bool   `json:"truncated,omitempty"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Action     string `json:"action,omitempty"`
+	Reason     string `json:"reason"`
+	Sensitive  bool   `json:"sensitive"`
+	First      string `json:"first"`
+	Last       string `json:"last"`
+	Count      int    `json:"count"`
+	Waiting    int    `json:"waiting"`
+	Selected   bool   `json:"selected"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Unverified bool   `json:"unverified,omitempty"`
 }
 
 type itemView struct {
@@ -723,7 +736,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			ID:        p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
-			Truncated: cut != "",
+			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
 		})
 	}
 
@@ -843,6 +856,7 @@ type line struct {
 	Credential    string `json:"credential,omitempty"`
 	SPKI          string `json:"spki,omitempty"`
 	SignedDetails string `json:"signedDetails,omitempty"`
+	Unverified    bool   `json:"unverified,omitempty"`
 }
 
 var kindOrder = map[string]int{"Unlock": 0, "Approve": 1, "Allow once": 2, "Revoke": 3, "Add passkey": 4, "Remove passkey": 5}
@@ -1189,17 +1203,19 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			add("Unlock", true, "", k, t+" · "+it.Label)
 		}
 	}
-	sensitiveRef := map[string]bool{}
+	pendingRefs := map[store.Approval]store.Pending{}
 	for _, id := range p.Pending {
 		pe := x.pending[id]
-		sensitiveRef[pe.Project+"\x00"+pe.Ref+"\x00"+pe.Account] = pe.Sensitive
+		pendingRefs[store.Approval{Project: pe.Project, Ref: pe.Ref, Account: pe.Account}] = pe
 	}
 	kind := "Approve"
 	if p.Action == "revoke" {
 		kind = "Revoke"
 	}
 	for _, a := range p.Approvals {
-		if row := add(kind, sensitiveRef[a.Project+"\x00"+a.Ref+"\x00"+a.Account], a.Project, a.Ref, displayName(a.Account, a.Ref, names)); row != nil {
+		pe := pendingRefs[store.Approval{Project: a.Project, Ref: a.Ref, Account: a.Account}]
+		if row := add(kind, pe.Sensitive, a.Project, a.Ref, displayName(a.Account, a.Ref, names)); row != nil {
+			row.Unverified = pe.Ref != "" && !pe.VerifiedRef
 			var cut bool
 			row.Account, cut = renderVisible(a.Account, 0, 64, true)
 			if cut {
@@ -1214,6 +1230,7 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			name = displayName(pe.Account, pe.Ref, names)
 		}
 		if row := add("Allow once", pe.Sensitive, pe.Project, pe.Ref, name); row != nil {
+			row.Unverified = pe.Ref != "" && !pe.VerifiedRef
 			var cut bool
 			row.Account, cut = renderVisible(pe.Account, 0, 64, true)
 			if cut {
@@ -1317,6 +1334,15 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 	detail := describe(p)
 	if err := s.d.Apply(p, pk, prf, approve.Platform(r.UserAgent())); err != nil {
 		s.audit(audit.Event{Type: "web-approve", Result: "failed", Passkey: pk.ID, Detail: visible(detail + ": " + err.Error())})
+		var verification *RefVerificationError
+		if errors.As(err, &verification) {
+			msg := "Approval refused. Could not verify the 1Password references for the listed requests."
+			if verification.Unlocked {
+				msg += " The selected unlock was applied."
+			}
+			writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "failedRequestIds": verification.IDs})
+			return
+		}
 		apiError(w, http.StatusInternalServerError, "approved, but applying it failed: "+visible(err.Error()))
 		return
 	}
