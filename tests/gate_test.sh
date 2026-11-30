@@ -509,12 +509,38 @@ test_opgate_page_url() {
     assert_eq "page url: unquoted ignored" "$(run_lib 'gate_opgate_page_url')" ""
     printf '# origin = "https://c.example.test"\n' > "$OPGATE_TEST_CONF"
     assert_eq "page url: comment ignored" "$(run_lib 'gate_opgate_page_url')" ""
+    # The first line whose origin is valid wins; an invalid https candidate is skipped.
+    printf 'origin = "https://a.example.test/path"\norigin = "https://b.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: first valid line wins" "$(run_lib 'gate_opgate_page_url')" "https://b.example.test"
+    # Locale and shell options of the caller must not widen the match.
+    printf 'origin = "https://\xc3\xa9.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: accented host rejected (inherited locale)" "$(run_lib 'gate_opgate_page_url')" ""
+    local loc; loc="$(locale -a 2>/dev/null | grep -iE '^en_US\.utf-?8$' | head -1)"
+    if [[ -n "$loc" ]]; then
+        assert_eq "page url: accented host rejected ($loc)" "$(LC_ALL="$loc" run_lib 'gate_opgate_page_url')" ""
+    else
+        FAIL=$((FAIL+1)); echo "FAIL page url: no UTF-8 locale to test with"
+    fi
+    printf 'origin = "HTTPS://a.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: uppercase scheme rejected" "$(run_lib 'shopt -s nocasematch nocaseglob; gate_opgate_page_url')" ""
+    printf 'ORIGIN = "https://a.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: uppercase key rejected" "$(run_lib 'shopt -s nocasematch; gate_opgate_page_url')" ""
+    printf 'origin = "https://a.example.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: caller options restored" \
+        "$(run_lib 'shopt -s nocasematch; gate_opgate_page_url >/dev/null; shopt -q nocasematch && shopt -qu nocaseglob && echo kept')" "kept"
+    printf 'origin = "https://a.exa\0mple.test"\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: NUL in host" "$(run_lib 'gate_opgate_page_url')" ""
+    printf 'origin = "https://a.example.test"\n# \0\n' > "$OPGATE_TEST_CONF"
+    assert_eq "page url: NUL anywhere" "$(run_lib 'gate_opgate_page_url')" ""
     teardown
 }
 
 test_opgate_messages_carry_page_url() {
     _disp_setup
-    _with_opgate; _page_conf
+    _with_opgate
+    out="$(bash "$REPO/bin/1p" unlock 2>&1 </dev/null)"
+    assert_eq "page url: 1p unlock, no config" "$out" "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page."
+    _page_conf
     out="$(unlock 1p 2>&1 </dev/null)"
     assert_eq "page url: unlock 1p" "$out" "1p: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token. Page: https://opgate.example.test"
     out="$(lock 1p 2>&1)"
@@ -526,6 +552,8 @@ test_opgate_messages_carry_page_url() {
     assert_eq "page url: invalid origin leaves text" "$out" "1p: managed by opgate. Unlock on the opgate page; enrol tokens with opgate-admin enroll-token."
     out="$(lock 1p 2>&1)"
     assert_not_contains "page url: invalid origin lock" "$out" "Page:"
+    out="$(bash "$REPO/bin/1p" unlock 2>&1 </dev/null)"
+    assert_eq "page url: 1p unlock, invalid origin" "$out" "1p: opgate manages 1Password on this host. Arm projects or open access on the opgate page."
     teardown
 }
 
@@ -550,6 +578,18 @@ test_gate_ssh_opgate_group() {
     rm -f "$HOME/.ssh/agent-gate.pub"
     bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1
     assert_contains "opgate ssh: no .pub -> private key path" "$(grep '^ssh ' "$XDG_RUNTIME_DIR/stub.log" | tail -1)" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$gs"
+    # a .pub that is a directory or unreadable does not count
+    rm -f "$HOME/.ssh/agent-gate.pub"; mkdir "$HOME/.ssh/agent-gate.pub"
+    bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1
+    assert_contains "opgate ssh: .pub dir -> private key path" "$(grep '^ssh ' "$XDG_RUNTIME_DIR/stub.log" | tail -1)" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$gs"
+    rmdir "$HOME/.ssh/agent-gate.pub"
+    # neither identity file: refuse before running ssh
+    rm -f "$HOME/.ssh/agent-gate"; : > "$XDG_RUNTIME_DIR/stub.log"
+    out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh: no identity rc" "$rc" "2"
+    assert_eq "opgate ssh: no identity msg" "$out" "gate-ssh: no readable identity for opgate group grp.1 at $HOME/.ssh/agent-gate.pub or $HOME/.ssh/agent-gate; install the group's matching public key at $HOME/.ssh/agent-gate.pub"
+    assert_eq "opgate ssh: no identity, ssh not run" "$(grep -c '^ssh ' "$XDG_RUNTIME_DIR/stub.log")" "0"
+    : > "$HOME/.ssh/agent-gate"
     # ssh's own exit code passes through; 255 adds the unlock hint
     stub ssh 'exit 3'
     out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
@@ -588,6 +628,12 @@ test_gate_ssh_opgate_group_unusable() {
     out="$(bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
     assert_exit "opgate ssh broker gone: rc" "$rc" "1"
     assert_contains "opgate ssh broker gone: old path" "$out" "$lockmsg"
+    # an owner-matching OPGATE_SOCKET override does not stand in for the fixed broker socket
+    _bind_sock "$TMP/alt.sock"
+    out="$(OPGATE_SOCKET="$TMP/alt.sock" bash "$REPO/bin/gate-ssh" root@host uptime 2>&1)"; rc=$?
+    assert_exit "opgate ssh override only: rc" "$rc" "1"
+    assert_eq "opgate ssh override only: msg" "$out" "gate-ssh: no usable opgate SSH socket at $gs; using the old gate"$'\n'"$lockmsg"
+    assert_eq "opgate ssh override only: ssh not run" "$(grep -c '^ssh ' "$XDG_RUNTIME_DIR/stub.log")" "0"
     # old path still works once the old agent holds the key
     stub ssh-add 'exit 0'
     bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1; assert_exit "opgate ssh fallback unlocked rc" "$?" "0"

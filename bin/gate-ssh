@@ -21,7 +21,14 @@ if [[ -n "$group" ]]; then
         key="$(agent_key ssh)"
         [[ -n "$key" ]] || { echo "agent-gate: ssh gate has no key configured" >&2; exit 2; }
         # -i with the public key selects that key from the agent; no private key is read.
-        id="$key"; [[ -f "$key.pub" ]] && id="$key.pub"
+        # Without either file ssh could not pick the key and would exit 255, which the
+        # unlock hint below would misreport, so refuse here instead.
+        if [[ -f "$key.pub" && -r "$key.pub" ]]; then id="$key.pub"
+        elif [[ -f "$key" && -r "$key" ]]; then id="$key"
+        else
+            echo "gate-ssh: no readable identity for opgate group $group at $key.pub or $key; install the group's matching public key at $key.pub" >&2
+            exit 2
+        fi
         target="$1"; shift
         rc=0
         env SSH_AUTH_SOCK="$osock" ssh \

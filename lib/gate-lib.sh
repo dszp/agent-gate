@@ -120,20 +120,29 @@ gate_opgate_classify() {
 }
 gate_opgate_present() { gate_opgate_classify; [[ "$GATE_OPGATE" == present ]]; }
 
-# The opgate page origin, from the first `origin = "https://..."` line of opgate's
-# config (world-readable). It ends up in messages the owner may click, so anything
-# beyond scheme, host and optional port is refused: print nothing rather than a
-# URL with a path, credentials or quotes in it. Bash builtins only.
-gate_opgate_page_url() {
+# The opgate page origin: the first `origin = "https://..."` line of opgate's
+# config (world-readable) whose value passes the filter below; an invalid
+# candidate is skipped, not fatal. It ends up in messages the owner may click,
+# so anything beyond scheme, host and optional port is refused. Bash builtins
+# only. The body is a subshell so LC_ALL=C (byte ranges, so [A-Za-z] cannot
+# match an accented letter) and case-sensitive matching stay scoped to it and
+# never leak into, or inherit from, the caller.
+gate_opgate_page_url() (
+    LC_ALL=C
+    shopt -u nocasematch nocaseglob
     gate_opgate_classify
-    local line url="" re='^[[:space:]]*origin[[:space:]]*=[[:space:]]*"(https://[^"]*)"[[:space:]]*(#.*)?$'
+    local all line url re='^[[:space:]]*origin[[:space:]]*=[[:space:]]*"(https://[^"]*)"[[:space:]]*(#.*)?$'
     [[ -r "$GATE_OPGATE_CONF" ]] || return 0
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" =~ $re ]] && { url="${BASH_REMATCH[1]}"; break; }
-    done < "$GATE_OPGATE_CONF"
-    [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && printf '%s' "$url"
+    # One read up to a NUL: rc 0 means it found one, and `read` would silently
+    # drop it from a line, so a file with a NUL yields no URL at all.
+    IFS= read -r -d '' all < "$GATE_OPGATE_CONF" && return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ $re ]] || continue
+        url="${BASH_REMATCH[1]}"
+        [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] && { printf '%s' "$url"; return 0; }
+    done <<< "$all"
     return 0
-}
+)
 gate_opgate_page_suffix() { # -> " Page: <url>", or nothing when the URL is unknown
     local url; url="$(gate_opgate_page_url)"
     [[ -n "$url" ]] && printf ' Page: %s' "$url"
@@ -141,12 +150,14 @@ gate_opgate_page_suffix() { # -> " Page: <url>", or nothing when the URL is unkn
 }
 
 # An opgate SSH group's agent socket. It must pass the same owner check as the
-# broker socket, and the broker itself must be present. Prints the path either way.
+# broker socket, and the fixed broker socket itself must pass it too: unlike
+# 1p, the SSH route ignores an OPGATE_SOCKET override. Prints the path either way.
 gate_opgate_ssh_sock() { # <group> -> socket path; rc 0 usable | 1 not
     gate_opgate_classify
     local sock="$_GATE_OPGATE_DIR/ssh-$1.sock"
     printf '%s' "$sock"
-    [[ "$GATE_OPGATE" == present ]] && _gate_opgate_ok "$sock" "$_GATE_OPGATE_OWNER"
+    _gate_opgate_ok "$_GATE_OPGATE_DIR/opgate.sock" "$_GATE_OPGATE_OWNER" \
+        && _gate_opgate_ok "$sock" "$_GATE_OPGATE_OWNER"
 }
 gate_opgate_warn() { # one stderr line before falling back to the old gate
     gate_opgate_classify
