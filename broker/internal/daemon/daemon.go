@@ -32,6 +32,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
+	"github.com/dszp/agent-gate/broker/internal/web"
 )
 
 const (
@@ -61,7 +62,7 @@ type broker struct {
 	openWork           map[*openInvocation]struct{}
 	budgetReservations map[budgetReservation]int
 	webMu              sync.RWMutex
-	decisionMu         sync.Mutex // shared by every origin's page
+	decisionMu         web.DecisionLock // shared by every origin's page
 	ctx                context.Context
 	mu                 sync.Mutex
 	cfg                *config.Config
@@ -578,14 +579,48 @@ func (b *broker) newPusher(cfg *config.Config) *notify.Pushover {
 		NotifyMax: min(10, cfg.NotifyMax), NotifyWindow: max(10*time.Minute, cfg.NotifyWindow)}
 }
 
+// servePage records the request's arrival before waiting behind a reload,
+// and gives up that wait at web.AdmissionMax, so neither admission wait can
+// push a decision past the write deadline.
 func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {
-	b.webMu.RLock()
+	arrived := time.Now()
+	if !b.rlockWebBy(arrived.Add(web.AdmissionMax)) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	defer b.webMu.RUnlock()
+	r = web.WithArrival(r, arrived)
 	if b.ctx.Err() != nil {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	b.page.ServeHTTP(w, r)
+}
+
+// rlockWebBy takes webMu for reading unless deadline passes first. A late
+// acquisition by the helper goroutine is released at once.
+func (b *broker) rlockWebBy(deadline time.Time) bool {
+	if b.webMu.TryRLock() {
+		return true
+	}
+	got, abandoned := make(chan struct{}), make(chan struct{})
+	go func() {
+		b.webMu.RLock()
+		select {
+		case got <- struct{}{}:
+		case <-abandoned:
+			b.webMu.RUnlock()
+		}
+	}()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case <-got:
+		return true
+	case <-t.C:
+		close(abandoned)
+		return false
+	}
 }
 
 func (b *broker) hasPasskey(id string) bool {

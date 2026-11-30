@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
+	"github.com/dszp/agent-gate/broker/internal/web"
 )
 
 // Final review I5: refused requests are rate-limited per UID and the
@@ -437,4 +439,46 @@ func mustRef(t *testing.T, s string) manifest.Ref {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// Final review I3: a page request that waits behind a reload or another
+// decision gives up at its admission deadline, counted from arrival,
+// instead of committing after the HTTP write deadline.
+func TestAdmissionWaitsAreDeadlineAware(t *testing.T) {
+	f := newFixture(t)
+	key := f.key()
+	old := web.AdmissionMax
+	web.AdmissionMax = 300 * time.Millisecond
+	t.Cleanup(func() { web.AdmissionMax = old })
+	serve := func(path string, body any) *httptest.ResponseRecorder {
+		data, _ := json.Marshal(body)
+		r := httptest.NewRequest(http.MethodPost, "https://"+testHost+path, bytes.NewReader(data))
+		r.RemoteAddr = "100.64.0.9:41000"
+		r.Header.Set("Origin", "https://"+testHost)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		f.b.servePage(w, r)
+		return w
+	}
+	begin := f.page("/api/begin", map[string]any{"arm": "1h"})
+	f.b.webMu.Lock() // a reload in progress
+	start := time.Now()
+	w := serve("/api/finish", json.RawMessage(f.finishBody(key, begin)))
+	f.b.webMu.Unlock()
+	if w.Code != http.StatusServiceUnavailable || time.Since(start) > 2*time.Second {
+		t.Fatalf("finish behind a reload: %d after %v", w.Code, time.Since(start))
+	}
+	f.b.decisionMu.Lock() // another decision in progress
+	w = serve("/api/finish", json.RawMessage(f.finishBody(key, begin)))
+	f.b.decisionMu.Unlock()
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "nothing was changed") {
+		t.Fatalf("finish behind a decision: %d %s", w.Code, w.Body.String())
+	}
+	if f.b.grants.Armed() {
+		t.Fatal("a request that timed out in admission armed the broker")
+	}
+	// Once free, the same challenge still works: nothing consumed it.
+	if w = serve("/api/finish", json.RawMessage(f.finishBody(key, begin))); w.Code != http.StatusOK {
+		t.Fatalf("finish after the waits: %d %s", w.Code, w.Body.String())
+	}
 }

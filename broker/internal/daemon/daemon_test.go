@@ -243,6 +243,12 @@ func (f *fixture) approve(key softwareKey, selection map[string]any, prf []byte)
 
 func (f *fixture) finish(key softwareKey, begin *httptest.ResponseRecorder, prf []byte) *httptest.ResponseRecorder {
 	f.t.Helper()
+	return f.page("/api/finish", json.RawMessage(f.finishBody(key, begin, prf...)))
+}
+
+// finishBody is the page's /api/finish body for begin, signed by key.
+func (f *fixture) finishBody(key softwareKey, begin *httptest.ResponseRecorder, prf ...byte) []byte {
+	f.t.Helper()
 	var x struct{ Challenge string }
 	if err := json.Unmarshal(begin.Body.Bytes(), &x); err != nil {
 		f.t.Fatal(err)
@@ -257,7 +263,8 @@ func (f *fixture) finish(key softwareKey, begin *httptest.ResponseRecorder, prf 
 		f.t.Fatal(err)
 	}
 	enc := base64.RawURLEncoding.EncodeToString
-	return f.page("/api/finish", map[string]string{"id": key.pk.ID, "clientDataJSON": enc(cd), "authenticatorData": enc(ad), "signature": enc(sig), "prf": enc(prf)})
+	body, _ := json.Marshal(map[string]string{"id": key.pk.ID, "clientDataJSON": enc(cd), "authenticatorData": enc(ad), "signature": enc(sig), "prf": enc(prf)})
+	return body
 }
 
 func (f *fixture) arm() {

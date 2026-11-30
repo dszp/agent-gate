@@ -18,6 +18,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
@@ -135,7 +136,7 @@ type Deps struct {
 	WrapState func(id string) WrapView
 	// DecisionMu serializes decisions across every origin's page (Ruling S).
 	// Nil gives this page its own.
-	DecisionMu *sync.Mutex
+	DecisionMu *DecisionLock
 }
 
 // RefVerificationError reports deferred references that kept an approval
@@ -184,6 +185,69 @@ func (e *ApplyRefusal) Message() string {
 	return e.Reason + "; no approval, unlock or grant was recorded, but these were saved: " + strings.Join(e.Changed, ", ")
 }
 
+// AdmissionMax is how long a page request may wait to be admitted (behind a
+// reload or another decision) counted from its arrival. It leaves the
+// response reserve inside the server's 45 s write deadline.
+var AdmissionMax = 40 * time.Second
+
+type arrivalKey struct{}
+
+// WithArrival records when a request reached the server, before any wait
+// for admission, so the page's deadlines count that wait.
+func WithArrival(r *http.Request, t time.Time) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), arrivalKey{}, t))
+}
+
+func arrival(r *http.Request) time.Time {
+	if t, ok := r.Context().Value(arrivalKey{}).(time.Time); ok {
+		return t
+	}
+	return time.Now()
+}
+
+// DecisionLock is a mutex whose waits can give up at a deadline. The zero
+// value is unlocked.
+type DecisionLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *DecisionLock) init() { l.once.Do(func() { l.ch = make(chan struct{}, 1) }) }
+
+// Lock waits without a deadline.
+func (l *DecisionLock) Lock() { l.init(); l.ch <- struct{}{} }
+
+// LockBy waits until deadline and reports whether it took the lock.
+func (l *DecisionLock) LockBy(deadline time.Time) bool {
+	l.init()
+	select {
+	case l.ch <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case l.ch <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// TryLock takes the lock only if it is free.
+func (l *DecisionLock) TryLock() bool {
+	l.init()
+	select {
+	case l.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *DecisionLock) Unlock() { <-l.ch }
+
 // WrapView is one passkey's PRF state: State is "proven" (an unwrap proved
 // the current durable wrap), "not yet" (a wrap exists, unproven) or "none";
 // PRF holds the per-platform unwrap results proven against that wrap.
@@ -209,7 +273,7 @@ type server struct {
 	mux     *http.ServeMux
 
 	beginRate, regRate, refusedRate limiter
-	decisionMu                      *sync.Mutex
+	decisionMu                      *DecisionLock
 
 	mu   sync.Mutex
 	regs map[string]regEntry // registration challenge -> how it was authorized
@@ -232,7 +296,7 @@ func New(d Deps) http.Handler {
 		regs: map[string]regEntry{}, held: map[string]heldCred{}, decisionMu: d.DecisionMu,
 	}
 	if s.decisionMu == nil {
-		s.decisionMu = &sync.Mutex{}
+		s.decisionMu = &DecisionLock{}
 	}
 	for _, n := range d.Config.AllowedNodes {
 		if n != "" {
@@ -1378,7 +1442,7 @@ func unb64(s string) ([]byte, error) {
 
 func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 	var req finishReq
-	start := time.Now()
+	start := arrival(r)
 	// Not strict: other fields are ignored, never read. What runs comes
 	// from the challenge table alone.
 	if !decode(w, r, &req, false) {
@@ -1415,7 +1479,10 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusForbidden, "the passkey assertion did not verify")
 		return
 	}
-	s.decisionMu.Lock()
+	if !s.decisionMu.LockBy(start.Add(AdmissionMax)) {
+		apiError(w, http.StatusServiceUnavailable, "another approval is still running; nothing was changed; try again")
+		return
+	}
 	defer s.decisionMu.Unlock()
 	// The signer may have been removed or replaced while this request waited
 	// for the decision lock; the check above is stale by then.
@@ -1570,7 +1637,10 @@ func (s *server) deny(w http.ResponseWriter, r *http.Request) {
 		countAvailable = false
 		return
 	}
-	s.decisionMu.Lock()
+	if !s.decisionMu.LockBy(arrival(r).Add(AdmissionMax)) {
+		apiError(w, http.StatusServiceUnavailable, "another approval is still running; nothing was denied; try again")
+		return
+	}
 	defer s.decisionMu.Unlock()
 	live := map[string]bool{}
 	for _, p := range s.d.Store.Pending() {
