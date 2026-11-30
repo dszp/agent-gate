@@ -43,11 +43,23 @@ The agent never runs `unlock`. It calls the gated wrappers, which work only whil
 - `gate-ssh user@host 'cmd'`: SSH through the gated key. This is what serves the built-in `ssh` gate — there's no other command for it. It runs `ssh -F /dev/null`, so `~/.ssh/config` is ignored: host aliases, `ProxyJump` and per-host options don't apply. Use the full hostname.
 - `1p read op://vault/item/field`: read a 1Password secret (also `inject`, `whoami`, and `item`/`document` get/list/create/edit/delete). `run`, `signin`, and the account-admin verbs stay blocked regardless of unlock state.
 
+If opgate runs on the host, `1p` passes these verbs to it instead (see [opgate](#opgate)).
+
 If a gate isn't unlocked, the wrapper refuses and names who to ask:
 
 ```
 LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
 ```
+
+## opgate
+
+opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains them. The owner approves requests with a passkey on a web page. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
+
+When `/run/opgate/opgate.sock` exists, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` run `opgate` with the same arguments, and `1p -p <profile>` becomes `--account <profile>`. Name your opgate accounts after your `1p` profiles if you use `-p`. `1p unlock` and `1p enroll` point to the opgate page and `opgate-admin`. `1p internal-token` exits 2: read secrets with `opgate read` instead. When opgate stops, its socket goes away and `1p` uses the old gate again.
+
+Your user must be in the `opgate-clients` group to reach the socket. After the installer adds you, log in again; until then `1p` can't see the socket and keeps using the old gate.
+
+Give agents [`broker/skill/opgate.md`](broker/skill/opgate.md). It tells them when to give a reason, how to write ID-only refs, when to wait for approval, and what each failure word means.
 
 ## Adding your own gate
 
@@ -71,7 +83,7 @@ All settings live in `~/.config/agent-gate/config`. The file itself is optional 
 
 ## Security model
 
-Read [`docs/security-model.md`](docs/security-model.md) before pointing this at an agent you don't fully trust: what makes the SSH gate a hard boundary, why the SSH passphrase must never be stored in 1Password, and what the command allowlists do and don't stop.
+Read [`docs/security-model.md`](docs/security-model.md) before pointing this at an agent you don't fully trust: what makes the SSH gate a hard boundary, why the SSH passphrase must never be stored in 1Password, what the command allowlists do and don't stop, and what opgate protects and what it needs from the host.
 
 ## Tests
 

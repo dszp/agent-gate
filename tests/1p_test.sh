@@ -30,6 +30,9 @@ OP
     chmod +x "$TMP/bin/op" "$TMP/bin/systemd-run" "$TMP/bin/systemctl"
     export PATH="$TMP/bin:$PATH"
     export GATE_OP_BIN="$TMP/bin/op"   # 1p reads via $GATE_OP_BIN (real op in prod); tests use the stub
+    # A host running opgate has /run/opgate/opgate.sock; point 1p at a path that
+    # does not exist so the legacy tests never route through a real broker.
+    export OPGATE_SOCKET="$TMP/run/no-opgate.sock"
 }
 teardown() { rm -rf "$TMP"; }
 
@@ -396,6 +399,126 @@ test_unlock_all_by_default() {
     teardown
 }
 
+# ---- opgate routing ---------------------------------------------------------
+# with_opgate: bind a real Unix socket (1p checks -S) and put a fake opgate
+# client on PATH that records its argv one per line, and whether it saw a token.
+with_opgate() {
+    export OPGATE_SOCKET="$TMP/opgate.sock"
+    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$OPGATE_SOCKET"
+    cat > "$TMP/bin/opgate" <<'OPG'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$XDG_RUNTIME_DIR/opgate.argv"
+echo "TOKEN=${OP_SERVICE_ACCOUNT_TOKEN:-none}" > "$XDG_RUNTIME_DIR/opgate.env"
+echo "opgate-ran"
+exit "${FAKE_OPGATE_RC:-0}"
+OPG
+    chmod +x "$TMP/bin/opgate"
+}
+opgate_argv() { cat "$XDG_RUNTIME_DIR/opgate.argv" 2>/dev/null; }
+
+test_opgate_read_routes() {
+    setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    GATE_1P_PASSPHRASE=pw run unlock acme 15m >/dev/null 2>&1   # a legacy token is live
+    with_opgate
+    out="$(run read op://x/y/z)"; rc=$?
+    assert_exit "opgate read exit" "$rc" "0"
+    assert_eq "opgate read stdout" "$out" "opgate-ran"
+    assert_eq "opgate read argv" "$(opgate_argv)" $'read\nop://x/y/z'
+    assert_eq "opgate read gets no token" "$(cat "$XDG_RUNTIME_DIR/opgate.env")" "TOKEN=none"
+    [[ -s "$XDG_RUNTIME_DIR/op.log" ]] && { FAIL=$((FAIL+1)); echo "FAIL op ran while opgate is present"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_opgate_args_unchanged() {
+    setup
+    with_opgate
+    run item get "My Item" --vault "Two Words" '--fields=a,b' >/dev/null; rc=$?
+    assert_exit "opgate item exit" "$rc" "0"
+    assert_eq "opgate item argv" "$(opgate_argv)" $'item\nget\nMy Item\n--vault\nTwo Words\n--fields=a,b'
+    for v in inject whoami document environment; do
+        run "$v" a >/dev/null
+        assert_eq "opgate routes $v" "$(opgate_argv)" "$v"$'\na'
+    done
+    FAKE_OPGATE_RC=77 run read --wait 3m op://v/i/f >/dev/null; rc=$?
+    assert_exit "opgate exit status passes through" "$rc" "77"
+    assert_eq "opgate --wait passes through" "$(opgate_argv)" $'read\n--wait\n3m\nop://v/i/f'
+    teardown
+}
+
+test_opgate_profile_becomes_account() {
+    setup
+    with_opgate
+    run -p acme read op://x/y/z >/dev/null; rc=$?
+    assert_exit "opgate -p exit" "$rc" "0"
+    assert_eq "opgate -p argv" "$(opgate_argv)" $'read\n--account\nacme\nop://x/y/z'
+    run --profile acme item list --vault V >/dev/null
+    assert_eq "opgate --profile argv" "$(opgate_argv)" $'item\n--account\nacme\nlist\n--vault\nV'
+    teardown
+}
+
+test_opgate_internal_token_refused() {
+    setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    GATE_1P_PASSPHRASE=pw run unlock acme 15m >/dev/null 2>&1
+    with_opgate
+    out="$(run internal-token acme 2>"$TMP/err_it")"; rc=$?
+    assert_exit "opgate internal-token exit" "$rc" "2"
+    assert_eq "opgate internal-token stdout empty" "$out" ""
+    assert_contains "opgate internal-token guidance" "$(cat "$TMP/err_it")" "opgate read"
+    out="$(run internal-token p 2>&1)"; rc=$?
+    assert_exit "opgate internal-token unknown profile exit" "$rc" "2"
+    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL internal-token reached opgate"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_opgate_unlock_enroll_point_elsewhere() {
+    setup
+    with_opgate
+    out="$(GATE_1P_PASSPHRASE=pw run unlock 2>&1 </dev/null)"; rc=$?
+    assert_exit "opgate unlock exit" "$rc" "2"
+    assert_contains "opgate unlock guidance" "$out" "opgate page"
+    out="$(printf 'V\nops_x\n' | GATE_1P_PASSPHRASE=pw run enroll acme 2>&1)"; rc=$?
+    assert_exit "opgate enroll exit" "$rc" "2"
+    assert_contains "opgate enroll guidance" "$out" "opgate-admin enroll-token"
+    [[ -e "$HOME/.config/agent-gate/1p/acme.enc" ]] && { FAIL=$((FAIL+1)); echo "FAIL enroll wrote a blob under opgate"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_opgate_blocked_verbs_stay_blocked() {
+    setup
+    with_opgate
+    for bad in "run env" "signin" "vault list"; do
+        out="$(run $bad 2>&1)"; rc=$?
+        assert_exit "opgate blocked '$bad' exit" "$rc" "2"
+        assert_contains "opgate blocked '$bad' text" "$out" "blocked by 1p gate"
+    done
+    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL blocked verb reached opgate"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_opgate_regular_file_is_not_a_socket() {
+    setup
+    with_opgate
+    rm -f "$OPGATE_SOCKET"; : > "$OPGATE_SOCKET"   # a stray file, not a listening broker
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    out="$(run read op://Agent-Test/x/y 2>&1)"; rc=$?
+    assert_exit "non-socket falls back to legacy exit" "$rc" "3"
+    assert_contains "non-socket falls back to legacy text" "$out" "LOCKED"
+    [[ -e "$XDG_RUNTIME_DIR/opgate.argv" ]] && { FAIL=$((FAIL+1)); echo "FAIL regular file routed to opgate"; } || PASS=$((PASS+1))
+    teardown
+}
+
+test_opgate_client_missing() {
+    setup
+    with_opgate
+    rm -f "$TMP/bin/opgate"
+    out="$(PATH="$TMP/bin:/usr/bin:/bin" run read op://x/y/z 2>&1)"; rc=$?
+    assert_exit "opgate missing exit" "$rc" "2"
+    assert_contains "opgate missing text" "$out" "not on PATH"
+    teardown
+}
+
 test_help; test_status_empty; test_parse_timeout_default
 test_enroll_writes_encrypted; test_enroll_rejects_bad_token
 test_unlock_writes_tmpfs; test_unlock_wrong_passphrase; test_unlock_write_fails_closed; test_unlock_partial_write_scrubs_token; test_unlock_rejects_unknown_arg
@@ -408,4 +531,7 @@ test_unlock_passphrase_from_fd; test_unlock_all_by_default; test_whoami_all_when
 test_internal_token_unlocked; test_internal_token_locked
 test_profiles_lists_enrolled
 test_vaults_unlocked; test_vaults_locked
+test_opgate_read_routes; test_opgate_args_unchanged; test_opgate_profile_becomes_account
+test_opgate_internal_token_refused; test_opgate_unlock_enroll_point_elsewhere
+test_opgate_blocked_verbs_stay_blocked; test_opgate_regular_file_is_not_a_socket; test_opgate_client_missing
 echo "-----"; echo "PASS=$PASS FAIL=$FAIL"; [[ "$FAIL" -eq 0 ]]
