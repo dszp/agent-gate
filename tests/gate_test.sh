@@ -519,7 +519,7 @@ test_opgate_page_url() {
     if [[ -n "$loc" ]]; then
         assert_eq "page url: accented host rejected ($loc)" "$(LC_ALL="$loc" run_lib 'gate_opgate_page_url')" ""
     else
-        FAIL=$((FAIL+1)); echo "FAIL page url: no UTF-8 locale to test with"
+        echo "SKIP page url: accented host under en_US.UTF-8 (locale not installed)"
     fi
     printf 'origin = "HTTPS://a.example.test"\n' > "$OPGATE_TEST_CONF"
     assert_eq "page url: uppercase scheme rejected" "$(run_lib 'shopt -s nocasematch nocaseglob; gate_opgate_page_url')" ""
@@ -580,8 +580,11 @@ test_gate_ssh_opgate_group() {
     assert_contains "opgate ssh: no .pub -> private key path" "$(grep '^ssh ' "$XDG_RUNTIME_DIR/stub.log" | tail -1)" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$gs"
     # a .pub that is a directory or unreadable does not count
     rm -f "$HOME/.ssh/agent-gate.pub"; mkdir "$HOME/.ssh/agent-gate.pub"
-    bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1
-    assert_contains "opgate ssh: .pub dir -> private key path" "$(grep '^ssh ' "$XDG_RUNTIME_DIR/stub.log" | tail -1)" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$gs"
+    : > "$XDG_RUNTIME_DIR/stub.log"
+    bash "$REPO/bin/gate-ssh" root@host uptime >/dev/null 2>&1; rc=$?
+    assert_exit "opgate ssh: .pub dir rc" "$rc" "0"
+    assert_eq "opgate ssh: .pub dir -> one ssh call" "$(grep -c '^ssh ' "$XDG_RUNTIME_DIR/stub.log")" "1"
+    assert_contains "opgate ssh: .pub dir -> private key path" "$(grep '^ssh ' "$XDG_RUNTIME_DIR/stub.log")" "-i $HOME/.ssh/agent-gate -o IdentityAgent=$gs"
     rmdir "$HOME/.ssh/agent-gate.pub"
     # neither identity file: refuse before running ssh
     rm -f "$HOME/.ssh/agent-gate"; : > "$XDG_RUNTIME_DIR/stub.log"
