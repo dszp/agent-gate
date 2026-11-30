@@ -43,6 +43,10 @@ dsetup() {
         shift 3
         exec /usr/bin/timeout --foreground 1 \"\$@\"
     fi
+    if [[ \$1 == --signal=KILL && \$2 == 30s && -e '$TMP/status_hangs' ]]; then
+        shift 2
+        exec /usr/bin/timeout --signal=KILL 2s \"\$@\"
+    fi
     exec /usr/bin/timeout \"\$@\""
     stub getent 'exit 2'
 }
@@ -63,7 +67,9 @@ admin_tree() { # [build_source line]
 echo "opgate \$*" >> "$L"
 [[ \$1 == admin ]] || exit 64
 case "\$2" in
-  status) echo "daemon ok";;
+  status) if [[ -e "$TMP/status_hangs" ]]; then exec /usr/bin/sleep 30; fi
+          if [[ -e "$TMP/status_retry" ]]; then rm "$TMP/status_retry"; exit 1; fi
+          echo "daemon ok";;
   request) [[ "\$*" == *--subject-file* ]] && cp "\${@: -5:1}" "$TMP/subject.seen" 2>/dev/null
            if [[ -e "$TMP/hold_request" ]]; then
                stat -Lc '%a' /proc/self/fd/1 >"$TMP/reply_mode"
@@ -287,19 +293,24 @@ assert_build_argv() {
     local b="$R/var/lib/opgate-build" work arg
     local -a actual common
     mapfile -d '' -t actual <"$TMP/argv.build"
-    arg="${actual[12]}"
-    work="${arg#--property=BindPaths=}"
-    work="${work%%/cache:/cache:*}"
+    for arg in "${actual[@]}"; do
+        if [[ "$arg" == --property=BindPaths=* ]]; then
+            work="${arg#--property=BindPaths=}"
+            work="${work%%/cache:/cache:*}"
+            break
+        fi
+    done
     assert_eq "unit gets fresh private build paths" "${work%/*}" "$b"
     assert_eq "fresh build directory naming" "${work##*/install.????????}" ""
     common=(--wait --pipe --collect
         --property=DynamicUser=yes --property=TemporaryFileSystem=/
-        --property=PrivateDevices=yes --property=PrivateNetwork=yes
+        --property=DevicePolicy=closed "--property=DeviceAllow=/dev/null rw"
+        --property=BindLogSockets=no --property=PrivateNetwork=yes
         --property=NoNewPrivileges=yes --property=CapabilityBoundingSet=
         --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker
-        "--property=BindReadOnlyPaths=$b/agent-gate:/src:norbind $R/usr/local/go:/go:norbind $b/modcache:/modcache:norbind"
+        "--property=BindReadOnlyPaths=$b/agent-gate:/src:norbind $R/usr/local/go:/go:norbind $b/modcache:/modcache:norbind /dev/null"
         "--property=BindPaths=$work/cache:/cache:norbind $work/tmp:/build-tmp:norbind $work/output:/out:norbind"
-        "--property=RootDirectory=$work/root" --property=MountAPIVFS=no
+        --property=ExecSearchPath=/go/bin --property=MountAPIVFS=no
         --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp
         --setenv=XDG_CONFIG_HOME=/build-tmp/config
         --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly
@@ -309,6 +320,11 @@ assert_build_argv() {
         "$(printf '%s\n' "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
     assert_eq "exact systemd-run module check argv" "$(tr '\0' '\n' <"$TMP/argv.mod")" \
         "$(printf '%s\n' "${common[@]}" mod edit -json)"
+    local properties
+    properties="$(printf '%s\n' "${actual[@]}")"
+    assert_not_contains "builder omits PrivateDevices" "$properties" '--property=PrivateDevices='
+    assert_not_contains "builder omits RootDirectory" "$properties" '--property=RootDirectory='
+    assert_contains "builder disables journal socket binds" "$properties" '--property=BindLogSockets=no'
 }
 
 test_build_artifact_checks() {
@@ -800,10 +816,11 @@ test_signal_during_request() {
 }
 
 test_systemd_active_cutover() {
-    dsetup
+    dsetup; admin_tree
     local out rc=0 units="$R/etc/systemd/system" marker="$R/var/lib/opgate-build/.systemd-reload"
     local cutover="stop opgate.service, start opgate-admin.socket, then start opgate.service" commands
-    mkdir -p "$units"
+    local outage="opgate may be down; rerun install.sh to resume"
+    rm "$units/opgate-admin.socket"
     printf '[Service]\n# legacy service without socket activation\n' >"$units/opgate.service"
     touch "$TMP/active"
     out="$("$INSTALL" --owner someone --dry-run)"
@@ -814,18 +831,33 @@ test_systemd_active_cutover() {
     out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
     assert_exit "failed socket start stops the cutover" "$rc" "1"
     assert_contains "cutover plan shown on terminal" "$out" "$cutover"
+    assert_contains "failed socket start reports outage" "$out" "$outage"
     assert_file_absent "old service has stopped" "$TMP/active"
     assert_not_contains "service never starts before socket" "$(stub_log)" "systemctl start opgate.service"
     assert_eq "failed cutover is pending" "$(test -d "$marker/cutover" && printf present)" "present"
 
     rm "$TMP/socket_fails"
+    touch "$TMP/status_hangs"
     : >"$L"
     rc=0; out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
-    assert_exit "installer retries cutover while the service is stopped" "$rc" "0"
+    assert_exit "unresponsive admin status stops the cutover" "$rc" "1"
+    assert_contains "retry cutover is confirmed while the service is stopped" "$out" "$cutover"
+    assert_contains "unresponsive admin status reports outage" "$out" "$outage"
+    assert_not_contains "unresponsive admin status prevents completion" "$out" "Done."
+    assert_eq "service start succeeded before readiness check" "$(test -e "$TMP/active" && printf active)" "active"
+    assert_contains "readiness polling has a 30-second total timeout" "$(stub_log)" "timeout --signal=KILL 30s"
+    assert_contains "readiness calls the installed admin CLI" "$(stub_log)" "opgate admin status"
+    assert_eq "unresponsive admin status preserves marker" "$(test -d "$marker/cutover" && printf present)" "present"
+
+    rm "$TMP/status_hangs"
+    touch "$TMP/status_retry"
+    : >"$L"
+    rc=0; out="$(printf 'yes\n' | script -qec "'$INSTALL' --owner someone" /dev/null 2>&1)" || rc=$?
+    assert_exit "installer succeeds when the retried status responds" "$rc" "0"
     assert_contains "retry cutover is confirmed" "$out" "$cutover"
-    commands="$(rg '^systemctl (daemon-reload|enable|start|stop)' "$L")"
+    commands="$(rg '^(systemctl (daemon-reload|enable|start|stop)|opgate admin status)' "$L")"
     assert_eq "controlled cutover sequence" "$commands" \
-        $'systemctl daemon-reload\nsystemctl enable opgate.service opgate-admin.socket\nsystemctl stop opgate.service\nsystemctl start opgate-admin.socket\nsystemctl start opgate.service'
+        $'systemctl daemon-reload\nsystemctl enable opgate.service opgate-admin.socket\nsystemctl stop opgate.service\nsystemctl start opgate-admin.socket\nsystemctl start opgate.service\nopgate admin status\nopgate admin status'
     assert_eq "socket-activated service is running" "$(test -e "$TMP/active" && printf active)" "active"
     assert_file_absent "successful cutover clears marker" "$marker"
     teardown

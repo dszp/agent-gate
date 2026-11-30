@@ -34,7 +34,7 @@ This directory installs opgate on a host. It is the only part of opgate that run
    /root/agent-gate/broker/deploy/install.sh --owner <owner>
    ```
 
-   The script lists every change and asks once for `yes` on the terminal. Rerun it to update the admin tools, units or sudoers file. It enables both units for future starts. If unit changes affect an active service, the confirmed plan stops `opgate.service`, starts `opgate-admin.socket`, then starts `opgate.service` with the listener. Have a socket-capable binary in place before confirming that cutover. An inactive first install stays inactive. A rerun retries a failed reload or resumes a cutover even when the on-disk units already match.
+   The script lists every change and asks once for `yes` on the terminal. Rerun it to update the admin tools, units or sudoers file. It enables both units for future starts. If unit changes affect an active service, the confirmed plan stops `opgate.service`, starts `opgate-admin.socket`, then starts `opgate.service` with the listener. Have a socket-capable binary in place before confirming that cutover. The installer waits up to 30 seconds for `opgate admin status` to succeed before clearing the cutover marker. If a cutover command or the readiness check fails, it exits nonzero and reports `opgate may be down; rerun install.sh to resume`. A rerun resumes the pending cutover even when the on-disk units already match. An inactive first install stays inactive. A rerun also retries a failed reload.
 
 3. Install the pinned static Go toolchain at `/usr/local/go`. Seed the module cache as an unprivileged maintainer from a reviewed checkout of the commit you plan to install. Repeat the download when its dependencies change.
 
@@ -104,7 +104,7 @@ While opgate runs, commands that change state wait for a one-time approval on th
 1. Fetches the commit by hash into root's clone `/var/lib/opgate-build/agent-gate` over HTTPS with hooks, submodule recursion, tags and redirects disabled.
 2. Checks it out detached, removes untracked files, and verifies `HEAD`. The `broker` directory and relative symlink targets must resolve inside the checkout and outside Git metadata. Absolute symlinks and local Go module replacements are refused.
 3. Reads the subject and `git diff --stat` against the installed commit (recorded in `/var/lib/opgate-build/installed-commit`) from root's clone, with terminal control characters removed.
-4. Runs both the Go module check and `go build -trimpath -buildvcs=false` as a dynamic unprivileged user in transient systemd units. The builder starts with an empty root filesystem containing only the read-only checkout, pinned toolchain and module cache, private devices, and fresh writable cache, temporary and output directories. An external `#include` in assembly cannot reach host files outside those mounts. The build runs without network access or capabilities and sets `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. Missing dependencies fail the offline build. The sandbox requires systemd 247 or later.
+4. Runs both the Go module check and `go build -trimpath -buildvcs=false` as a dynamic unprivileged user in transient systemd units. The builder starts with an empty root filesystem containing only the read-only checkout, pinned toolchain, module cache and `/dev/null`, plus fresh writable cache, temporary and output directories. The device policy is closed, with read/write access to `/dev/null`, and journal socket binds are disabled. An external `#include` in assembly cannot reach host files outside the mounts. The build runs without network access or capabilities and sets `GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOENV=off GOWORK=off`. Missing dependencies fail the offline build. The minimum supported systemd version is 257.
 5. Reads the build output into root's private staging area, hashes it, and asks for approval of the commit, subject, diff stat and SHA-256.
 6. Copies the binary to an exclusive temporary file in `/usr/local/libexec/opgate`, verifies the approved hash, and atomically installs it as root 0755. It records the commit and restarts opgate.
 
@@ -146,3 +146,63 @@ The unit applies the sandboxing in the design spec. If `op` fails under `MemoryD
 ## Tests
 
 `tests/opgate_deploy_test.sh` runs both scripts unprivileged. `OPGATE_TEST=1` with `OPGATE_ROOT=<temp dir>` prefixes every path, prints user and group changes instead of making them, simulates root ownership checks with the fixture owner, and keeps the caller's `PATH` for test doubles. Test mode refuses to run as root. Production uses absolute helper paths and `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
+
+### T18 live builder check
+
+On the deployment host, run this as root after seeding the toolchain and module cache. `go run` builds and runs a small probe with the builder's transient unit properties. It succeeds only when both readable host sentinels are absent inside the unit.
+
+```bash
+(
+    set -euo pipefail
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    build=/var/lib/opgate-build
+    work="$(mktemp -d "$build/t18.XXXXXXXX")"
+    shm= runtime=
+    trap 'rm -rf -- "$work"; rm -f -- "$shm" "$runtime"' EXIT
+    shm="$(mktemp /dev/shm/opgate-t18.XXXXXXXX)"
+    runtime="$(mktemp /run/opgate-t18.XXXXXXXX)"
+    printf 'opgate T18 sentinel\n' >"$shm"
+    printf 'opgate T18 sentinel\n' >"$runtime"
+    chmod 0644 "$shm" "$runtime"
+    mkdir -m 0755 -p "$work/src/broker"
+    mkdir -m 0777 "$work/cache" "$work/tmp" "$work/output"
+    install -d -m 0755 "$work/tmp/config/go/telemetry"
+    printf 'off\n' >"$work/tmp/config/go/telemetry/mode"
+    printf 'module example.com/opgate-t18\n\ngo 1.23.0\n' >"$work/src/broker/go.mod"
+    cat >"$work/src/broker/main.go" <<'EOF'
+package main
+
+import (
+    "fmt"
+    "os"
+)
+
+func main() {
+    for _, path := range os.Args[1:] {
+        if _, err := os.Lstat(path); !os.IsNotExist(err) {
+            fmt.Fprintf(os.Stderr, "expected %s to be absent, got %v\n", path, err)
+            os.Exit(1)
+        }
+        fmt.Printf("absent inside the builder: %s\n", path)
+    }
+}
+EOF
+    chmod -R a+rX "$work/src"
+    chmod 0644 "$work/tmp/config/go/telemetry/mode"
+    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/systemd-run --wait --pipe --collect \
+        --property=DynamicUser=yes --property=TemporaryFileSystem=/ \
+        --property=DevicePolicy=closed --property="DeviceAllow=/dev/null rw" \
+        --property=BindLogSockets=no --property=PrivateNetwork=yes \
+        --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
+        --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker \
+        --property="BindReadOnlyPaths=$work/src:/src:norbind /usr/local/go:/go:norbind $build/modcache:/modcache:norbind /dev/null" \
+        --property="BindPaths=$work/cache:/cache:norbind $work/tmp:/build-tmp:norbind $work/output:/out:norbind" \
+        --property=ExecSearchPath=/go/bin --property=MountAPIVFS=no \
+        --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp \
+        --setenv=XDG_CONFIG_HOME=/build-tmp/config \
+        --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly \
+        --setenv=GOTOOLCHAIN=local --setenv=GOPROXY=off --setenv=GOSUMDB=off \
+        --setenv=GOENV=off --setenv=GOWORK=off --setenv=CGO_ENABLED=0 \
+        /go/bin/go run -trimpath -buildvcs=false . "$shm" "$runtime" </dev/null
+)
+```

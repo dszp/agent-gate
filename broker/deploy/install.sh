@@ -295,14 +295,33 @@ mark_systemd_reload() {
     fi
 }
 
+wait_for_cutover() (
+    local opgate="$R/usr/local/libexec/opgate/opgate"
+    trusted_path "$opgate" file
+    if [[ $TEST -eq 0 ]]; then
+        trusted_path /run/opgate-admin/admin.sock socket
+        check_mode /run/opgate-admin 700
+        check_mode /run/opgate-admin/admin.sock 600
+    fi
+    # One timeout covers retries and a status call that hangs.
+    # The child Bash expands its own positional argument.
+    # shellcheck disable=SC2016
+    helper /usr/bin/timeout --signal=KILL 30s /bin/bash -p -c '
+        until "$1" admin status; do /usr/bin/sleep 1; done
+    ' bash "$opgate" </dev/null >/dev/null 2>&1
+)
+
 do_systemd() {
     if [[ "$CUTOVER" == 1 || -d "$RELOAD_MARKER" ]]; then mark_systemd_reload; fi
     helper /usr/bin/systemctl daemon-reload
     helper /usr/bin/systemctl enable opgate.service opgate-admin.socket
     if [[ "$CUTOVER" == 1 ]]; then
-        helper /usr/bin/systemctl stop opgate.service
-        helper /usr/bin/systemctl start opgate-admin.socket
-        helper /usr/bin/systemctl start opgate.service
+        if ! helper /usr/bin/systemctl stop opgate.service ||
+           ! helper /usr/bin/systemctl start opgate-admin.socket ||
+           ! helper /usr/bin/systemctl start opgate.service ||
+           ! wait_for_cutover; then
+            die "opgate may be down; rerun install.sh to resume"
+        fi
         /usr/bin/rmdir -- "$CUTOVER_MARKER"
     fi
     if [[ -d "$RELOAD_MARKER" ]]; then /usr/bin/rmdir -- "$RELOAD_MARKER"; fi
@@ -354,7 +373,7 @@ steps() {
        ! helper /usr/bin/systemctl is-enabled --quiet opgate-admin.socket; then
         local systemd_plan="reload systemd and enable opgate.service and opgate-admin.socket"
         if [[ "$CUTOVER" == 1 ]]; then
-            systemd_plan+="; stop opgate.service, start opgate-admin.socket, then start opgate.service"
+            systemd_plan+="; stop opgate.service, start opgate-admin.socket, then start opgate.service and wait up to 30 s for admin status"
         fi
         act "$systemd_plan" do_systemd
     fi

@@ -374,14 +374,16 @@ check_checkout() {
 run_go() {
     local runner=/usr/bin/systemd-run
     if [[ $TEST -eq 1 ]]; then runner="$(command -v systemd-run)"; fi
+    # ExecSearchPath makes systemd-run defer executable lookup to the unit.
     /usr/bin/env -i PATH="$PATH" "$runner" --wait --pipe --collect \
         --property=DynamicUser=yes --property=TemporaryFileSystem=/ \
-        --property=PrivateDevices=yes --property=PrivateNetwork=yes \
+        --property=DevicePolicy=closed --property="DeviceAllow=/dev/null rw" \
+        --property=BindLogSockets=no --property=PrivateNetwork=yes \
         --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
         --property=AmbientCapabilities= --property=WorkingDirectory=/src/broker \
-        --property="BindReadOnlyPaths=$CLONE:/src:norbind $R/usr/local/go:/go:norbind $B/modcache:/modcache:norbind" \
+        --property="BindReadOnlyPaths=$CLONE:/src:norbind $R/usr/local/go:/go:norbind $B/modcache:/modcache:norbind /dev/null" \
         --property="BindPaths=$WORK/cache:/cache:norbind $WORK/tmp:/build-tmp:norbind $WORK/output:/out:norbind" \
-        --property="RootDirectory=$WORK/root" --property=MountAPIVFS=no \
+        --property=ExecSearchPath=/go/bin --property=MountAPIVFS=no \
         --setenv=PATH=/go/bin --setenv=GOROOT=/go --setenv=HOME=/build-tmp --setenv=TMPDIR=/build-tmp \
         --setenv=XDG_CONFIG_HOME=/build-tmp/config \
         --setenv=GOCACHE=/cache --setenv=GOMODCACHE=/modcache --setenv=GOFLAGS=-mod=readonly \
@@ -465,9 +467,6 @@ cmd_install() {
     /usr/bin/find "$CLONE" -path "$CLONE/.git" -prune -o \
         \( -type d -o -type f \) -exec /usr/bin/chmod a+rX -- {} +
     /usr/bin/chmod -R a+rX -- "$B/modcache"
-    # Older systemd-run releases look up the executable on the host unless a
-    # RootDirectory is set. The unit mounts its temporary filesystem over it.
-    /usr/bin/mkdir -- "$WORK/root"
     /usr/bin/mkdir -m 0777 -- "$WORK/cache" "$WORK/tmp" "$WORK/output"
     # The private root has no /proc/self/exe for Go's telemetry sidecar.
     /usr/bin/install -d -m 0755 -- "$WORK/tmp/config/go/telemetry"
