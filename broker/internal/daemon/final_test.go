@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
 // Final review I5: refused requests are rate-limited per UID and the
@@ -123,5 +125,28 @@ func TestAdminSheetShowsDiffAsLines(t *testing.T) {
 	want := "--- a\n+++ b\n-op_bin = \"/usr/bin/op\"\n+op_bin = \"/tmp/op\"⟦U+202E⟧⟦U+001B⟧[2K\n\tindented"
 	if a.File != "opgate" || a.SHA256 != sum || a.Diff != want {
 		t.Fatalf("admin view %+v", a)
+	}
+}
+
+// Final review I1: the daemon stores an approved passkey only while the
+// signer is registered with the same public key, and revoke and admin
+// actions check the key as well as the ID.
+func TestSignerRecheckedByIDAndKey(t *testing.T) {
+	f := newFixture(t)
+	signer := f.key()
+	impostor := signer.pk
+	impostor.PublicKeySPKI = f.key().pk.PublicKeySPKI
+	added := store.Passkey{ID: "new-passkey", PublicKeySPKI: impostor.PublicKeySPKI, Alg: approve.AlgES256}
+	if err := f.b.addPasskey(impostor, added); err == nil {
+		t.Fatal("stored a passkey approved by a key that is not registered under that ID")
+	}
+	f.b.mu.Lock()
+	_, err := f.b.prepareApply(context.Background(), approve.Payload{Action: "revoke"}, impostor, nil, "ios")
+	f.b.mu.Unlock()
+	if err == nil {
+		t.Fatal("revoke accepted a signer whose public key does not match")
+	}
+	if err := f.b.addPasskey(signer.pk, added); err != nil {
+		t.Fatal(err)
 	}
 }

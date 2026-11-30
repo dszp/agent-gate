@@ -1543,3 +1543,34 @@ func TestOnceConfirmationShowsFullAccountAndUnresolvedName(t *testing.T) {
 		}
 	}
 }
+
+// Final review I1: a finish verified before the decision lock is refused
+// if its signer was removed while it waited, and the new passkey is not
+// stored.
+func TestAddPasskeyRefusedWhenSignerRemovedWhileWaiting(t *testing.T) {
+	e := newEnv(t)
+	old := e.withPasskey()
+	other := e.withPasskey()
+	var rb struct {
+		Challenge string `json:"challenge"`
+	}
+	e.json(e.do(http.MethodPost, "/api/register/begin", map[string]any{}), http.StatusOK, &rb)
+	nw := newSoft(t)
+	e.json(e.do(http.MethodPost, "/api/register/finish", nw.registerBody(rb.Challenge, "mac")), http.StatusOK, nil)
+	add := e.begin(map[string]any{"addPasskey": rb.Challenge})
+	mu := e.h.(*server).decisionMu
+	mu.Lock()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- e.do(http.MethodPost, "/api/finish", old.finishBody(add.Challenge)) }()
+	time.Sleep(100 * time.Millisecond) // the assertion verifies, then waits
+	if err := e.st.RemovePasskey(old.id()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Unlock()
+	if w := <-done; w.Code != http.StatusForbidden {
+		t.Fatalf("finish by a removed signer: %d %s", w.Code, w.Body.String())
+	}
+	if pks := e.st.Passkeys(); len(pks) != 1 || pks[0].ID != other.id() {
+		t.Fatalf("passkeys after refused add: %+v", pks)
+	}
+}

@@ -38,7 +38,7 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 		pages[o.RPID] = web.New(web.Deps{
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
-			Apply: b.apply, Deny: b.deny, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
+			Apply: b.apply, Deny: b.deny, AddPasskey: b.addPasskey, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
 			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what) },
 		})
 	}
@@ -70,6 +70,29 @@ func (b *broker) takeEnrollCode(code string) bool {
 	b.codeExpiry = time.Time{}
 	clear(b.codeHash[:])
 	return true
+}
+
+// signerRegistered reports whether the asserting credential is still
+// registered with the same public key. It needs b.mu.
+func (b *broker) signerRegistered(pk store.Passkey) bool {
+	return slices.ContainsFunc(b.store.Passkeys(), func(x store.Passkey) bool {
+		return x.ID == pk.ID && bytes.Equal(x.PublicKeySPKI, pk.PublicKeySPKI)
+	})
+}
+
+// addPasskey stores a credential an existing passkey approved. It runs
+// under b.mu like every other decision, so a revoke of the signer that
+// committed first wins.
+func (b *broker) addPasskey(signer, added store.Passkey) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ctx.Err() != nil {
+		return errors.New("broker shutting down")
+	}
+	if !b.signerRegistered(signer) {
+		return errors.New("the approving passkey was removed")
+	}
+	return b.store.AddPasskey(added)
 }
 
 func (b *broker) deny(ids []string) error {
@@ -165,7 +188,7 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	if b.ctx.Err() != nil {
 		return nil, errors.New("broker shutting down")
 	}
-	if !b.hasPasskey(pk.ID) {
+	if !b.signerRegistered(pk) {
 		return nil, errors.New("passkey was removed")
 	}
 	b.expireAdmin()
@@ -368,9 +391,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			return errors.New("a request changed while it was being verified; start again")
 		}
 	}
-	if !slices.ContainsFunc(b.store.Passkeys(), func(x store.Passkey) bool {
-		return x.ID == pk.ID && bytes.Equal(x.PublicKeySPKI, pk.PublicKeySPKI)
-	}) {
+	if !b.signerRegistered(pk) {
 		return errors.New("passkey was removed")
 	}
 	if b.ctx.Err() != nil {

@@ -109,8 +109,8 @@ type Deps struct {
 	// an explicitly selected unlock was applied independently.
 	//
 	// add-passkey payloads are not passed to Apply: only this package holds
-	// the new credential, and it stores it after checking it against the
-	// signed NewPasskey.
+	// the new credential. It checks it against the signed NewPasskey and
+	// hands it to AddPasskey.
 	// start is when the finish request arrived; the daemon's budget for the
 	// decision runs from there so the response fits the write deadline.
 	Apply func(start time.Time, p approve.Payload, pk store.Passkey, prf []byte, platform string) error
@@ -118,6 +118,10 @@ type Deps struct {
 	// pending rows. It runs without a passkey assertion. Deny is all-or-nothing
 	// and must error if any ID is no longer pending.
 	Deny func(ids []string) error
+	// AddPasskey stores a new credential approved by signer, under the same
+	// lock as every other decision, and must refuse if signer (ID and public
+	// key) is no longer registered. Nil stores it directly.
+	AddPasskey func(signer, added store.Passkey) error
 	// AdminPayload returns the immutable request fields to sign for an admin row.
 	AdminPayload func(id string) (approve.Payload, bool)
 	// Lock serializes locking with authorization and secret release.
@@ -1394,6 +1398,13 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 	}
 	s.decisionMu.Lock()
 	defer s.decisionMu.Unlock()
+	// The signer may have been removed or replaced while this request waited
+	// for the decision lock; the check above is stale by then.
+	if !registered(s.d.Store.Passkeys(), pk) {
+		s.audit(audit.Event{Type: "web-approve", Result: "refused", Passkey: pk.ID, Detail: "passkey removed while waiting"})
+		apiError(w, http.StatusForbidden, "this passkey is not registered")
+		return
+	}
 	p, err := s.d.Challenges.Take(challenge)
 	if err != nil {
 		s.audit(audit.Event{Type: "web-approve", Result: "refused", Passkey: pk.ID, Detail: visible(err.Error())})
@@ -1401,7 +1412,7 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.Action == "add-passkey" {
-		if err := s.storeNewPasskey(p); err != nil {
+		if err := s.storeNewPasskey(pk, p); err != nil {
 			s.audit(audit.Event{Type: "passkey-add", Result: "failed", Passkey: pk.ID, Detail: visible(err.Error())})
 			apiError(w, http.StatusConflict, err.Error())
 			return
@@ -1467,15 +1478,15 @@ func describe(p approve.Payload) string {
 // the signed NewPasskey. Matching on both matters: anyone who can reach the
 // page can hold a second registration under the same credential ID with a
 // key of their own.
-func (s *server) storeNewPasskey(p approve.Payload) error {
+func (s *server) storeNewPasskey(signer store.Passkey, p approve.Payload) error {
 	now := s.d.Clock.Now()
 	s.mu.Lock()
 	s.sweepLocked(now)
 	var found *heldCred
+	key := ""
 	for k, h := range s.held {
 		if h.pk.ID == p.NewPasskey.ID && spkiHash(h.pk.PublicKeySPKI) == p.NewPasskey.SPKISHA256 {
-			found = &h
-			delete(s.held, k)
+			found, key = &h, k
 			break
 		}
 	}
@@ -1483,7 +1494,25 @@ func (s *server) storeNewPasskey(p approve.Payload) error {
 	if found == nil {
 		return errors.New("the new passkey's registration expired; add it again")
 	}
-	return s.d.Store.AddPasskey(found.pk)
+	var err error
+	if s.d.AddPasskey != nil {
+		err = s.d.AddPasskey(signer, found.pk)
+	} else {
+		err = s.d.Store.AddPasskey(found.pk)
+	}
+	if err == nil {
+		s.mu.Lock()
+		delete(s.held, key)
+		s.mu.Unlock()
+	}
+	return err
+}
+
+// registered reports whether pk is still registered with the same public key.
+func registered(pks []store.Passkey, pk store.Passkey) bool {
+	return slices.ContainsFunc(pks, func(x store.Passkey) bool {
+		return x.ID == pk.ID && bytes.Equal(x.PublicKeySPKI, pk.PublicKeySPKI)
+	})
 }
 
 // --- deny and lock ---
