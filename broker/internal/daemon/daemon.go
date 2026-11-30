@@ -96,6 +96,14 @@ type broker struct {
 	logLimit           rateLimit
 	manifestSlots      chan struct{}
 	notifySlots        chan struct{}
+	// applying counts approvals verifying refs outside b.mu; the seal stays
+	// open for them. lockGen changes on every owner lock.
+	applying int
+	lockGen  uint64
+	// missing caches refs 1Password reported absent, by account and ref.
+	missing map[string]time.Time
+	// discoveryPending explains routing a token enrolment could not finish.
+	discoveryPending string
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -110,24 +118,22 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if err != nil {
 		return nil, err
 	}
-	if err = validateSensitive(cfg, items, st.Names()); err != nil {
-		return nil, err
-	}
 	ss, err := seal.Open(filepath.Join(stateDir, "sealed"))
 	if err != nil {
 		return nil, err
 	}
-	if cfg.RequirePRF && !ss.RequirePRFEnabled() {
-		ev := st.PRFEvidence()
-		if !ev.IOS || !ev.MacOS {
-			return nil, errors.New("require_prf needs successful iOS and macOS assertions")
+	if _, err = validateSensitive(cfg, items, st.Names(), ss.Has); err != nil {
+		return nil, err
+	}
+	proofs := map[string]string{}
+	for _, pk := range st.Passkeys() {
+		proofs[pk.ID] = ""
+		if pk.WrapDurable {
+			proofs[pk.ID] = pk.VerifiedWrap
 		}
 	}
-	var credentialIDs []string
-	for _, pk := range st.Passkeys() {
-		credentialIDs = append(credentialIDs, pk.ID)
-	}
-	if err := ss.SweepPRFWraps(credentialIDs, cfg.RequirePRF); err != nil {
+	sweepDeferred, err := ss.SweepPRFWraps(proofs)
+	if err != nil {
 		return nil, err
 	}
 	salt, err := ss.PRFSalt()
@@ -143,6 +149,16 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
 	b.writeRoutes = b.names.Routes
+	b.missing = map[string]time.Time{}
+	if sweepDeferred {
+		b.log(audit.Event{Type: "wrap-sweep-deferred", Result: "deferred", Detail: "a registered PRF wrap is unproven; orphaned wraps kept"})
+	}
+	if cfg.RequirePRF && !ss.RequirePRFEnabled() {
+		if err := b.prfTransitionReady(); err != nil {
+			al.Close()
+			return nil, err
+		}
+	}
 	b.grants = grants.New(clock{}, b.wake)
 	if err = b.restoreAdmin(); err != nil {
 		al.Close()
@@ -250,6 +266,9 @@ func maxTime(a, b time.Time) time.Time {
 }
 
 func (b *broker) lockIdle() {
+	if b.applying > 0 {
+		return
+	}
 	st := b.grants.Snapshot()
 	if st.Arm.IsZero() && st.Open.IsZero() && len(st.Items) == 0 && len(b.onceKeys) == 0 {
 		b.seal.Lock()
@@ -480,9 +499,14 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	if err = b.reconcileSSH(items, func() error {
 		if cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
+			if err := b.prfTransitionReady(); err != nil {
+				return err
+			}
 			return b.seal.RequirePRF(b.store.PRFEvidence())
 		}
-		return nil
+		// A marker from an interrupted transition is completed and verified
+		// before this reload can report success.
+		return b.seal.CompleteRequirePRF()
 	}); err != nil {
 		return err
 	}
@@ -491,6 +515,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		b.cancelOpenIfChanged()
 		b.clearOnce()
 		b.seal.Lock()
+		b.lockGen++
 		b.writeRoutes = nil
 	}
 	for name, item := range b.items.Items {
@@ -523,7 +548,7 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 	if err := check(cfg.OpBin); err != nil {
 		return err
 	}
-	if err := validateSensitive(cfg, items, b.names); err != nil {
+	if _, err := validateSensitive(cfg, items, b.names, b.seal.Has); err != nil {
 		return err
 	}
 	for _, item := range items.Items {
@@ -537,9 +562,11 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 		}
 	}
 	if cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
-		ev := b.store.PRFEvidence()
-		if !ev.IOS || !ev.MacOS || !b.seal.PRFUnlocked() {
-			return errors.New("require_prf needs successful iOS and macOS assertions and an active PRF unlock")
+		if err := b.prfTransitionReady(); err != nil {
+			return err
+		}
+		if !b.seal.PRFUnlocked() {
+			return errors.New("require_prf needs an active PRF unlock")
 		}
 	}
 	return nil

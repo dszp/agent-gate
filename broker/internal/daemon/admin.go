@@ -184,7 +184,10 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 		if len(req.Args) != 0 {
 			return adminError(64, "status takes no arguments")
 		}
-		s := b.grants.Snapshot()
+		s := struct {
+			grants.Status
+			Pending []string `json:"pending,omitempty"`
+		}{b.grants.Snapshot(), b.pendingSetup()}
 		data, err := json.MarshalIndent(s, "", "  ")
 		if err != nil {
 			return adminError(70, "could not encode status")
@@ -456,13 +459,20 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 			if err == nil {
 				ctx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
 				defer cancel()
-				// Rebuild routing before using a replaced token. If discovery
-				// fails, drop the previous unlocks and require a fresh discovery.
-				err = b.discover(ctx, b.cfg, b.items)
-				if err != nil {
+				// Rebuild routing before using a replaced token. The token is
+				// durably saved, so a discovery failure is reported as pending
+				// work, never as a failed enrolment: drop the previous unlocks
+				// and let the next unlock discover again.
+				if derr := b.discover(ctx, b.cfg, b.items); derr != nil {
+					b.discoveryPending = "pending: vault discovery after enrolling " + req.Args[0] + "/" + req.Args[1] + " failed (" + derr.Error() + "); it runs again at the next unlock"
 					b.grants.Lock(grants.All())
+					b.lockGen++
 					b.cancelOpenIfChanged()
 					b.clearOnce()
+				}
+				out = "token saved\n"
+				for _, line := range b.pendingSetup() {
+					out += line + "\n"
 				}
 			}
 		}

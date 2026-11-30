@@ -530,12 +530,20 @@ confirm_config_digest() {
     applied="$(admin reload --kind "$1" --sha256 "$2" </dev/null)" && [[ "$applied" == "$2" ]]
 }
 
+# Once the PRF-only marker exists, success also needs both machine recovery
+# files gone from disk. The daemon verifies this before it confirms a reload;
+# this is root's independent check of the same fact.
+machine_recovery_gone() {
+    [[ ! -e "$R/var/lib/opgate/sealed/require-prf" ]] && return 0
+    [[ ! -e "$R/var/lib/opgate/sealed/machine.key" && ! -e "$R/var/lib/opgate/sealed/wraps/machine.bin" ]]
+}
+
 restore_config() {
     local target="$1" kind="${1##*/}" digest
     kind="${kind%.toml}"
     if prf_activation_uncertain; then
         # A missing reply can outlive the caller; machine-wrap removal is irreversible.
-        if [[ $CONFIG_PRF_RETRIED -eq 0 ]] && confirm_config_digest "$kind" "$CONFIG_SHA"; then
+        if [[ $CONFIG_PRF_RETRIED -eq 0 ]] && confirm_config_digest "$kind" "$CONFIG_SHA" && machine_recovery_gone; then
             printf 'opgate-admin: confirmed PRF-only activation of %s after retry\n' "$target" >&2
             return 0
         fi
@@ -620,6 +628,10 @@ cmd_config() {
             prf_activation_uncertain || die "daemon could not confirm reload of $kind.toml"
             CONFIG_PRF_RETRIED=1
             confirm_config_digest "$kind" "$sha" || die "daemon could not confirm reload of $kind.toml"
+        fi
+        if ! machine_recovery_gone; then
+            CONFIG_PRF_RETRIED=1
+            die "PRF-only activation left machine recovery files on disk"
         fi
         CONFIG_ROLLBACK=""
         say "Installed $kind.toml and reloaded opgate."

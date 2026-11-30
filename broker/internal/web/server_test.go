@@ -537,7 +537,13 @@ func TestPRFPassedThrough(t *testing.T) {
 	if e.applied[0].p.Unlock == nil || e.applied[0].p.Unlock.Arm != 10*time.Hour {
 		t.Fatalf("unlock %+v", e.applied[0].p.Unlock)
 	}
-	p := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+	unverified := e.addPending(refPending("/p", ref(itemID, "password"), "r"))
+	if b := e.begin(map[string]any{"approve": []string{unverified.ID}}); b.PRFSalt == "" {
+		t.Fatal("no prfSalt for a reference that still needs verification")
+	}
+	verified := refPending("/q", ref(itemID, "password"), "r")
+	verified.VerifiedRef = true
+	p := e.addPending(verified)
 	if b := e.begin(map[string]any{"approve": []string{p.ID}}); b.PRFSalt != "" {
 		t.Fatal("prfSalt sent for a payload that needs no sealed data")
 	}

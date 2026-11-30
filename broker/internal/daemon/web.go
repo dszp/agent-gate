@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/store"
 	"github.com/dszp/agent-gate/broker/internal/web"
 )
@@ -33,7 +35,7 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 		pages[o.RPID] = web.New(web.Deps{
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
-			Apply: b.apply, Deny: b.deny, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload,
+			Apply: b.apply, Deny: b.deny, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState,
 			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what) },
 		})
 	}
@@ -84,125 +86,310 @@ func (b *broker) deny(ids []string) error {
 	return nil
 }
 
+// Deferred-reference verification budget. The whole approval, including
+// commit and the response, must fit inside the page's 45 s write deadline.
+var (
+	applyBudget      = 35 * time.Second
+	discoverBudget   = 15 * time.Second
+	refLookupTimeout = 10 * time.Second
+)
+
+type refOutcome uint8
+
+const (
+	refUnchecked refOutcome = iota
+	refVerified
+	refAbsent
+)
+
+// refLookup is one op item get covering every selected unverified row that
+// names the same account, vault and item. The token is a private copy.
+type refLookup struct {
+	account, tokenName string
+	cfg                *config.Config
+	token              []byte
+	ids                []string
+	refs               []manifest.Ref
+}
+
+// applyPlan carries a validated decision from the snapshot phase to the
+// commit phase.
+type applyPlan struct {
+	p        approve.Payload
+	pk       store.Passkey
+	rows     map[string]store.Pending
+	ids      []string
+	needKey  bool
+	lockGen  uint64
+	lookups  []*refLookup
+	outcomes map[string]refOutcome
+}
+
+func pendingIdentity(p store.Pending) store.Pending {
+	return store.Pending{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Sensitive: p.Sensitive}
+}
+
 func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform string) error {
+	ctx, cancel := context.WithTimeout(b.ctx, applyBudget)
+	defer cancel()
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	plan, err := b.prepareApply(ctx, p, pk, prf, platform)
+	if err != nil || plan == nil {
+		b.lockIdle()
+		b.mu.Unlock()
+		return err
+	}
+	if len(plan.lookups) > 0 {
+		// Backend lookups run without the broker mutex against the snapshot.
+		// The seal stays as it is until the commit decides.
+		b.applying++
+		b.mu.Unlock()
+		b.runLookups(ctx, plan)
+		b.mu.Lock()
+		b.applying--
+	}
+	err = b.commitApply(plan)
+	b.lockIdle()
+	b.mu.Unlock()
+	return err
+}
+
+// prepareApply runs with b.mu held. A nil plan with a nil error means the
+// payload was fully handled.
+func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.Passkey, prf []byte, platform string) (*applyPlan, error) {
 	if b.ctx.Err() != nil {
-		return errors.New("broker shutting down")
+		return nil, errors.New("broker shutting down")
 	}
 	if !b.hasPasskey(pk.ID) {
-		return errors.New("passkey was removed")
+		return nil, errors.New("passkey was removed")
 	}
 	b.expireAdmin()
 	switch p.Action {
 	case "revoke":
 		if err := b.store.RevokeApprovals(p.Approvals); err != nil {
-			return err
+			return nil, err
 		}
 		b.log(audit.Event{Type: "revoke", Passkey: pk.ID, Result: "ok"})
-		return nil
+		return nil, nil
 	case "admin":
 		if id, ok := strings.CutPrefix(p.Admin, "remove-passkey "); ok {
-			if len(b.store.Passkeys()) < 2 || !b.hasPasskey(id) {
-				return errors.New("cannot remove this passkey")
-			}
-			if b.seal.RequirePRFEnabled() || b.cfg.RequirePRF {
-				remaining := slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool {
-					return pk.ID != id && pk.WrapDurable && pk.VerifiedWrap != "" && pk.VerifiedWrap == b.seal.PRFWrapFingerprint(pk.ID)
-				})
-				if !remaining {
-					return errors.New("removing this passkey would leave no usable PRF wrap")
-				}
-			}
-			if err := b.store.RemovePasskey(id); err != nil {
-				return err
-			}
-			if err := b.seal.RemovePRFWrap(id); err != nil {
-				// Registration is already revoked. Startup will remove the orphan.
-				b.log(audit.Event{Type: "prf-wrap-remove", Result: "failed", Detail: id})
-			}
-			b.log(audit.Event{Type: "passkey-remove", Passkey: pk.ID, Detail: id, Result: "ok"})
-			return nil
+			return nil, b.removePasskey(pk, id)
 		}
-		return b.approveAdmin(p, pk.ID)
+		return nil, b.approveAdmin(p, pk.ID)
 	case "install", "config":
-		return b.approveAdmin(p, pk.ID)
+		return nil, b.approveAdmin(p, pk.ID)
 	case "approve", "once", "unlock":
 	default:
-		return errors.New("unsupported approval action")
+		return nil, errors.New("unsupported approval action")
 	}
-	rows := map[string]store.Pending{}
+	if err := b.store.RecordPRFOutput(pk.ID, platform, len(prf) > 0); err != nil {
+		return nil, err
+	}
+	plan := &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, ids: slices.Concat(p.Pending, p.Once), lockGen: b.lockGen, outcomes: map[string]refOutcome{}}
 	for _, row := range b.store.Pending() {
-		rows[row.ID] = row
+		plan.rows[row.ID] = row
 	}
-	ids := slices.Concat(p.Pending, p.Once)
-	for _, id := range ids {
-		row := rows[id]
+	unverified := false
+	for _, id := range plan.ids {
+		row := plan.rows[id]
 		if row.ID == "" || b.admin[id] != nil {
-			return errors.New("a request is no longer pending")
+			return nil, errors.New("a request is no longer pending")
 		}
 		if row.Ref != "" && row.VerifiedRef {
 			ref, err := manifest.ParseRef(row.Ref)
 			if row.Account == "" || err != nil || !ref.IsIDOnly() {
-				return errors.New("request predates resolved identities; submit it again")
+				return nil, errors.New("request predates resolved identities; submit it again")
 			}
 		}
+		unverified = unverified || (row.Ref != "" && !row.VerifiedRef)
 	}
-	p.Approvals = slices.Clone(p.Approvals)
-	for i := range p.Approvals {
-		p.Approvals[i].Passkey = pk.ID
+	plan.p.Approvals = slices.Clone(p.Approvals)
+	for i := range plan.p.Approvals {
+		plan.p.Approvals[i].Passkey = pk.ID
 	}
-	needKey := p.Unlock != nil
+	// Verifying a deferred row needs its token, so the assertion loads the
+	// key when the seal is closed. lockIdle re-seals afterwards.
+	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked())
 	for _, id := range p.Once {
-		row := rows[id]
+		row := plan.rows[id]
 		if row.Account != "" && p.OnceTargets[id] != (store.Approval{Project: row.Project, Ref: row.Ref, Account: row.Account}) {
-			return errors.New("one-time target changed")
+			return nil, errors.New("one-time target changed")
 		}
 		if strings.HasPrefix(row.Action, "ssh-sign ") && b.items.Items[strings.TrimPrefix(row.Action, "ssh-sign ")].Kind != "ssh-group" {
-			return errors.New("SSH group was removed")
+			return nil, errors.New("SSH group was removed")
 		}
 		if b.waitOwners[id] != nil {
 			needKey = true
 		}
 	}
+	plan.needKey = needKey
 	if p.Unlock != nil {
 		// Check the complete unlock before committing any pending rows. The
 		// same immutable config is still held when we publish the grants.
 		if err := grants.New(clock{}, nil).Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	defer b.lockIdle()
-	if p.PRFRequested && !needKey {
-		if len(prf) > 0 && b.seal.PRFUnlocked() && b.seal.PRFWrapFingerprint(pk.ID) == "" {
-			if err := b.verifyPRFWrap(pk, prf, platform, false); err != nil {
-				return err
-			}
-		} else if err := b.store.RecordPRF(pk.ID, platform, len(prf) > 0); err != nil {
-			return err
+	if p.PRFRequested && !needKey && len(prf) > 0 {
+		if err := b.provePRFWithoutUnlock(pk, prf, platform); err != nil {
+			return nil, err
 		}
 	}
 	if needKey {
 		if err := b.unlockVerified(pk, prf, platform); err != nil {
-			return err
+			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
+		dctx, cancel := context.WithTimeout(ctx, discoverBudget)
 		defer cancel()
-		if err := b.discover(ctx, b.cfg, b.items); err != nil {
-			return err
+		if err := b.discover(dctx, b.cfg, b.items); err != nil {
+			return nil, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
-	defer cancel()
-	var failed []string
-	for _, id := range ids {
-		row := rows[id]
-		if row.Ref != "" && !row.VerifiedRef && !b.verifyPendingRef(ctx, row) {
-			failed = append(failed, id)
+	b.planLookups(plan)
+	return plan, nil
+}
+
+// provePRFWithoutUnlock records PRF evidence for an approval that does not
+// open the seal. Evidence needs this credential's own durable wrap to open
+// with the output; a wrapless credential gains a wrap only while a PRF
+// unlock is active.
+func (b *broker) provePRFWithoutUnlock(pk store.Passkey, prf []byte, platform string) error {
+	if b.seal.PRFWrapFingerprint(pk.ID) == "" {
+		if b.seal.PRFUnlocked() {
+			return b.verifyPRFWrap(pk, prf, platform, false)
+		}
+		return nil
+	}
+	if err := b.seal.CheckPRFWrap(pk.ID, prf); err != nil {
+		return b.store.RecordPRF(pk.ID, platform, false)
+	}
+	fingerprint, err := b.seal.SyncPRFWrap(pk.ID)
+	if err != nil {
+		return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
+	}
+	return b.recordWrapProof(pk.ID, platform, fingerprint)
+}
+
+func (b *broker) planLookups(plan *applyPlan) {
+	byItem := map[string]*refLookup{}
+	for _, id := range plan.ids {
+		row := plan.rows[id]
+		if row.Ref == "" || row.VerifiedRef {
+			continue
+		}
+		ref, err := manifest.ParseRef(row.Ref)
+		if err != nil || !ref.IsIDOnly() || row.Account == "" {
+			plan.outcomes[id] = refAbsent
+			continue
+		}
+		v := accountVaults{vaults{b.names}, row.Account, b.writeRoutes}
+		key, ok := v.ByID(ref.Vault)
+		if !ok || (b.names.SensitiveVaults[ref.Vault] && key.Set != "sensitive") {
+			plan.outcomes[id] = refUnchecked
+			continue
+		}
+		name := tokenName(b.cfg, key)
+		group := row.Account + "\x00" + ref.Vault + "\x00" + ref.Item
+		l := byItem[group]
+		if l == nil {
+			token, err := b.seal.Get(name)
+			if err != nil {
+				plan.outcomes[id] = refUnchecked
+				continue
+			}
+			l = &refLookup{account: row.Account, tokenName: name, cfg: b.cfg, token: token}
+			byItem[group] = l
+			plan.lookups = append(plan.lookups, l)
+		}
+		l.ids = append(l.ids, id)
+		l.refs = append(l.refs, ref)
+	}
+}
+
+// runLookups runs without b.mu and touches only the plan, which belongs to
+// this approval. Each item gets its own timeout inside the request budget.
+func (b *broker) runLookups(ctx context.Context, plan *applyPlan) {
+	outcomes := make([][]refOutcome, len(plan.lookups))
+	for i, l := range plan.lookups {
+		outcomes[i] = make([]refOutcome, len(l.ids))
+		if ctx.Err() != nil {
+			clear(l.token)
+			continue
+		}
+		lctx, cancel := context.WithTimeout(ctx, refLookupTimeout)
+		resolved, errs := b.runner(l.cfg).ResolveItem(lctx, l.token, l.refs)
+		expired := lctx.Err() != nil
+		cancel()
+		clear(l.token)
+		for j, err := range errs {
+			switch {
+			case err == nil && resolved[j] == l.refs[j]:
+				outcomes[i][j] = refVerified
+			case expired:
+				outcomes[i][j] = refUnchecked
+			case err == nil, errors.Is(err, opcli.ErrNotFound), errors.Is(err, opcli.ErrAmbiguous):
+				outcomes[i][j] = refAbsent
+			}
 		}
 	}
-	if len(failed) == 0 {
-		if err := b.store.ResolvePending(ids, p.Approvals, 0); err != nil {
+	for i, l := range plan.lookups {
+		for j, id := range l.ids {
+			plan.outcomes[id] = outcomes[i][j]
+		}
+	}
+}
+
+// commitApply runs with b.mu held, after any backend lookups.
+func (b *broker) commitApply(plan *applyPlan) error {
+	p, pk := plan.p, plan.pk
+	current := map[string]store.Pending{}
+	for _, row := range b.store.Pending() {
+		current[row.ID] = row
+	}
+	for _, id := range plan.ids {
+		if pendingIdentity(current[id]) != pendingIdentity(plan.rows[id]) || b.admin[id] != nil {
+			return errors.New("a request changed while it was being verified; start again")
+		}
+	}
+	if b.ctx.Err() != nil {
+		return errors.New("broker shutting down")
+	}
+	if plan.needKey && (b.lockGen != plan.lockGen || !b.seal.Unlocked()) {
+		return errors.New("the broker was locked during the approval; nothing was changed")
+	}
+	var verified, absent, unchecked []string
+	for _, l := range plan.lookups {
+		// Routing can change while the mutex is released (token enrolment).
+		key, ok := (accountVaults{vaults{b.names}, l.account, b.writeRoutes}).ByID(l.refs[0].Vault)
+		if !ok || tokenName(b.cfg, key) != l.tokenName || b.cfg != l.cfg {
+			for _, id := range l.ids {
+				plan.outcomes[id] = refUnchecked
+			}
+		}
+	}
+	for _, id := range plan.ids {
+		row := plan.rows[id]
+		if row.Ref == "" || row.VerifiedRef {
+			continue
+		}
+		switch plan.outcomes[id] {
+		case refVerified:
+			verified = append(verified, id)
+			b.forgetMissing(row.Account, row.Ref)
+		case refAbsent:
+			absent = append(absent, id)
+			b.rememberMissing(row.Account, row.Ref)
+		default:
+			unchecked = append(unchecked, id)
+		}
+	}
+	// A verified ref is a fact about the row, not an approval.
+	if err := b.store.MarkRefsVerified(verified); err != nil {
+		return err
+	}
+	failed := len(absent)+len(unchecked) > 0
+	if !failed {
+		if err := b.store.ResolvePending(plan.ids, p.Approvals, 0); err != nil {
 			return err
 		}
 	}
@@ -213,12 +400,12 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 		b.cancelOpenIfChanged()
 		b.log(audit.Event{Type: "unlock", Passkey: pk.ID, Result: "ok"})
 	}
-	if len(failed) > 0 {
+	if failed {
 		if p.Unlock != nil {
 			b.scheduleDisplay(true)
 			b.wake()
 		}
-		return &web.RefVerificationError{IDs: failed, Unlocked: p.Unlock != nil}
+		return &web.RefVerificationError{IDs: absent, Unchecked: unchecked, Unlocked: p.Unlock != nil}
 	}
 	for _, id := range p.Pending {
 		b.answer(id, "", false)
@@ -226,13 +413,77 @@ func (b *broker) apply(p approve.Payload, pk store.Passkey, prf []byte, platform
 	for _, id := range p.Once {
 		b.answer(id, "", true)
 	}
-	if len(ids) > 0 {
+	if len(plan.ids) > 0 {
 		b.log(audit.Event{Type: "approve", Passkey: pk.ID, Result: "ok"})
 	}
-	if needKey {
+	if plan.needKey {
 		b.scheduleDisplay(true)
 	}
 	b.wake()
+	return nil
+}
+
+func (b *broker) removePasskey(pk store.Passkey, id string) error {
+	if len(b.store.Passkeys()) < 2 || !b.hasPasskey(id) {
+		return errors.New("cannot remove this passkey")
+	}
+	if b.seal.RequirePRFEnabled() || b.cfg.RequirePRF {
+		remaining := slices.ContainsFunc(b.store.Passkeys(), func(pk store.Passkey) bool {
+			return pk.ID != id && b.wrapProven(pk)
+		})
+		if !remaining {
+			return errors.New("removing this passkey would leave no usable PRF wrap")
+		}
+	}
+	if err := b.store.RemovePasskey(id); err != nil {
+		return err
+	}
+	if err := b.seal.RemovePRFWrap(id); err != nil {
+		// Registration is already revoked. Startup will remove the orphan.
+		b.log(audit.Event{Type: "prf-wrap-remove", Result: "failed", Detail: id})
+	}
+	b.log(audit.Event{Type: "passkey-remove", Passkey: pk.ID, Detail: id, Result: "ok"})
+	return nil
+}
+
+// wrapProven reports whether pk's current wrap is the one a successful
+// unwrap proved and fsynced.
+func (b *broker) wrapProven(pk store.Passkey) bool {
+	return pk.WrapDurable && pk.VerifiedWrap != "" && pk.VerifiedWrap == b.seal.PRFWrapFingerprint(pk.ID)
+}
+
+// wrapState is the page's per-passkey view of the same state.
+func (b *broker) wrapState(id string) string {
+	for _, pk := range b.store.Passkeys() {
+		if pk.ID != id {
+			continue
+		}
+		switch {
+		case b.wrapProven(pk):
+			return "proven"
+		case b.seal.PRFWrapFingerprint(pk.ID) != "":
+			return "not yet"
+		}
+	}
+	return "none"
+}
+
+// prfTransitionReady is the single gate for switching to PRF-only: an
+// unwrap proved a durable wrap for every registered passkey, and unwraps
+// succeeded on both iOS and macOS.
+func (b *broker) prfTransitionReady() error {
+	pks := b.store.Passkeys()
+	if len(pks) == 0 {
+		return errors.New("require_prf needs a registered passkey")
+	}
+	for _, pk := range pks {
+		if !b.wrapProven(pk) {
+			return fmt.Errorf("require_prf needs a proven PRF wrap for passkey %q; unlock once with it", pk.Label)
+		}
+	}
+	if ev := b.store.PRFEvidence(); !ev.IOS || !ev.MacOS {
+		return errors.New("require_prf needs successful PRF unlocks on iOS and macOS")
+	}
 	return nil
 }
 
@@ -251,6 +502,9 @@ func (b *broker) unlockVerified(pk store.Passkey, prf []byte, platform string) e
 		return err
 	}
 	if b.cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
+		if err := b.prfTransitionReady(); err != nil {
+			return err
+		}
 		return b.seal.RequirePRF(b.store.PRFEvidence())
 	}
 	return nil
@@ -264,12 +518,31 @@ func (b *broker) verifyPRFWrap(pk store.Passkey, prf []byte, platform string, pr
 		}
 	}
 	err := b.seal.UnlockWithPRF(prf, pk.ID, provisionFromMachine)
-	fingerprint := ""
-	if err == nil {
-		fingerprint, err = b.seal.SyncPRFWrap(pk.ID)
+	if err != nil {
+		return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
 	}
-	if err == nil && !hadWrap {
-		b.log(audit.Event{Type: "prf-wrap-add", Passkey: pk.ID, Result: "ok"})
+	fingerprint, err := b.seal.SyncPRFWrap(pk.ID)
+	if err != nil {
+		return errors.Join(err, b.store.RecordPRF(pk.ID, platform, false))
 	}
-	return errors.Join(err, b.store.RecordPRFWrap(pk.ID, platform, err == nil, fingerprint))
+	return b.recordWrapProof(pk.ID, platform, fingerprint)
+}
+
+// recordWrapProof stores a successful unwrap. The first time a credential's
+// fingerprint becomes durable it gains a wrap in the audit log, whichever
+// attempt published the file.
+func (b *broker) recordWrapProof(id, platform, fingerprint string) error {
+	first := true
+	for _, pk := range b.store.Passkeys() {
+		if pk.ID == id {
+			first = !pk.WrapDurable
+		}
+	}
+	if err := b.store.RecordPRFWrap(id, platform, true, fingerprint); err != nil {
+		return err
+	}
+	if first {
+		b.log(audit.Event{Type: "prf-wrap-add", Passkey: id, Result: "ok"})
+	}
+	return nil
 }

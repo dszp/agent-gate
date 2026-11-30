@@ -53,6 +53,7 @@ async function api(path, body, signal) {
   if (!r.ok) {
     const error = new Error(j.error || `HTTP ${r.status}`);
     error.failedRequestIds = j.failedRequestIds;
+    error.uncheckedRequestIds = j.uncheckedRequestIds;
     throw error;
   }
   return j;
@@ -262,7 +263,7 @@ function renderActivity() {
 
 function prfText(p) {
   const word = (v) => (v === true ? 'works' : v === false ? 'failed' : 'untested');
-  return `PRF: iPhone/iPad ${word(p.prf.ios)}, Mac ${word(p.prf.macos)}`;
+  return `PRF: iPhone/iPad ${word(p.prf.ios)}, Mac ${word(p.prf.macos)} · PRF wrap: ${p.wrap || 'none'}`;
 }
 
 function renderPasskeys() {
@@ -391,10 +392,10 @@ async function run(s, okText) {
     return true;
   } catch (e) {
     notice('bad', e.message || String(e));
-    if (e.failedRequestIds?.length) {
-      const ids = el('ul', {}, e.failedRequestIds.map((id) =>
-        el('li', {}, el('a', { href: '#p-' + id }, id))));
-      $('notice').append(ids);
+    for (const [label, list] of [['Not found', e.failedRequestIds], ['Not checked', e.uncheckedRequestIds]]) {
+      if (!list?.length) continue;
+      $('notice').append(el('div', {}, label + ':'), el('ul', {}, list.map((id) =>
+        el('li', {}, el('a', { href: '#p-' + id }, id)))));
     }
     return false;
   } finally {

@@ -70,7 +70,7 @@ OPGATE_REASON="deploy staging API: needs the database password" opgate read 'op:
 
 ## Use ID-only refs
 
-Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private key` or `public key`. An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse names with `name_ref`.
+Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private_key` or `public_key` (the field IDs; the labels `private key` and `public key` are names). An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse names with `name_ref`.
 
 To turn a name ref into an ID ref while open access is on, run `opgate ref-id 'op://Vault Name/Item Name/field'`. Refs are at most 256 bytes.
 

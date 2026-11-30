@@ -66,9 +66,12 @@ func TestIsIDOnly(t *testing.T) {
 		"op://" + v + "/" + i + "/" + f,
 		"op://" + v + "/" + i,
 		"op://" + v + "/" + i + "/" + f + "/" + f,
-		"op://" + v + "/" + i + "/private key",
+		"op://" + v + "/" + i + "/private_key",
+		"op://" + v + "/" + i + "/public_key",
 	}
 	no := []string{
+		"op://" + v + "/" + i + "/private key", // a label, not the field ID
+		"op://" + v + "/" + i + "/public key",
 		"op://Private/Login/password",
 		"op://" + v + "/Login/password",
 		"op://Private/" + i + "/password",

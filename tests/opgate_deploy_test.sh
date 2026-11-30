@@ -118,6 +118,7 @@ case "\$2" in
               [[ "\$6" != "\$(cat "$TMP/reload_refuse_digest" 2>/dev/null)" ]] || exit 78
               if [[ -e "$TMP/commit_prf_lost_reply" ]]; then
                   if [[ -e "$TMP/confirm_prf_retry" && -e "$R/var/lib/opgate/sealed/require-prf" ]]; then
+                      [[ -e "$TMP/leave_machine_wrap" ]] || rm -f "$R/var/lib/opgate/sealed/wraps/machine.bin"
                       printf '%s\n' "\$6"
                       exit 0
                   fi
@@ -571,27 +572,34 @@ test_config_rollback_checks_copy_rename_and_reactivation() {
 
 test_config_prf_transition_survives_lost_activation_reply() {
     local out rc original confirm
-    for confirm in unavailable retry; do
+    for confirm in unavailable retry leftover; do
         dsetup; admin_tree; touch "$TMP/active" "$TMP/prf_transition" "$TMP/commit_prf_lost_reply"
-        mkdir -p "$R/var/lib/opgate/sealed"
-        touch "$R/var/lib/opgate/sealed/machine.key"
+        mkdir -p "$R/var/lib/opgate/sealed/wraps"
+        touch "$R/var/lib/opgate/sealed/machine.key" "$R/var/lib/opgate/sealed/wraps/machine.bin"
         echo 0 >"$TMP/consume_rc"
-        if [[ "$confirm" == retry ]]; then touch "$TMP/confirm_prf_retry"; fi
+        if [[ "$confirm" != unavailable ]]; then touch "$TMP/confirm_prf_retry"; fi
+        if [[ "$confirm" == leftover ]]; then touch "$TMP/leave_machine_wrap"; fi
         original="$(cat "$R/etc/opgate/opgate.toml")"
         rc=0; out="$(printf 'require_prf = true\n' | bash "$ADMIN" config opgate 2>&1)" || rc=$?
         assert_eq "irreversible transition keeps approved config" "$(cat "$R/etc/opgate/opgate.toml")" "require_prf = true"
         assert_eq "PRF-only marker survives" "$(test -f "$R/var/lib/opgate/sealed/require-prf" && printf present)" "present"
         assert_eq "machine key stays removed" "$(test ! -e "$R/var/lib/opgate/sealed/machine.key" && printf absent)" "absent"
         assert_not_contains "irreversible transition never reports rollback" "$out" "restored previous file"
-        if [[ "$confirm" == retry ]]; then
+        case "$confirm" in
+        retry)
             assert_exit "retry confirms activation" "$rc" "0"
             assert_contains "confirmed transition is reported" "$out" "Installed opgate.toml and reloaded opgate."
-            assert_eq "confirmed transition removes staged files" "$(find "$R/var/lib/opgate-build/staged" -mindepth 1)" ""
-        else
+            assert_eq "confirmed transition removes staged files" "$(find "$R/var/lib/opgate-build/staged" -mindepth 1)" "";;
+        leftover)
+            assert_exit "surviving machine wrap leaves activation unconfirmed" "$rc" "1"
+            assert_not_contains "surviving machine wrap is never reported installed" "$out" "Installed opgate.toml"
+            assert_eq "surviving machine wrap retains prior file" "$(cat "$R/var/lib/opgate-build/staged/"config.*/prior.toml)" "$original"
+            assert_contains "surviving machine wrap is reported" "$out" "left machine recovery files on disk";;
+        *)
             assert_exit "activation remains unconfirmed" "$rc" "1"
             assert_eq "unconfirmed transition retains prior file" "$(cat "$R/var/lib/opgate-build/staged/"config.*/prior.toml)" "$original"
-            assert_contains "unconfirmed transition is reported" "$out" "PRF-only activation unconfirmed"
-        fi
+            assert_contains "unconfirmed transition is reported" "$out" "PRF-only activation unconfirmed";;
+        esac
         teardown
     done
 }

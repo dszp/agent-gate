@@ -106,6 +106,12 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 				return failure(d.Word, d.Detail)
 			}
 		}
+		target := r.ref
+		target.Vault = id
+		if b.isMissing(key.Account, target.String()) {
+			b.mu.Unlock()
+			return refFailure(opcli.ErrNotFound)
+		}
 		token, err := b.seal.Get(r.tokenName)
 		b.mu.Unlock()
 		if idOnly && errors.Is(err, seal.ErrLocked) {
@@ -114,11 +120,14 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 		if err != nil {
 			return failure("locked", "token unavailable")
 		}
-		target := r.ref
-		target.Vault = id
 		r.target, err = b.runner(cfg).Resolve(ctx, token, target)
 		clear(token)
 		if err != nil {
+			if absentErr(err) {
+				b.mu.Lock()
+				b.rememberMissing(key.Account, target.String())
+				b.mu.Unlock()
+			}
 			return refFailure(err)
 		}
 		r.verified = true
@@ -126,25 +135,43 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 	return rpc.Resp{}
 }
 
-// verifyPendingRef checks the exact account and ref that the owner signed.
-// The caller holds b.mu so routing cannot change before the approval commits.
-func (b *broker) verifyPendingRef(ctx context.Context, row store.Pending) bool {
-	ref, err := manifest.ParseRef(row.Ref)
-	if err != nil || !ref.IsIDOnly() || row.Account == "" || ctx.Err() != nil {
+// missingTTL bounds how long a ref 1Password reported absent is answered
+// from memory. It keeps repeated requests for a nonexistent ID from
+// spending the service account's request quota.
+const (
+	missingTTL = 10 * time.Minute
+	missingMax = 4096
+)
+
+// rememberMissing, forgetMissing and isMissing need b.mu.
+func (b *broker) rememberMissing(account, ref string) {
+	now := time.Now()
+	if len(b.missing) >= missingMax {
+		for k, until := range b.missing {
+			if !now.Before(until) {
+				delete(b.missing, k)
+			}
+		}
+		if len(b.missing) >= missingMax {
+			return
+		}
+	}
+	b.missing[refIdentity(account, ref)] = now.Add(missingTTL)
+}
+
+func (b *broker) forgetMissing(account, ref string) { delete(b.missing, refIdentity(account, ref)) }
+
+func (b *broker) isMissing(account, ref string) bool {
+	until, ok := b.missing[refIdentity(account, ref)]
+	if ok && !time.Now().Before(until) {
+		delete(b.missing, refIdentity(account, ref))
 		return false
 	}
-	v := accountVaults{vaults{b.names}, row.Account, b.writeRoutes}
-	key, ok := v.ByID(ref.Vault)
-	if !ok || (b.names.SensitiveVaults[ref.Vault] && key.Set != "sensitive") {
-		return false
-	}
-	token, err := b.seal.Get(tokenName(b.cfg, key))
-	if err != nil {
-		return false
-	}
-	defer clear(token)
-	resolved, err := b.runner(b.cfg).Resolve(ctx, token, ref)
-	return err == nil && resolved == ref
+	return ok
+}
+
+func absentErr(err error) bool {
+	return errors.Is(err, opcli.ErrNotFound) || errors.Is(err, opcli.ErrAmbiguous)
 }
 
 func opFailureWord(err error) string {
@@ -223,7 +250,7 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	key, ok := v.ByID(ref.Vault)
 	cfg := b.cfg
 	var token []byte
-	if ok && b.ctx.Err() == nil {
+	if ok && b.ctx.Err() == nil && !b.isMissing(target.Account, target.Ref) {
 		token, _ = b.seal.Get(tokenName(cfg, key))
 	}
 	b.mu.Unlock()
@@ -235,6 +262,11 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	defer cancel()
 	_, item, field, err := b.runner(cfg).Describe(ctx, token, ref)
 	if err != nil {
+		if absentErr(err) {
+			b.mu.Lock()
+			b.rememberMissing(target.Account, target.Ref)
+			b.mu.Unlock()
+		}
 		return ""
 	}
 	if field != "" {

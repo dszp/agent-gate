@@ -125,7 +125,7 @@ Installs and config updates share a lock. The install reads `build_source` after
 
 | Op | Input | Result |
 |---|---|---|
-| `status` | | Daemon status on stdout. |
+| `status` | | Daemon status on stdout. A `pending` list names setup that is still needed, such as a sensitive token that is not enrolled. |
 | `request install --commit <40hex> --subject-file <f> --diffstat-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the install payload, including the commit and binary SHA-256. |
 | `request config --file opgate\|items --diff-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the config kind, diff and config SHA-256. |
 | `request admin --op <name> [target args]` | | `<id> <redeem-token>` on stdout, or `not-required` for the first passkey enrolment. Binds the approval to the requested operation. |
@@ -133,9 +133,9 @@ Installs and config updates share a lock. The install reads `build_source` after
 | `approval-status <id> --token-file <f>` | | Reports approval status using codes 0, 77 and 78. Leaves the request available for the enrollment operation. |
 | `cancel <id>` | | Cancels an unredeemed request, including an approved request. Already expired, redeemed or cancelled requests need no further action. |
 | `validate-config --file <f> --kind opgate\|items [--live]` | | Validates the file locally or, with `--live`, against the other installed config and current daemon state. Live validation prints `require-prf-transition` when applying the candidate would disable the machine wrap. |
-| `reload [--kind opgate\|items --sha256 <64hex>]` | | Applies the installed config and returns the result. When a digest is supplied, prints it only after applying those exact bytes. |
+| `reload [--kind opgate\|items --sha256 <64hex>]` | | Applies the installed config and returns the result. When a digest is supplied, prints it only after applying those exact bytes. If the PRF-only marker exists, the reload first completes the transition and confirms that `machine.key` and `wraps/machine.bin` are gone. |
 | `enroll-code [--request <id> --token-file <f>]` | | Prints a one-time passkey enrolment code. |
-| `enroll-token <account> <set> --request <id> --token-file <f>` | token on stdin | |
+| `enroll-token <account> <set> --request <id> --token-file <f>` | token on stdin | Prints `token saved`, then any pending setup. Once the token is saved, the operation succeeds. If vault discovery fails or another sensitive token is missing, the operation reports it as pending and does not fail. Enrol the tokens in any order. |
 | `enroll-pushover --request <id> --token-file <f>` | token on stdin | |
 | `ssh-import <group> --request <id> --token-file <f>` | PEM key, a newline, then the passphrase, on stdin | |
 | `ssh-new <group> --request <id> --token-file <f>` | | |
@@ -148,9 +148,13 @@ The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes 
 
 On a fresh state directory, start with the configured account token sets and the installed seed items. Enrol the first passkey, approve `enroll-token` from the page, then enrol the service-account tokens. Once the vault inventory includes the sensitive set, add its ID-only `op-ref` items and reload. Startup and reload use the cached inventory to validate these items while the tokens are sealed. An unlock refreshes the inventory before activating grants.
 
-`require_id_refs` defaults to `true`. An ID reference eligible for approval can queue and trigger a notification while its token is sealed if its vault is in the persisted inventory. The queue and confirmation sheet mark it as “not yet verified.” Include the section ID for a field in a section so the broker can verify the exact reference shown on the sheet. Select the request and the unlock together to verify it against 1Password in one assertion. If any reference fails verification, the broker reports the failing request IDs and leaves all approvals in the batch pending. Any unlock selected in that assertion still applies.
+`require_id_refs` defaults to `true`. An ID reference eligible for approval can queue and trigger a notification while its token is sealed if its vault is in the persisted inventory. The queue and confirmation sheet mark it as “not yet verified.” Include the section ID for a field in a section so the broker can verify the exact reference shown on the sheet. Approving such a request asks for PRF output and loads the key for the check, with or without an unlock in the same selection. The broker looks up each item once, with a 10-second limit per item and 35 seconds for the whole approval. If any reference is not approved, the broker leaves all approvals in the batch pending and reports the request IDs in two groups. "Not found" means 1Password answered that the item or field does not exist. "Not checked" means the broker could not reach 1Password or the token, and nothing was changed for that request. Requests that passed stay verified for the next attempt. Any unlock selected in that assertion still applies. The broker remembers a reference 1Password reported missing for 10 minutes and answers repeat requests for it without a lookup.
 
 Named references return `locked` while the broker is sealed. With `require_id_refs = false`, the broker can resolve names while the daily arm is active for project requests or while the corresponding set is open for open-access requests. Requests can reveal through their status whether a name exists before it is approved. Resolution failures use the fixed detail `could not verify the 1Password reference`.
+
+Built-in fields are named by their field IDs: `password`, `username`, `credential`, `notesPlain`, `private_key` and `public_key`. The SSH Key labels `private key` and `public key` are names, not IDs. `opgate ref-id` prints the canonical ID reference, including the section ID for a field stored in a section.
+
+`require_prf = true` is accepted only when every registered passkey has a PRF wrap that an unlock with that passkey has proven, and unlocks have succeeded on both iOS and macOS. The page shows `PRF wrap: proven`, `not yet` or `none` for each passkey. Unlock once with each passkey that shows `not yet` or `none`. Startup removes a revoked passkey's wrap only when every remaining registered wrap matches its recorded proof. Otherwise it keeps the wraps and writes a `wrap-sweep-deferred` audit event.
 
 For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request. Item and group names reserve `arm`, `open` and `all`.
 

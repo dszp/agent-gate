@@ -540,6 +540,7 @@ func (b *broker) lock(target grants.Target) error {
 		}
 	}
 	b.grants.Lock(target)
+	b.lockGen++
 	b.cancelOpenIfChanged()
 	b.clearOnce()
 	b.lockIdle()

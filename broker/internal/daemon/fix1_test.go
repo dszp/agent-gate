@@ -239,6 +239,9 @@ func TestBackendMissAndOutageHaveDistinctWords(t *testing.T) {
 		{"server unavailable", "unavailable"},
 	} {
 		putFile(t, f.b.cfg.OpBin, fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\nignored\n' %q \"$OP_SERVICE_ACCOUNT_TOKEN\" >&2\nexit 1\n", tc.message), 0700)
+		f.b.mu.Lock()
+		clear(f.b.missing) // the miss above is cached; this case needs a fresh lookup
+		f.b.mu.Unlock()
 		res := <-f.request(testRef, 0)
 		wantWord(t, res, tc.word)
 		if res.Detail != "could not verify the 1Password reference" {

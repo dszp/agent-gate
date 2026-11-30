@@ -289,8 +289,8 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 
 // ToIDRef rewrites op://<vault>/<item>[/<section>]/<field> by name into the
 // same reference by ID. Built-in fields keep their fixed IDs (password,
-// username, ...). The section appears in the output only when the input named
-// one.
+// username, private_key, ...). The output is the canonical identity Resolve
+// produces, so a field stored in a section always carries its section ID.
 func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (string, error) {
 	ref, err := manifest.ParseRef(nameRef)
 	if err != nil {
@@ -314,7 +314,7 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	if err != nil {
 		return "", err
 	}
-	if ref.Section != "" {
+	if match.sec != "" {
 		out += "/" + match.sec
 	}
 	return out + "/" + match.id, nil
@@ -323,10 +323,38 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 // Resolve verifies the returned vault and every supplied ID. It retains the
 // actual field section so the approval identifies the precise field.
 func (r Runner) Resolve(ctx context.Context, token []byte, ref manifest.Ref) (manifest.Ref, error) {
-	doc, err := r.getItem(ctx, token, ref.Item, ref.Vault)
-	if err != nil {
-		return manifest.Ref{}, err
+	out, errs := r.ResolveItem(ctx, token, []manifest.Ref{ref})
+	return out[0], errs[0]
+}
+
+// ResolveItem resolves refs that share one vault and item with a single
+// op item get. A lookup failure applies to every ref; a field failure only
+// to its own ref.
+func (r Runner) ResolveItem(ctx context.Context, token []byte, refs []manifest.Ref) ([]manifest.Ref, []error) {
+	out, errs := make([]manifest.Ref, len(refs)), make([]error, len(refs))
+	if len(refs) == 0 {
+		return out, errs
 	}
+	for _, ref := range refs[1:] {
+		if ref.Vault != refs[0].Vault || ref.Item != refs[0].Item {
+			for i := range errs {
+				errs[i] = errors.New("opcli: refs name different items")
+			}
+			return out, errs
+		}
+	}
+	doc, err := r.getItem(ctx, token, refs[0].Item, refs[0].Vault)
+	for i, ref := range refs {
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		out[i], errs[i] = doc.resolve(ref)
+	}
+	return out, errs
+}
+
+func (doc *itemDoc) resolve(ref manifest.Ref) (manifest.Ref, error) {
 	if doc.Vault.ID != ref.Vault || (manifest.IsID(ref.Item) && doc.ID != ref.Item) {
 		return manifest.Ref{}, ErrNotFound
 	}

@@ -2,10 +2,11 @@ package daemon
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -98,21 +99,36 @@ func tokenName(cfg *config.Config, k opcli.TokenKey) string {
 	return ""
 }
 
-func validateSensitive(cfg *config.Config, items *config.Items, names store.NameCache) error {
-	for _, item := range items.Items {
+// validateSensitive checks that every sensitive item routes to an enrolled
+// sensitive set. A vault missing from the inventory while a configured
+// sensitive token is not yet enrolled is pending, not an error: enrolment
+// order must not matter. has reports whether a sealed value exists.
+func validateSensitive(cfg *config.Config, items *config.Items, names store.NameCache, has func(string) bool) (pending []string, err error) {
+	var missing []string
+	for _, a := range cfg.Accounts {
+		if name := a.Sets["sensitive"]; name != "" && !has(name) {
+			missing = append(missing, "pending: token for set "+a.Name+"/sensitive not enrolled")
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(items.Items)) {
+		item := items.Items[name]
 		if item.Kind != "op-ref" && (item.Kind != "ssh-group" || item.Storage != "vault") {
 			continue
 		}
 		ref, err := manifest.ParseRef(item.Ref)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		key, ok := (vaults{names}).ByID(ref.Vault)
+		if !ok && len(missing) > 0 {
+			pending = missing
+			continue
+		}
 		if !ok || key.Set != "sensitive" || tokenName(cfg, key) == "" {
-			return fmt.Errorf("item %q: vault must route to an enrolled sensitive set", item.Name)
+			return nil, fmt.Errorf("item %q: vault must route to an enrolled sensitive set", item.Name)
 		}
 	}
-	return nil
+	return pending, nil
 }
 
 func sameItem(a, b string) bool {
@@ -182,7 +198,7 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 			}
 		}
 	}
-	if err := validateSensitive(cfg, items, names); err != nil {
+	if _, err := validateSensitive(cfg, items, names, b.seal.Has); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -193,5 +209,19 @@ func (b *broker) discover(ctx context.Context, cfg *config.Config, items *config
 		return err
 	}
 	b.names, b.writeRoutes = names, routes
+	b.discoveryPending = ""
 	return nil
+}
+
+// pendingSetup lists what a status reader must still do before every
+// configured item can be served.
+func (b *broker) pendingSetup() []string {
+	pending, err := validateSensitive(b.cfg, b.items, b.names, b.seal.Has)
+	if err != nil {
+		pending = append(pending, "pending: "+err.Error())
+	}
+	if b.discoveryPending != "" {
+		pending = append(pending, b.discoveryPending)
+	}
+	return pending
 }

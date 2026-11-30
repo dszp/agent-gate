@@ -59,10 +59,14 @@ type Passkey struct {
 	PublicKeySPKI            []byte
 	Alg                      int
 	Created, LastUsed        time.Time
-	// PRF records, per platform, whether a PRF unlock has worked.
-	PRF          map[string]bool
-	VerifiedWrap string `json:",omitempty"`
-	WrapDurable  bool   `json:",omitempty"`
+	// PRF records, per platform, whether the latest PRF assertion opened
+	// this credential's own wrap. Only an unwrap sets it true.
+	PRF map[string]bool
+	// PRFOutput records, per platform, whether the latest assertion carried
+	// PRF output at all. It is informational and never gates anything.
+	PRFOutput    map[string]bool `json:",omitempty"`
+	VerifiedWrap string          `json:",omitempty"`
+	WrapDurable  bool            `json:",omitempty"`
 }
 
 // Pending is a request waiting for a human decision. Kind is "ref" (Project and
@@ -347,13 +351,8 @@ func (s *Store) IsApprovedAccount(project, ref, account string) bool {
 
 func clonePasskey(p Passkey) Passkey {
 	p.PublicKeySPKI = append([]byte(nil), p.PublicKeySPKI...)
-	if p.PRF != nil {
-		m := make(map[string]bool, len(p.PRF))
-		for k, v := range p.PRF {
-			m[k] = v
-		}
-		p.PRF = m
-	}
+	p.PRF = maps.Clone(p.PRF)
+	p.PRFOutput = maps.Clone(p.PRFOutput)
 	return p
 }
 
@@ -419,9 +418,34 @@ func (s *Store) RemovePasskey(id string) error {
 	return s.writeSnapshot(filePasskeys, next, func() { s.passkeys = next })
 }
 
-// RecordPRF records whether a PRF unlock succeeded on platform for passkey id.
+// RecordPRF records whether a PRF unwrap succeeded on platform for passkey
+// id. Callers pass true only after the credential's own wrap opened.
 func (s *Store) RecordPRF(id, platform string, ok bool) error {
 	return s.RecordPRFWrap(id, platform, ok, "")
+}
+
+// RecordPRFOutput records whether an assertion carried PRF output. It never
+// changes the unwrap evidence.
+func (s *Store) RecordPRFOutput(id, platform string, present bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := clonePasskeys(s.passkeys)
+	i := slices.IndexFunc(next, func(p Passkey) bool { return p.ID == id })
+	if i < 0 {
+		return fmt.Errorf("store: passkey %q not found", id)
+	}
+	if next[i].PRFOutput[platform] == present && next[i].PRFOutput != nil {
+		return nil
+	}
+	if next[i].PRFOutput == nil {
+		next[i].PRFOutput = map[string]bool{}
+	}
+	next[i].PRFOutput[platform] = present
+	if err := s.write(filePasskeys, next); err != nil {
+		return err
+	}
+	s.passkeys = next
+	return nil
 }
 
 // RecordPRFWrap remembers the last proven ciphertext independently of
@@ -603,6 +627,29 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 }
 
 // RemovePending deletes a pending request. A missing ID is not an error.
+// MarkRefsVerified records that the listed rows' refs were verified against
+// 1Password. It records no approval. Rows no longer pending are skipped.
+func (s *Store) MarkRefsVerified(ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := make([]Pending, len(s.pending))
+	changed := false
+	for i, x := range s.pending {
+		next[i] = copyPending(x)
+		if !x.VerifiedRef && x.Ref != "" && slices.Contains(ids, x.ID) {
+			next[i].VerifiedRef, changed = true, true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := s.writeDecisions(s.approvals, next, s.denies); err != nil {
+		return err
+	}
+	s.pending = next
+	return nil
+}
+
 func (s *Store) RemovePending(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

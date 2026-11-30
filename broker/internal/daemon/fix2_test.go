@@ -136,16 +136,21 @@ func TestUnverifiedLegacyPendingCannotBecomeApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := approve.Payload{Action: "approve", Pending: []string{row.ID}, Approvals: []store.Approval{{Project: row.Project, Ref: row.Ref, Account: row.Account}}}
+	script, err := os.ReadFile(f.b.cfg.OpBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Approval verifies the row itself; while 1Password cannot answer, the
+	// legacy row cannot become an approval.
+	putFile(t, f.b.cfg.OpBin, strings.Replace(string(script), "item:*) if", "item:*) exit 1; if", 1), 0700)
 	if err := f.b.apply(p, key.pk, nil, "ios"); err == nil || f.b.store.IsApprovedAccount(row.Project, row.Ref, row.Account) {
 		t.Fatalf("legacy row authorized without being verified: %v", err)
 	}
-	f.arm()
-	req := <-f.request(testRef, 0)
-	wantWord(t, req, "not_approved")
-	if req.RequestID != row.ID || !f.b.store.Pending()[0].VerifiedRef {
-		t.Fatalf("submitting the reference again did not verify the pending row: %+v", req)
+	putFile(t, f.b.cfg.OpBin, string(script), 0700)
+	if err := f.b.apply(p, key.pk, nil, "ios"); err != nil || !f.b.store.IsApprovedAccount(row.Project, row.Ref, row.Account) {
+		t.Fatalf("verified legacy row was not approved: %v", err)
 	}
-	f.approve(key, map[string]any{"approve": []string{req.RequestID}}, nil)
+	f.arm()
 	wantValue(t, <-f.request(testRef, 0))
 }
 
@@ -290,10 +295,12 @@ func TestStartupPreservesWrapsAfterMissingOrMismatchedPasskeyRestore(t *testing.
 	}
 	f.stop()
 	putFile(t, path, `[{"ID":"other"}]`, 0600)
-	_, err = newBroker(context.Background(), f.cfg, f.items, filepath.Join(f.dir, "state"), filepath.Join(f.dir, "audit"), f.b.checkBin)
-	if err == nil || !strings.Contains(err.Error(), "no registered PRF wrap") {
-		t.Fatalf("startup accepted removal of the last wrap: %v", err)
+	f.start()
+	if f.b.seal.PRFWrapFingerprint(key.pk.ID) == "" {
+		t.Fatal("startup with an unproven registration deleted the only wrap")
 	}
+	assertAudit(t, f, func(e audit.Event) bool { return e.Type == "wrap-sweep-deferred" })
+	f.stop()
 	putFile(t, path, string(original), 0600)
 	f.start()
 	f.approve(key, map[string]any{"arm": "1h"}, prf)

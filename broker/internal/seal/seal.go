@@ -78,18 +78,19 @@ type PRFEvidence struct{ IOS, MacOS bool }
 type Store struct {
 	dir string
 
-	mu          sync.RWMutex
-	dataKey     []byte // nil while locked
-	prfUnlock   bool   // current unlock went through a PRF wrap; cleared by Lock
-	alwaysKey   []byte
-	syncWrapDir func(string) error
+	mu           sync.RWMutex
+	dataKey      []byte // nil while locked
+	prfUnlock    bool   // current unlock went through a PRF wrap; cleared by Lock
+	alwaysKey    []byte
+	syncWrapDir  func(string) error
+	syncStoreDir func(string) error
 }
 
 // Open prepares dir, creating it on first use. A fresh store gets a data key
 // and a machine wrap, then starts locked. Once require-prf is set, Open never
 // recreates machine.key.
 func Open(dir string) (*Store, error) {
-	s := &Store{dir: dir, syncWrapDir: syncDir}
+	s := &Store{dir: dir, syncWrapDir: syncDir, syncStoreDir: syncDir}
 	for _, d := range []string{dir, s.path("wraps"), s.path("values"), s.path("always")} {
 		if err := os.MkdirAll(d, dirMode); err != nil {
 			return nil, fmt.Errorf("seal: create %s: %w", filepath.Base(d), err)
@@ -111,7 +112,7 @@ func Open(dir string) (*Store, error) {
 	}
 	if required {
 		// Finish a RequirePRF that crashed part-way.
-		if err := s.removeMachine(); err != nil {
+		if err := s.completeRequirePRF(); err != nil {
 			return nil, err
 		}
 		return s, nil
@@ -322,16 +323,81 @@ func (s *Store) RequirePRF(ev PRFEvidence) error {
 	if err := writeAtomic(s.path(requirePRFFile), nil); err != nil {
 		return err
 	}
-	return s.removeMachine()
+	return s.completeRequirePRF()
 }
 
-func (s *Store) removeMachine() error {
+// CompleteRequirePRF finishes a transition whose marker exists: it makes the
+// marker durable, shreds machine.key and the machine wrap, and returns nil
+// only after both are verified absent and the removal is synced. It is
+// idempotent and a no-op without the marker.
+func (s *Store) CompleteRequirePRF() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.RequirePRFEnabled() {
+		return nil
+	}
+	return s.completeRequirePRF()
+}
+
+func (s *Store) completeRequirePRF() error {
+	if err := s.syncStoreDir(s.dir); err != nil {
+		return err
+	}
 	for _, p := range []string{s.wrapPath(machineWrapName), s.path(machineKeyFile)} {
 		if err := shred(p); err != nil {
 			return err
 		}
 	}
-	return syncDir(s.dir)
+	if err := s.syncStoreDir(s.path("wraps")); err != nil {
+		return err
+	}
+	if err := s.syncStoreDir(s.dir); err != nil {
+		return err
+	}
+	for _, p := range []string{s.wrapPath(machineWrapName), s.path(machineKeyFile)} {
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s still present", ErrRequirePRF, filepath.Base(p))
+		}
+	}
+	return nil
+}
+
+// Has reports whether a value is enrolled under name. It works while locked
+// and reads no ciphertext.
+func (s *Store) Has(name string) bool {
+	if !nameRE.MatchString(name) {
+		return false
+	}
+	st, err := os.Lstat(s.path("values", name+".bin"))
+	return err == nil && st.Mode().IsRegular()
+}
+
+// CheckPRFWrap proves that prf opens credID's own wrap. The decrypted data
+// key is discarded; the lock state does not change.
+func (s *Store) CheckPRFWrap(credID string, prf []byte) error {
+	if !credIDRE.MatchString(credID) {
+		return ErrInvalidCredID
+	}
+	if len(prf) != prfLen {
+		return ErrInvalidPRF
+	}
+	kek, err := deriveKEK(prf)
+	if err != nil {
+		return err
+	}
+	defer zero(kek)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	blob, err := os.ReadFile(s.wrapPath(prfWrapName(credID)))
+	if err != nil {
+		return ErrUnlockFailed
+	}
+	dk, err := decrypt(kek, blob, adPRFWrap+credID)
+	defer zero(dk)
+	if err != nil || len(dk) != keyLen {
+		return ErrUnlockFailed
+	}
+	return nil
 }
 
 func (s *Store) hasPRFWrap() (bool, error) {
@@ -622,47 +688,58 @@ func (s *Store) SyncPRFWrap(id string) (string, error) {
 }
 
 // SweepPRFWraps removes wraps left after a persisted credential revocation.
-func (s *Store) SweepPRFWraps(registered []string, requirePRF bool) error {
-	if len(registered) == 0 {
-		return nil
+// proofs maps every registered credential to its durable wrap fingerprint
+// ("" when none is recorded). A registered wrap survives only when its
+// current fingerprint matches that proof. Cleanup is deferred, and deferred
+// is true, when an orphan exists but no registered wrap is proven or a
+// registered wrap differs from its proof: the orphan may be the last key.
+func (s *Store) SweepPRFWraps(proofs map[string]string) (deferred bool, err error) {
+	if len(proofs) == 0 {
+		return false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if requirePRF || s.RequirePRFEnabled() {
-		hasSurvivor := false
-		for _, id := range registered {
-			if s.PRFWrapFingerprint(id) != "" {
-				hasSurvivor = true
-				break
-			}
-		}
-		if !hasSurvivor {
-			return errors.New("seal: no registered PRF wrap would survive cleanup")
-		}
-	}
-	keep := make(map[string]bool, len(registered))
-	for _, id := range registered {
+	keep := make(map[string]bool, len(proofs))
+	survivors, inconsistent := 0, false
+	for id, proof := range proofs {
 		keep[prfWrapName(id)+".bin"] = true
+		current := s.PRFWrapFingerprint(id)
+		switch {
+		case current != "" && current == proof:
+			survivors++
+		case current != "" || present(s.wrapPath(prfWrapName(id))):
+			inconsistent = true
+		}
 	}
 	dir := s.path("wraps")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return false, err
 	}
-	changed := false
+	var orphans []string
 	for _, e := range entries {
 		name := e.Name()
 		if !keep[name] && strings.HasPrefix(name, prfWrapPrefix) && strings.HasSuffix(name, ".bin") {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil {
-				return err
-			}
-			changed = true
+			orphans = append(orphans, name)
 		}
 	}
-	if changed {
-		return syncDir(dir)
+	if len(orphans) == 0 {
+		return false, nil
 	}
-	return nil
+	if survivors == 0 || inconsistent {
+		return true, nil
+	}
+	for _, name := range orphans {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return false, err
+		}
+	}
+	return false, syncDir(dir)
+}
+
+func present(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
 }
 
 // RemovePRFWrap deletes the key wrap for a revoked credential.

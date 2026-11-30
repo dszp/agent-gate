@@ -56,9 +56,12 @@ func ParseRef(s string) (Ref, error) {
 
 var idRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
 
+// builtinFields are the fixed field IDs of 1Password's built-in fields. The
+// SSH Key category labels its fields "private key" and "public key"; those
+// labels are names, not IDs, and stay subject to name resolution.
 var builtinFields = map[string]bool{
 	"password": true, "credential": true, "username": true,
-	"notesPlain": true, "private key": true, "public key": true,
+	"notesPlain": true, "private_key": true, "public_key": true,
 }
 
 // IsID reports whether a segment has the shape of a 1Password ID.

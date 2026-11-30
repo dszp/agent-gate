@@ -123,17 +123,31 @@ type Deps struct {
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
+	// WrapState reports a passkey's PRF wrap: "proven" (an unwrap proved a
+	// durable wrap, the state require_prf checks), "not yet" (a wrap exists
+	// but no unwrap has proved it) or "none". Nil reports "none".
+	WrapState func(id string) string
 }
 
-// RefVerificationError identifies every deferred reference that failed
-// verification. The pending decisions were left intact.
+// RefVerificationError reports deferred references that kept an approval
+// from being recorded. IDs were checked and 1Password does not have them;
+// Unchecked could not be checked (1Password unreachable, timeout, token or
+// route unavailable). The pending decisions were left intact.
 type RefVerificationError struct {
-	IDs      []string
-	Unlocked bool
+	IDs       []string
+	Unchecked []string
+	Unlocked  bool
 }
 
 func (e *RefVerificationError) Error() string {
-	return "could not verify the 1Password references for requests " + strings.Join(e.IDs, ", ")
+	parts := []string{}
+	if len(e.IDs) > 0 {
+		parts = append(parts, "references not found for requests "+strings.Join(e.IDs, ", "))
+	}
+	if len(e.Unchecked) > 0 {
+		parts = append(parts, "could not reach 1Password for requests "+strings.Join(e.Unchecked, ", "))
+	}
+	return strings.Join(parts, "; ")
 }
 
 type regEntry struct {
@@ -676,6 +690,7 @@ type passkeyView struct {
 	Created       string          `json:"created"`
 	LastUsed      string          `json:"lastUsed,omitempty"`
 	PRF           map[string]bool `json:"prf"`
+	Wrap          string          `json:"wrap"`
 }
 
 type stateView struct {
@@ -792,7 +807,11 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		for k, ok := range p.PRF {
 			prf[k] = ok
 		}
-		v.Passkeys = append(v.Passkeys, passkeyView{p.ID, visible(p.Label), p.Authenticator, stamp(p.Created), stamp(p.LastUsed), prf})
+		wrap := "none"
+		if s.d.WrapState != nil {
+			wrap = s.d.WrapState(p.ID)
+		}
+		v.Passkeys = append(v.Passkeys, passkeyView{p.ID, visible(p.Label), p.Authenticator, stamp(p.Created), stamp(p.LastUsed), prf, wrap})
 	}
 	writeJSON(w, http.StatusOK, v)
 }
@@ -934,14 +953,15 @@ type buildExtra struct {
 	oldKey  *store.Passkey
 }
 
-// needsSealed: unlocking tiers or items, and serving a sensitive request,
-// need the sealed tokens, so the assertion should carry PRF output.
+// needsSealed: unlocking tiers or items, serving a sensitive request, and
+// verifying a deferred reference need the sealed tokens, so the assertion
+// should carry PRF output.
 func needsSealed(p approve.Payload, x buildExtra) bool {
 	if p.Unlock != nil {
 		return true
 	}
 	for _, id := range append(append([]string{}, p.Pending...), p.Once...) {
-		if x.pending[id].Sensitive {
+		if row := x.pending[id]; row.Sensitive || (row.Ref != "" && !row.VerifiedRef) {
 			return true
 		}
 	}
@@ -1336,11 +1356,18 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		s.audit(audit.Event{Type: "web-approve", Result: "failed", Passkey: pk.ID, Detail: visible(detail + ": " + err.Error())})
 		var verification *RefVerificationError
 		if errors.As(err, &verification) {
-			msg := "Approval refused. Could not verify the 1Password references for the listed requests."
+			msg := "Approval refused."
+			if len(verification.IDs) > 0 {
+				msg += " 1Password has no such item or field for the listed requests."
+			}
+			if len(verification.Unchecked) > 0 {
+				msg += " Could not reach 1Password; nothing was changed for the other listed requests."
+			}
 			if verification.Unlocked {
 				msg += " The selected unlock was applied."
 			}
-			writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "failedRequestIds": verification.IDs})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": msg,
+				"failedRequestIds": nonNil(verification.IDs), "uncheckedRequestIds": nonNil(verification.Unchecked)})
 			return
 		}
 		apiError(w, http.StatusInternalServerError, "approved, but applying it failed: "+visible(err.Error()))
@@ -1348,6 +1375,13 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(audit.Event{Type: "web-approve", Result: "ok", Passkey: pk.ID, Detail: detail})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func nonNil(ids []string) []string {
+	if ids == nil {
+		return []string{}
+	}
+	return ids
 }
 
 func describe(p approve.Payload) string {

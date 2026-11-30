@@ -19,7 +19,7 @@ func TestUnverifiedRefBatchReportsAllFailuresAndKeepsSelectedUnlock(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	missing := fmt.Sprintf("item:*) case \"$3\" in %s|%s) echo 'private item not found detail' >&2; exit 1;; esac\n        if", missingItems[0], missingItems[1])
+	missing := fmt.Sprintf("item:*) case \"$3\" in %s|%s) echo \"private isn't an item in vault\" >&2; exit 1;; esac\n        if", missingItems[0], missingItems[1])
 	putFile(t, f.b.cfg.OpBin, strings.Replace(string(script), "item:*) if", missing, 1), 0700)
 
 	key := f.key()
@@ -35,10 +35,11 @@ func TestUnverifiedRefBatchReportsAllFailuresAndKeepsSelectedUnlock(t *testing.T
 	}
 	for _, withArm := range []bool{false, true} {
 		selection := map[string]any{"approve": ids}
-		wantFailures := ids
+		// A sealed approve-only selection loads the key to verify, so the
+		// valid row passes either way.
+		wantFailures := ids[1:]
 		if withArm {
 			selection["arm"] = "1h"
-			wantFailures = ids[1:]
 		}
 		w := f.page("/api/begin", selection)
 		if w.Code != http.StatusOK {
@@ -57,6 +58,11 @@ func TestUnverifiedRefBatchReportsAllFailuresAndKeepsSelectedUnlock(t *testing.T
 		}
 		if got := len(f.b.store.Pending()); got != len(refs) {
 			t.Fatalf("pending count = %d, want %d", got, len(refs))
+		}
+		for _, row := range f.b.store.Pending() {
+			if row.VerifiedRef != (row.ID == ids[0]) {
+				t.Fatalf("refused batch: row %s verified=%v", row.ID, row.VerifiedRef)
+			}
 		}
 		for _, ref := range refs {
 			if f.b.store.IsApprovedAccount("example", ref, "example") {
