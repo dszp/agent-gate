@@ -161,6 +161,17 @@ function renderPending() {
     b.append(el('p', { class: 'empty' }, 'No pending requests.'));
     return;
   }
+  // One "Deny all" per project with more than one row.
+  const byProject = new Map();
+  for (const p of S.pending) {
+    if (!p.project) continue; // admin and open-access rows: one at a time
+    byProject.set(p.project, [...(byProject.get(p.project) || []), p.id]);
+  }
+  for (const [project, ids] of byProject) {
+    if (ids.length < 2) continue;
+    b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => deny(ids) },
+      `Deny all ${ids.length} from `, field('span', null, project))));
+  }
   for (const p of S.pending) {
     const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
     box.disabled = !!p.truncated;
@@ -425,10 +436,11 @@ $('review').addEventListener('click', async () => {
   if (await run(s)) clearSelection();
 });
 
-async function deny(id) {
+async function deny(idOrIds) {
+  const ids = Array.isArray(idOrIds) ? idOrIds : [idOrIds];
   try {
-    await api('/api/deny', { ids: [id] });
-    sel.approve.delete(id);
+    await api('/api/deny', { ids });
+    for (const id of ids) sel.approve.delete(id);
     notice('ok', 'Denied.');
   } catch (e) { notice('bad', e.message); }
   refresh();

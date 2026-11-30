@@ -79,7 +79,7 @@ func userauthHostbound(pub ssh.PublicKey, user string, tail ...string) []byte {
 }
 
 func newGroup(s ssh.Signer, open *atomic.Bool, keyCalls *atomic.Int32, acquire func() (string, error), log func(audit.Event)) *Group {
-	return NewGroup("deploy", s.PublicKey(), open.Load, acquire,
+	return NewGroup("deploy", s.PublicKey(), open.Load, func(SignRequest) (string, error) { return acquire() },
 		func() (ssh.Signer, error) { keyCalls.Add(1); return s, nil }, log)
 }
 
@@ -628,5 +628,19 @@ func TestUserIsQuotedInDetail(t *testing.T) {
 	d := f.events()[0].Detail
 	if !strings.Contains(d, `user="x fp=forged"`) {
 		t.Errorf("detail = %q", d)
+	}
+}
+
+// Final review m17: an empty session ID is not a userauth request.
+func TestEmptySessionIDRefused(t *testing.T) {
+	s := edSigner(t)
+	data := userauth(s.PublicKey(), "deploy")
+	sid := len("session-id-0123456789abcdef0123456789")
+	empty := append(binary.BigEndian.AppendUint32(nil, 0), data[4+sid:]...)
+	if _, _, err := parseUserauth(empty, s.PublicKey(), 0); err == nil {
+		t.Fatal("empty session ID accepted")
+	}
+	if _, _, err := parseUserauth(data, s.PublicKey(), 0); err != nil {
+		t.Fatal(err)
 	}
 }

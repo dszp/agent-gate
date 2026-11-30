@@ -23,6 +23,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"github.com/dszp/agent-gate/broker/internal/sshagent"
 	"github.com/dszp/agent-gate/broker/internal/store"
 	"github.com/dszp/agent-gate/broker/internal/web"
 )
@@ -557,4 +558,90 @@ func TestPanicUnderBrokerMutexExits(t *testing.T) {
 	}
 	f.b.items = items
 	f.b.mu.Unlock()
+}
+
+// Final review m8: a pending row nobody waits on expires after pendingTTL,
+// so an agent cannot hold the queue full indefinitely.
+func TestStalePendingRowsExpire(t *testing.T) {
+	f := newFixture(t)
+	old := pendingTTL
+	pendingTTL = 50 * time.Millisecond
+	t.Cleanup(func() { pendingTTL = old })
+	r := <-f.request(testRef, 0)
+	wantWord(t, r, "not_approved")
+	f.b.mu.Lock()
+	if next := f.b.expireStalePending(); next.IsZero() || len(f.b.store.Pending()) != 1 {
+		f.b.mu.Unlock()
+		t.Fatal("a fresh row expired, or no expiry was scheduled")
+	}
+	f.b.mu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	f.b.mu.Lock()
+	f.b.expireStalePending()
+	n := len(f.b.store.Pending())
+	f.b.mu.Unlock()
+	if n != 0 {
+		t.Fatal("a stale row nobody waits on was kept")
+	}
+}
+
+// Final review m9: a per-use SSH approval row names the remote user and,
+// with hostbound auth, the host key the signature would authenticate to.
+func TestSSHReasonNamesUserAndHost(t *testing.T) {
+	if got := sshReason(sshagent.SignRequest{User: "deploy"}); got != `SSH authentication as "deploy"` {
+		t.Fatal(got)
+	}
+	if got := sshReason(sshagent.SignRequest{User: "root", HostKey: "SHA256:abc"}); got != `SSH authentication as "root" to host key SHA256:abc` {
+		t.Fatal(got)
+	}
+}
+
+// Final review m13: the op HOME exists, private, from startup.
+func TestOpHomeCreatedAtStartup(t *testing.T) {
+	f := newFixture(t)
+	home, err := os.Stat(filepath.Join(f.b.stateDir, "ophome"))
+	if err != nil || !home.IsDir() || home.Mode().Perm() != 0o700 {
+		t.Fatalf("ophome: %v %v", home, err)
+	}
+}
+
+// Final review m14: open-access identifiers refuse private links, which
+// would name their own vault; field assignments may still hold URLs.
+func TestOpenAccessRefusesLinkIdentifiers(t *testing.T) {
+	for _, req := range []rpc.Req{
+		{Op: "item.get", Args: []string{"https://start.1password.com/open/i?a=x&v=y&i=z", "--vault=" + testVault}},
+		{Op: "item.edit", Args: []string{"op://other/item", "--vault=" + testVault, "--set=shared", "a=b"}},
+	} {
+		if _, err := parseOpen(req); err == nil {
+			t.Fatalf("%s accepted a link: %v", req.Op, req.Args)
+		}
+	}
+	if _, err := parseOpen(rpc.Req{Op: "item.edit", Args: []string{"item", "--vault=" + testVault, "--set=shared", "website=https://example.com"}}); err != nil {
+		t.Fatalf("URL in a field assignment refused: %v", err)
+	}
+}
+
+// Final review m15: locking one item discards only that item's one-time
+// grants.
+func TestLockItemKeepsOtherOnceGrants(t *testing.T) {
+	f := newFixture(t)
+	f.addSensitive()
+	until := time.Now().Add(time.Minute)
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	f.b.onceKeys["mine"] = onceGrant{expiry: until, target: audit.Event{Ref: onceRef}}
+	f.b.onceKeys["other"] = onceGrant{expiry: until, target: audit.Event{Ref: testRef}}
+	f.b.onceKeys["ssh"] = onceGrant{expiry: until, target: audit.Event{Item: "ssh-sign deploy"}}
+	if err := f.b.lock(grants.Item("example")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.b.onceKeys["mine"]; ok {
+		t.Fatal("the locked item's one-time grant survived")
+	}
+	if _, ok := f.b.onceKeys["other"]; !ok {
+		t.Fatal("another ref's one-time grant was discarded")
+	}
+	if _, ok := f.b.onceKeys["ssh"]; !ok {
+		t.Fatal("an SSH group's one-time grant was discarded")
+	}
 }

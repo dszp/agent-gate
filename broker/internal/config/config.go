@@ -234,7 +234,12 @@ func loadConfig(path string, snapshot ...[]byte) (*Config, error) {
 	if c.WaitMax, err = durOr("wait_max", r.WaitMax, 10*time.Minute); err != nil {
 		return nil, err
 	}
-	if c.DenyCooldown, err = durOr("deny_cooldown", r.DenyCooldown, 5*time.Minute); err != nil {
+	if c.WaitMax > 10*time.Minute {
+		// The client holds a --once connection about 10.5 minutes; a longer
+		// server wait would outlive it.
+		return nil, fmt.Errorf("wait_max must be at most 10m")
+	}
+		if c.DenyCooldown, err = durOr("deny_cooldown", r.DenyCooldown, 5*time.Minute); err != nil {
 		return nil, err
 	}
 	if c.NotifyWindow, err = durOr("notify_window", r.NotifyWindow, 10*time.Minute); err != nil {
@@ -273,6 +278,11 @@ func loadConfig(path string, snapshot ...[]byte) (*Config, error) {
 			return nil, fmt.Errorf("invalid or duplicate account name %q", a.Name)
 		}
 		accounts[a.Name] = true
+		for set := range a.Sets {
+			if set != "project" && set != "sensitive" && set != "shared" {
+				return nil, fmt.Errorf("account %q: unknown set %q (want project, sensitive or shared)", a.Name, set)
+			}
+		}
 		c.Accounts = append(c.Accounts, Account{a.Name, a.Sets})
 	}
 	return c, nil

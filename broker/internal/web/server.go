@@ -843,7 +843,12 @@ func sortedPending(ps []store.Pending) []store.Pending {
 		if ps[i].Sensitive != ps[j].Sensitive {
 			return ps[i].Sensitive
 		}
-		return ps[i].Last.After(ps[j].Last)
+		// First, not Last: an agent re-requesting bumps Last, and rows
+		// must not move under the owner's finger.
+		if !ps[i].First.Equal(ps[j].First) {
+			return ps[i].First.After(ps[j].First)
+		}
+		return ps[i].ID < ps[j].ID
 	})
 	return ps
 }

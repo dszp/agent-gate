@@ -235,3 +235,22 @@ max = "1h"
 		t.Fatalf("missing vault SSH public key: %v", err)
 	}
 }
+
+// Final review m16 and m19: wait_max above 10m and unknown set names are
+// refused instead of outliving the client or being ignored.
+func TestWaitMaxCapAndSetNames(t *testing.T) {
+	for name, body := range map[string]string{
+		"wait_max over 10m": `wait_max = "11m"`,
+		"misspelt set":      "[[account]]\nname = \"a\"\n[account.sets]\nsensitve = \"tok\"",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := Load(write(t, "opgate.toml", body), write(t, "items.toml", ""))
+			if err == nil || !strings.Contains(err.Error(), map[bool]string{true: "unknown set", false: "wait_max"}[strings.Contains(body, "sets")]) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+	if _, _, err := Load(write(t, "opgate.toml", `wait_max = "10m"`), write(t, "items.toml", "")); err != nil {
+		t.Fatal(err)
+	}
+}

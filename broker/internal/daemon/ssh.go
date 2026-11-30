@@ -144,9 +144,9 @@ func (b *broker) sshGroup(name string, c net.Conn) *sshagent.Group {
 		defer b.mu.Unlock()
 		return b.ctx.Err() == nil && sameSSHItem(b.items.Items[name], item) && b.sshKeyMatches(name, pub) &&
 			(item.Mode == "per-use" || b.grants.ItemUnlocked(name))
-	}, func() (string, error) {
+	}, func(req sshagent.SignRequest) (string, error) {
 		var word string
-		auth, word = b.acquireSSH(name, item, pub, u)
+		auth, word = b.acquireSSH(name, item, pub, u, req)
 		if word != "" {
 			return word, errors.New(word)
 		}
@@ -235,7 +235,19 @@ func (a sshAuthorization) valid(b *broker, name string, item config.Item, pub ss
 	return b.grants.Lease(grants.Item(name)).ID == a.lease.ID
 }
 
-func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c *net.UnixConn) (sshAuthorization, string) {
+// sshReason is the pending row's reason for a per-use signature: the remote
+// user and, with hostbound auth, the server host key it would authenticate
+// to. The client supplies both, as it does the signed data; the page shows
+// them marked as agent text.
+func sshReason(req sshagent.SignRequest) string {
+	reason := fmt.Sprintf("SSH authentication as %q", req.User)
+	if req.HostKey != "" {
+		reason += " to host key " + req.HostKey
+	}
+	return reason
+}
+
+func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c *net.UnixConn, req sshagent.SignRequest) (sshAuthorization, string) {
 	b.mu.Lock()
 	if b.ctx.Err() != nil || !sameSSHItem(b.items.Items[name], item) || !b.sshKeyMatches(name, pub) {
 		b.mu.Unlock()
@@ -252,7 +264,7 @@ func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c 
 			b.mu.Unlock()
 			return sshAuthorization{}, "denied"
 		}
-		row, err := b.store.AddPending(store.Pending{Kind: store.KindAction, Action: "ssh-sign " + name, Reason: "SSH authentication", DenyKey: "ssh-sign " + name, Sensitive: true, Waiting: 1})
+		row, err := b.store.AddPending(store.Pending{Kind: store.KindAction, Action: "ssh-sign " + name, Reason: sshReason(req), DenyKey: "ssh-sign " + name, Sensitive: true, Waiting: 1})
 		if err != nil {
 			b.mu.Unlock()
 			if errors.Is(err, store.ErrPendingFull) {

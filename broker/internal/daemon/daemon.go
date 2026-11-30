@@ -116,6 +116,11 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if err = checkBin(cfg.OpBin); err != nil {
 		return nil, err
 	}
+	// op's HOME (Runner.Home); op would otherwise create it with its own
+	// mode on first use.
+	if err := prepareDir(filepath.Join(stateDir, "ophome"), -1, 0o700); err != nil {
+		return nil, err
+	}
 	st, err := store.Open(filepath.Join(stateDir, "state"))
 	if err != nil {
 		return nil, err
@@ -223,8 +228,12 @@ func (b *broker) maintenance() {
 			}
 		}
 		b.expireAdmin()
+		staleAt := b.expireStalePending()
 		b.lockIdle()
 		next, ok := b.grants.NextExpiry()
+		if !staleAt.IsZero() && (!ok || staleAt.Before(next)) {
+			next, ok = staleAt, true
+		}
 		for _, grant := range b.onceKeys {
 			if !ok || grant.expiry.Before(next) {
 				next, ok = grant.expiry, true
@@ -259,6 +268,35 @@ func (b *broker) maintenance() {
 			timer.Stop()
 		}
 	}
+}
+
+// pendingTTL is how long a pending row nobody waits on stays queued after
+// its last request. Without it an agent could hold the queue's 200 rows
+// indefinitely and real requests would get unavailable.
+var pendingTTL = 24 * time.Hour
+
+// expireStalePending drops agent rows with no waiter whose last request is
+// older than pendingTTL, and returns when the next one is due. It needs b.mu.
+func (b *broker) expireStalePending() time.Time {
+	now := time.Now()
+	var next time.Time
+	for _, p := range b.store.Pending() {
+		if b.admin[p.ID] != nil || len(b.waiters[p.ID]) > 0 || b.waitOwners[p.ID] != nil {
+			continue
+		}
+		due := p.Last.Add(pendingTTL)
+		if now.Before(due) {
+			if next.IsZero() || due.Before(next) {
+				next = due
+			}
+			continue
+		}
+		if err := b.store.RemovePending(p.ID); err != nil {
+			continue // retried at the next pass
+		}
+		b.log(audit.Event{Type: "pending-expire", Result: "expired", Project: p.Project, Ref: p.Ref, Account: p.Account, Detail: p.ID})
+	}
+	return next
 }
 
 func maxTime(a, b time.Time) time.Time {

@@ -30,7 +30,7 @@ type Group struct {
 	name       string
 	pub        ssh.PublicKey
 	listable   func() bool
-	acquire    func() (string, error)
+	acquire    func(SignRequest) (string, error)
 	key        func() (ssh.Signer, error)
 	log        func(audit.Event)
 	serveAudit func(audit.Event) error
@@ -53,7 +53,14 @@ var _ agent.ExtendedAgent = (*Group)(nil)
 // group does not know who is on the other end of the socket, so events carry
 // no Caller; the daemon's log wrapper fills it from the connection's peer
 // credentials.
-func NewGroup(name string, pub ssh.PublicKey, listable func() bool, acquire func() (string, error), key func() (ssh.Signer, error), log func(audit.Event)) *Group {
+// SignRequest is what a userauth signature would authenticate, parsed from
+// the data before acquire runs. Both fields are client-supplied.
+type SignRequest struct {
+	User    string // remote user name
+	HostKey string // SHA256 fingerprint of the server host key (hostbound auth only)
+}
+
+func NewGroup(name string, pub ssh.PublicKey, listable func() bool, acquire func(SignRequest) (string, error), key func() (ssh.Signer, error), log func(audit.Event)) *Group {
 	return &Group{name: name, pub: pub, listable: listable, acquire: acquire, key: key, log: log}
 }
 
@@ -97,7 +104,7 @@ func (g *Group) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	if err != nil {
 		return g.refuse("not-userauth", err)
 	}
-	if word, err := g.acquire(); err != nil {
+	if word, err := g.acquire(SignRequest{User: user, HostKey: host}); err != nil {
 		return g.refuse(word, err)
 	}
 	s, err := g.key()
@@ -168,7 +175,7 @@ func parseUserauth(data []byte, pub ssh.PublicKey, flags agent.SignatureFlags) (
 		r = r[4+n:]
 		return v, true
 	}
-	if _, ok := str(); !ok { // session id
+	if sid, ok := str(); !ok || len(sid) == 0 { // session id; OpenSSH refuses an empty one
 		return "", "", bad
 	}
 	if len(r) < 1 || r[0] != 50 {

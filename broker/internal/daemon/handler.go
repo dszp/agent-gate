@@ -666,7 +666,11 @@ func (b *broker) lock(target grants.Target) error {
 	}
 	b.grants.Lock(target)
 	b.cancelOpenIfChanged()
-	b.clearOnce()
+	if target.Kind == "item" {
+		b.clearOnceFor(target.Name)
+	} else {
+		b.clearOnce()
+	}
 	b.lockIdle()
 	b.log(audit.Event{Type: "lock", Item: target.Name, Result: "ok"})
 	return nil

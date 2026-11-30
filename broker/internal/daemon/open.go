@@ -148,10 +148,18 @@ func parseOpen(req rpc.Req) (openCommand, error) {
 			if s == "-" {
 				return openCommand{}, errors.New("an item identifier is required")
 			}
+			if strings.Contains(s, "://") {
+				return openCommand{}, errors.New("use an item name or ID, not a link")
+			}
 		}
 	}
 	if req.Op != "item.create" && req.Op != "document.create" && len(pos) > 0 {
 		cmd.target = pos[0]
+		// op also accepts private links as identifiers; a link names its
+		// own vault, so only plain names and IDs pass beside --vault.
+		if strings.Contains(cmd.target, "://") {
+			return openCommand{}, errors.New("use an item name or ID, not a link")
+		}
 	}
 	cmd.args = append(cmd.args, pos...)
 	return cmd, nil

@@ -1585,3 +1585,15 @@ func TestApprovalRecordsLastUsed(t *testing.T) {
 		t.Fatalf("LastUsed = %v, want %v", pks[0].LastUsed, t0)
 	}
 }
+
+// Final review m10: rows sort by first request, so re-requesting (which
+// bumps Last) does not move a row under the owner's finger.
+func TestPendingSortIgnoresLast(t *testing.T) {
+	rows := []store.Pending{
+		{ID: "old", First: t0, Last: t0.Add(time.Hour)},
+		{ID: "new", First: t0.Add(time.Minute), Last: t0.Add(time.Minute)},
+	}
+	if got := sortedPending(rows); got[0].ID != "new" || got[1].ID != "old" {
+		t.Fatalf("order %s, %s", got[0].ID, got[1].ID)
+	}
+}
