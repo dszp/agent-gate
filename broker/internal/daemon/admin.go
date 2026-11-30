@@ -260,6 +260,9 @@ func validAdminPayload(p approve.Payload) bool {
 		p.Unlock != nil || p.NewPasskey != nil || p.PRFRequested || !p.Exp.IsZero() {
 		return false
 	}
+	if p.Via != "" && p.Via != approve.ViaDeploySSH {
+		return false
+	}
 	switch p.Action {
 	case "install":
 		return p.Admin == "" && p.Config == nil && p.Install != nil && hash40.MatchString(p.Install.Commit) && hash64.MatchString(p.Install.SHA256)

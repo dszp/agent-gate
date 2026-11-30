@@ -29,17 +29,21 @@ var actions = map[string]bool{
 
 // Payload is the exact content an assertion approves.
 type Payload struct {
-	Action       string
-	Approvals    []store.Approval
-	Unlock       *grants.Unlock
-	Pending      []string                  // pending request IDs being approved
-	Once         []string                  // pending request IDs granted once
-	OnceTargets  map[string]store.Approval // resolved ref actions, indexed by pending ID
-	Deny         []string                  // pending request IDs denied
-	Install      *Install
-	Config       *ConfigChange
-	NewPasskey   *NewPasskey // required for add-passkey, rejected otherwise
-	Admin        string
+	Action      string
+	Approvals   []store.Approval
+	Unlock      *grants.Unlock
+	Pending     []string                  // pending request IDs being approved
+	Once        []string                  // pending request IDs granted once
+	OnceTargets map[string]store.Approval // resolved ref actions, indexed by pending ID
+	Deny        []string                  // pending request IDs denied
+	Install     *Install
+	Config      *ConfigChange
+	NewPasskey  *NewPasskey // required for add-passkey, rejected otherwise
+	Admin       string
+	// Via names how an admin request reached the broker when it was not
+	// root on the host: ViaDeploySSH for the deploy SSH forced command.
+	// It is signed and shown, so the owner can tell it apart.
+	Via          string
 	PRFRequested bool
 	Exp          time.Time
 	Nonce        []byte // Challenges.Issue overwrites this with 32 random bytes
@@ -63,6 +67,10 @@ func AdminNeedsSeal(target string) bool {
 	return op == "enroll-token" || op == "ssh-import" || op == "ssh-new"
 }
 
+// ViaDeploySSH marks an admin request made through the deploy SSH forced
+// command, which an agent can drive.
+const ViaDeploySSH = "deploy-ssh"
+
 // ErrInvalidPayload is returned by Validate.
 var ErrInvalidPayload = errors.New("approve: invalid payload")
 
@@ -73,7 +81,7 @@ var ErrInvalidPayload = errors.New("approve: invalid payload")
 // refs, accounts, ids, hashes, map keys) also reject control characters;
 // free-text fields (subject, diff, diffstat, admin) may contain newlines.
 func (p Payload) Validate() error {
-	if !actions[p.Action] {
+	if !actions[p.Action] || (p.Via != "" && p.Via != ViaDeploySSH) {
 		return ErrInvalidPayload
 	}
 	if len(p.Approvals) == 0 && p.Unlock == nil && len(p.Pending) == 0 &&
@@ -188,6 +196,7 @@ type canonPayload struct {
 	Config       *canonConfig             `json:"config"`
 	NewPasskey   *canonNewPasskey         `json:"new_passkey"`
 	Admin        string                   `json:"admin"`
+	Via          string                   `json:"via,omitempty"`
 	PRFRequested bool                     `json:"prf_requested,omitempty"`
 	Exp          string                   `json:"exp"`
 	Nonce        string                   `json:"nonce"`
@@ -212,6 +221,7 @@ func Canonical(p Payload) []byte {
 		Once:         sortedCopy(p.Once),
 		Deny:         sortedCopy(p.Deny),
 		Admin:        p.Admin,
+		Via:          p.Via,
 		PRFRequested: p.PRFRequested,
 		Exp:          utc(p.Exp),
 		Nonce:        base64.RawURLEncoding.EncodeToString(p.Nonce),

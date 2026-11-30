@@ -116,6 +116,8 @@ The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@l
 - `reload`
 - `enroll-token <account> <set>`, with the token on stdin. `<set>` is `project`, `sensitive` or `shared`. The account name must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` and also pass the SSH character filter, so an account whose name has uppercase letters, dots or underscores, or starts with a hyphen, cannot be enrolled over SSH; enrol it as root on a terminal. `opgate-admin` reads the token before it queues the request, then waits for the page approval as for any other enrolment.
 
+Every approval request made through `deploy` is labelled on the page: its title ends in "· via deploy SSH" and its summary shows "Requested via deploy SSH" (the label is part of the signed payload). A request without the label was started as root on the host.
+
 Anything else, including extra words, is refused with exit 2 before anything runs. An allowed command is re-run as `sudo -n /usr/local/sbin/opgate-admin <words…>`, with each word as a separate argument and no shell in between. When `SUDO_USER` is `deploy`, `opgate-admin` applies the same allowlist again.
 
 The other enrolment commands (`enroll-code`, `enroll-pushover`, `ssh-import <group>`, `ssh-new <group>`) are not available through SSH. They run only as root on a terminal, as does `enroll-token` when run without SSH. `ssh-import` reads the private key from stdin and the passphrase from the terminal; it takes no path argument.

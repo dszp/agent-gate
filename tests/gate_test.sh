@@ -627,6 +627,11 @@ test_unlock_status_opgate_ssh_row() {
     printf '#!/bin/sh\nprintf "Daily arm: off\\nOpen access: off\\nItems: off\\nSSH groups: grp10 until 09:00\\n"\n' > "$OPGATE_TEST_CLIENT"
     out="$(unlock status 2>&1)"
     assert_contains "status ssh row: locked" "$out" "ssh       OPGATE    grp1 locked"
+    # the state comes from the fixed broker socket, never an OPGATE_SOCKET override
+    printf '#!/bin/sh\necho "$OPGATE_SOCKET" > "%s"\necho "SSH groups: off"\n' "$TMP/client.sock" > "$OPGATE_TEST_CLIENT"
+    _bind_sock "$TMP/alt.sock"
+    OPGATE_SOCKET="$TMP/alt.sock" bash "$REPO/bin/unlock" status >/dev/null 2>&1
+    assert_eq "status ssh row: fixed socket" "$(cat "$TMP/client.sock")" "$OPGATE_TEST_DIR/opgate.sock"
     assert_not_contains "status ssh row: old agent not consulted" "$(stub_log)" "ssh-add"
     rm -f "$OPGATE_TEST_CLIENT"
     teardown

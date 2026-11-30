@@ -148,6 +148,7 @@ function syncPending() {
 // tick records the owner's own choice for one request.
 function tick(id, on) {
   autoTicked.delete(id);
+  arrived.delete(id); // the owner has seen it; a later own tick is not an arrival
   if (on) { unticked.delete(id); sel.approve.add(id); } else { unticked.add(id); sel.approve.delete(id); }
 }
 
@@ -451,6 +452,10 @@ const lineKey = (l) => JSON.stringify(l);
 const usable = () => !document.hidden && !passkeyOperations;
 function settled() {
   if (!usable()) return false;
+  // A revoke or passkey action carries no requests, so it is never held;
+  // a selection wait is not used up behind it and restarts in full when
+  // the selection returns (Cancel, the action's prompt, its expiry).
+  if (barAction) return true;
   if (waitOn && Date.now() - shownSince < settleMs()) return false;
   waitOn = false;
   return true;
@@ -584,6 +589,7 @@ function stampExpiry(b) {
 function expired(b) {
   if (barAction?.begin === b) {
     barAction = null;
+    resumeWait();
     notice('bad', 'That approval expired; start it again.');
   } else if (prepared?.begin === b) {
     prepared = null;
@@ -605,6 +611,7 @@ function adminFields(a) {
   const row = (name, cls, v) => v && el('div', {}, name + ' ', field('code', cls, v));
   return el('div', {},
     row('Operation', 'operation', a.operation),
+    row('Requested via', 'via', a.via),
     row('Commit', 'commit', a.commit),
     row('Subject', 'subject', a.subject),
     row('File', 'file', a.file),
@@ -969,22 +976,37 @@ function noteSeen(pending) {
 
 // checkNotify runs on a push while the tab is hidden: the page itself is
 // not redrawn until it is shown again.
-let notifyCheck = null;
+// A push during a check is not dropped: the check runs once more after it.
+let notifyCheck = false, notifyAgain = false;
 async function checkNotify() {
-  if (!notifying() || notifyCheck) return;
-  notifyCheck = new AbortController();
+  if (!notifying()) return;
+  if (notifyCheck) { notifyAgain = true; return; }
+  notifyCheck = true;
   try {
-    const state = await api('/api/state', undefined, notifyCheck.signal);
+    const state = await api('/api/state');
     if (!document.hidden) return;
-    for (const p of noteSeen(state.pending)) {
-      const n = new Notification(show('opgate: ' + rowName(p)), {
-        body: show([p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
-        tag: p.id,
-      });
-      n.onclick = () => { window.focus(); n.close(); };
-    }
+    for (const p of noteSeen(state.pending)) showNotification(p);
   } catch { /* the next push or the visible refresh catches up */ }
-  finally { notifyCheck = null; }
+  finally {
+    notifyCheck = false;
+    if (notifyAgain) { notifyAgain = false; checkNotify(); }
+  }
+}
+
+// showNotification fails quietly where the API exists but a page cannot
+// construct notifications (some contexts need a service worker): the toggle
+// is then switched off and hidden.
+function showNotification(p) {
+  try {
+    const n = new Notification(show('opgate: ' + rowName(p)), {
+      body: show([p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
+      tag: p.id,
+    });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch {
+    try { localStorage.setItem(NOTIFY_KEY, 'off'); } catch { /* not remembered */ }
+    notifyBtn.hidden = true;
+  }
 }
 
 const canPull = () => standalone && window.scrollY === 0 && !typingFocus() && !passkeyOperations && !activeRefresh;

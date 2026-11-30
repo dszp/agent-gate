@@ -348,3 +348,14 @@ func TestSSHEnrollmentOpensSealWithApprovalPRF(t *testing.T) {
 		})
 	}
 }
+
+// Only the deploy SSH label is accepted on an admin request.
+func TestAdminRequestViaLabel(t *testing.T) {
+	f := newFixture(t)
+	if r := f.adminRPC(0, AdminRequest{Op: "request", Payload: approve.Payload{Action: "admin", Admin: "restart", Via: approve.ViaDeploySSH}}); r.Code != 0 {
+		t.Fatalf("deploy-ssh: %+v", r)
+	}
+	if r := f.adminRPC(0, AdminRequest{Op: "request", Payload: approve.Payload{Action: "admin", Admin: "restart", Via: "elsewhere"}}); r.Code != 64 {
+		t.Fatalf("unknown via: %+v", r)
+	}
+}

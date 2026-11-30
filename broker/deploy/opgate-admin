@@ -292,8 +292,11 @@ await_grant() { # deadline in centiseconds, token file
     exit 77
 }
 
-request_grant() { # allow-not-required, poll operation, request arguments
+request_grant() { # allow-not-required, poll operation, approval kind, request arguments
     local allow_skip="$1" poll="$2" reply token token_file deadline request_err rc=0; shift 2
+    # A request made through the deploy SSH forced command (an agent can
+    # drive it) is labelled as such on the page and in the signed payload.
+    if [[ "${SUDO_USER:-}" == deploy ]]; then set -- "$1" --via deploy-ssh "${@:2}"; fi
     check_build_dir
     if [[ -z "$WORK" ]]; then WORK="$(/usr/bin/mktemp -d -- "$B/request.XXXXXXXX")"; fi
     REQUEST_REPLY="$(/usr/bin/mktemp -- "$WORK/reply.XXXXXXXX")"

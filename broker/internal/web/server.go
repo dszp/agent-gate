@@ -1119,6 +1119,13 @@ func pendingTitle(p store.Pending) (string, bool) {
 }
 
 func adminTitle(a approve.Payload) string {
+	if a.Via == approve.ViaDeploySSH {
+		return adminTitleOf(a) + " · via deploy SSH"
+	}
+	return adminTitleOf(a)
+}
+
+func adminTitleOf(a approve.Payload) string {
 	switch {
 	case a.Install != nil:
 		return "Install · " + a.Install.Commit[:min(7, len(a.Install.Commit))]
@@ -1212,6 +1219,7 @@ type line struct {
 // through visibleBlock.
 type adminView struct {
 	Operation string `json:"operation,omitempty"`
+	Via       string `json:"via,omitempty"`
 	Commit    string `json:"commit,omitempty"`
 	Subject   string `json:"subject,omitempty"`
 	SHA256    string `json:"sha256,omitempty"`
@@ -1512,6 +1520,9 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		// is the owner's only view of a config change, so it must read like a
 		// diff, with every hidden or control character shown as a marker.
 		v := &adminView{Operation: visibleBlock(p.Admin)}
+		if p.Via == approve.ViaDeploySSH {
+			v.Via = "deploy SSH" // an agent can drive this path; the owner should know
+		}
 		if i := p.Install; i != nil {
 			v.Commit, v.Subject, v.SHA256, v.DiffStat = visibleBlock(i.Commit), visibleBlock(i.Subject), visibleBlock(i.SHA256), visibleBlock(i.DiffStat)
 		}

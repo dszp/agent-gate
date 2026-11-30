@@ -174,13 +174,14 @@ gate_ssh_opgate_group() {
 # One status detail for an opgate SSH group: "<group> unlocked until HH:MM",
 # "<group> locked", or just "<group>" when the client cannot answer. It
 # reads the "SSH groups:" line of plain `opgate status`; group names hold no
-# spaces or commas, so a match on "<group> until" is exact.
+# spaces or commas, so a match on "<group> until" is exact. Like the SSH
+# route, it asks the fixed broker socket and ignores an OPGATE_SOCKET override.
 gate_opgate_ssh_detail() { # <group>
     local line out entry
     local -a entries
     gate_opgate_classify
     if [[ -x "$GATE_OPGATE_CLIENT" ]] \
-        && out="$(OPGATE_SOCKET="$GATE_OPGATE_SOCK" timeout 5 "$GATE_OPGATE_CLIENT" status 2>/dev/null </dev/null)"; then
+        && out="$(OPGATE_SOCKET="$_GATE_OPGATE_DIR/opgate.sock" timeout 5 "$GATE_OPGATE_CLIENT" status 2>/dev/null </dev/null)"; then
         while IFS= read -r line; do
             [[ "$line" == "SSH groups: "* ]] || continue
             line="${line#SSH groups: }"

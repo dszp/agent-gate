@@ -285,7 +285,7 @@ test_deploy_enroll_token() {
     assert_not_contains "no request without a token" "$(stub_log)" "admin request"
     rc=0; out="$(printf 'tok-deploy\n' | SUDO_USER=deploy bash "$ADMIN" enroll-token acct project 2>&1)" || rc=$?
     assert_exit "deploy enroll-token ok" "$rc" "0"
-    assert_contains "deploy enrol requests approval" "$(stub_log)" "admin request admin --op enroll-token acct project"
+    assert_contains "deploy enrol requests approval, labelled" "$(stub_log)" "admin request admin --via deploy-ssh --op enroll-token acct project"
     assert_contains "deploy enrol polls" "$(stub_log)" "admin approval-status req-42"
     assert_contains "deploy enrol ran" "$(stub_log)" "opgate admin enroll-token acct project --request req-42 --token-file"
     assert_not_contains "deploy token never in argv" "$(stub_log)" "tok-deploy"
@@ -710,6 +710,7 @@ test_enrolment_local_only() {
     rc=0; out="$(script -qec "bash '$ADMIN' enroll-token acct set1 < '$TMP/tok'" /dev/null </dev/null 2>&1)" || rc=$?
     assert_exit "enroll-token ok" "$rc" "0"
     assert_contains "enroll grant requested" "$(stub_log)" "admin request admin --op enroll-token acct set1"
+    assert_not_contains "root request carries no deploy label" "$(stub_log)" "--via"
     assert_contains "enroll ran" "$(stub_log)" "opgate admin enroll-token acct set1 --request req-42 --token-file"
     assert_contains "enrollment polls without consuming" "$(stub_log)" "admin approval-status req-42"
     assert_not_contains "enrollment has no standalone consume" "$(stub_log)" "admin consume req-42"

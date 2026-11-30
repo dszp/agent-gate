@@ -245,7 +245,10 @@ pasted into the owner's terminal would be readable by agents.
 (2026-11-30) `enroll-token <account> <set>` is also allowed through the
 deploy SSH forced command, with the token on stdin, for a token the agent
 already holds; it still needs the page approval, which names the account
-and set. Only account names that pass the SSH character filter (lowercase,
+and set. Every admin request made through deploy SSH carries a signed
+`via = "deploy-ssh"` field; the page titles it "… · via deploy SSH" and
+the summary shows "Requested via deploy SSH", so the owner can tell an
+agent-started request from one they started as root. Only account names that pass the SSH character filter (lowercase,
 digits, inner hyphens) can be enrolled this way.
 
 Enrolments that write sealed data (`enroll-token`, `ssh-import`, `ssh-new`)
@@ -499,7 +502,12 @@ Removing an item locks it.
     `window.confirm("Deny N request(s) from …?")` before calling
     `/api/deny`.
   - Revoke and passkey add or remove show their own summary in the same bar
-    with Cancel. They carry no pending requests, so nothing starts a wait.
+    with Cancel. They carry no pending requests, so their Approve is never
+    held and shows no "New request added" note. A wait running for the
+    selection is not used up behind them: it restarts in full when the
+    selection returns (Cancel, after the action's prompt, or its expiry).
+    An owner's own untick of an arrived request clears its arrival, so
+    ticking it again later does not start a wait.
 
   The page learns of changes from `GET /api/events`, a server-sent event
   stream behind the same node check as `/api/state`. It carries only a

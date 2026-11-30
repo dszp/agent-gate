@@ -156,6 +156,9 @@ func parseAdminPayload(args []string) (approve.Payload, error) {
 	}
 	p := approve.Payload{Action: args[0]}
 	args = args[1:]
+	if len(args) >= 2 && args[0] == "--via" {
+		p.Via, args = args[1], args[2:]
+	}
 	switch p.Action {
 	case "install":
 		f, err := adminFlags(args, "commit", "subject-file", "diffstat-file", "sha256")
