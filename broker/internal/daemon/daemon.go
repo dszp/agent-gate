@@ -583,6 +583,7 @@ func (b *broker) newPusher(cfg *config.Config) *notify.Pushover {
 // and gives up that wait at web.AdmissionMax, so neither admission wait can
 // push a decision past the write deadline.
 func (b *broker) servePage(w http.ResponseWriter, r *http.Request) {
+	defer b.crashOnPanic()
 	arrived := time.Now()
 	if !b.rlockWebBy(arrived.Add(web.AdmissionMax)) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)

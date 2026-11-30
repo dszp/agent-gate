@@ -354,7 +354,8 @@ steps() {
     ensure_member "$OWNER" opgate-clients
 
     ensure_dir /var/lib/opgate            0700 opgate opgate
-    ensure_dir /var/log/opgate            0750 opgate opgate-clients
+    # 2750: the daemon sets the setgid bit so new log files get the group.
+    ensure_dir /var/log/opgate            2750 opgate opgate-clients
     ensure_dir /etc/opgate                0755 root root
     ensure_dir /usr/local/libexec/opgate  0755 root root
     ensure_parent /usr/local/sbin

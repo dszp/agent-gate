@@ -734,7 +734,11 @@ test_install_sh_apply() {
         if [[ -e "$R$p" || -L "$R$p" ]]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL install created $p"; fi
     done
     assert_eq "state 0700"   "$(stat -c '%a' "$R/var/lib/opgate")" "700"
-    assert_eq "log 0750"     "$(stat -c '%a' "$R/var/log/opgate")" "750"
+    assert_eq "log 2750"     "$(stat -c '%a' "$R/var/log/opgate")" "2750"
+    # Final review m6: a rerun after the daemon's own chmod plans no fix.
+    chmod 2750 "$R/var/log/opgate"
+    out="$(bash "$INSTALL" --owner someone --dry-run 2>&1)" || true
+    assert_not_contains "rerun leaves the setgid log dir alone" "$out" "fix /var/log/opgate"
     assert_eq "build 0710"   "$(stat -c '%a' "$R/var/lib/opgate-build")" "710"
     assert_contains "fresh install has the sealed SSH example" "$(cat "$R/etc/opgate/items.toml")" "[item.ssh-example]"
     assert_not_contains "fresh install leaves vault refs and preset disabled" "$(grep -E '^\[(item\.(ansible-vault|example-api-token)|preset\.deploy)\]' "$R/etc/opgate/items.toml" || true)" "["

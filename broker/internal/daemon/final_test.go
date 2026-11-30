@@ -512,3 +512,49 @@ func TestDeferredRequirePRFStillUnlocksWithMachineWrap(t *testing.T) {
 		t.Fatal("deferred require_prf blocked a machine-wrap unlock")
 	}
 }
+
+// Final review m4: an item-level read is refused at intake instead of
+// queuing a row that can never be served, and check skips item-level
+// manifest entries.
+func TestItemLevelRefsRefusedAtIntake(t *testing.T) {
+	f := newFixture(t)
+	itemRef := "op://" + testVault + "/" + testItem
+	putFile(t, f.manifest, fmt.Sprintf(`{"secrets":[%q]}`, itemRef), 0600)
+	if r := <-f.request(itemRef, 0); r.Word != "unsupported" || r.Detail != "reference must name a field" {
+		t.Fatalf("item-level read: %+v", r)
+	}
+	if len(f.b.store.Pending()) != 0 {
+		t.Fatal("an item-level ref was queued")
+	}
+	if r := f.send(rpc.Req{Op: "check"}); r.Word != "unsupported" {
+		t.Fatalf("check of an item-only manifest: %+v", r)
+	}
+	putFile(t, f.manifest, fmt.Sprintf(`{"secrets":[%q,%q]}`, itemRef, testRef), 0600)
+	if r := f.send(rpc.Req{Op: "check"}); r.Word != "not_approved" {
+		t.Fatalf("check with an item-level entry beside a field: %+v", r)
+	}
+}
+
+// Final review m7: a panic while b.mu is held ends the process instead of
+// being recovered into a wedged daemon.
+func TestPanicUnderBrokerMutexExits(t *testing.T) {
+	f := newFixture(t)
+	got := make(chan any, 1)
+	old := exitOnPanic
+	// The real exit never returns; block the same way (the goroutine leaks).
+	exitOnPanic = func(v any) { got <- v; select {} }
+	t.Cleanup(func() { exitOnPanic = old })
+	items := f.b.items
+	f.b.items = nil // vault-pass reads it with b.mu held
+	go f.b.Handle(context.Background(), audit.Caller{UID: 1}, rpc.Req{Op: "vault-pass"}, nil)
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("panic under b.mu did not reach the exit")
+	}
+	if f.b.mu.TryLock() {
+		t.Fatal("test premise: the panic should have left b.mu held")
+	}
+	f.b.items = items
+	f.b.mu.Unlock()
+}

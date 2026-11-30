@@ -432,6 +432,23 @@ func (s *Store) RemovePasskey(id string) error {
 	return s.writeSnapshot(filePasskeys, next, func() { s.passkeys = next })
 }
 
+// RecordUse sets a passkey's LastUsed. A missing passkey is not an error.
+func (s *Store) RecordUse(id string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := clonePasskeys(s.passkeys)
+	i := slices.IndexFunc(next, func(p Passkey) bool { return p.ID == id })
+	if i < 0 {
+		return nil
+	}
+	next[i].LastUsed = at
+	if err := s.write(filePasskeys, next); err != nil {
+		return err
+	}
+	s.passkeys = next
+	return nil
+}
+
 // RecordPRF records whether a PRF unwrap succeeded on platform for passkey
 // id. Callers pass true only after the credential's own wrap opened.
 func (s *Store) RecordPRF(id, platform string, ok bool) error {

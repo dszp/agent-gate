@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
+	"runtime/debug"
 	"regexp"
 	"slices"
 	"sort"
@@ -22,6 +25,28 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
+
+// exitOnPanic ends the process. A panic recovered by rpc.Serve or net/http
+// while b.mu is held would leave the daemon wedged (page approvals, Lock
+// and restart all wait on b.mu); systemd restarts it locked instead.
+var exitOnPanic = func(v any) {
+	log.Printf("opgate: panic: %v\n%s", v, debug.Stack())
+	os.Exit(70)
+}
+
+// crashOnPanic is deferred first by every entry point that takes b.mu on a
+// goroutine whose panics are otherwise recovered.
+func (b *broker) crashOnPanic() {
+	v := recover()
+	if v == nil {
+		return
+	}
+	if v == http.ErrAbortHandler {
+		panic(v)
+	}
+	_ = b.writeAudit(audit.Event{Type: "panic", Result: "failed"})
+	exitOnPanic(v)
+}
 
 func failure(word, detail string) rpc.Resp { return rpc.Resp{Word: word, Detail: detail} }
 func internal() rpc.Resp                   { return failure("internal", "broker operation failed") }
@@ -112,8 +137,15 @@ func requestedRefs(req rpc.Req, p *manifest.Project, vaultPassword string) ([]re
 		if p == nil {
 			return nil, failure("no_manifest", "check needs a project")
 		}
+		// An item-level entry declares coverage for the fields it names; it
+		// is not itself something that can be served, so check skips it.
 		for _, r := range p.Refs {
-			raw = append(raw, r.String())
+			if r.Field != "" {
+				raw = append(raw, r.String())
+			}
+		}
+		if len(raw) == 0 {
+			return nil, failure("unsupported", "the manifest lists no field references to check")
 		}
 	}
 	sort.Strings(raw)
@@ -129,12 +161,18 @@ func requestedRefs(req rpc.Req, p *manifest.Project, vaultPassword string) ([]re
 		if strings.ContainsAny(s, "\x00\r\n") {
 			return nil, failure(rpc.WordBadRequest, "invalid reference characters")
 		}
+		if r.Field == "" {
+			// Only a field has a value; an item-level ref could be queued and
+			// approved but never served.
+			return nil, failure("unsupported", "reference must name a field")
+		}
 		out = append(out, refRequest{raw: s, ref: r})
 	}
 	return out, rpc.Resp{}
 }
 
 func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, mf *os.File) (resp rpc.Resp, commit func(bool)) {
+	defer b.crashOnPanic()
 	var p *manifest.Project
 	var res rpc.Resp
 	switch req.Op {
@@ -157,6 +195,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			b.logRefusal(event)
 		}
 	}()
+	// Deferred calls run last-first, so each guard below sits after a
+	// deferred call that takes b.mu: a panic exits before that call can
+	// block on the mutex the panicking code still holds.
+	defer b.crashOnPanic()
 	if res.Word != "" {
 		return res, nil
 	}
@@ -223,6 +265,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			b.releaseWaitSlot()
 		}
 	}()
+	defer b.crashOnPanic()
 	once := map[string]*waiter{}
 	for {
 		b.mu.Lock()

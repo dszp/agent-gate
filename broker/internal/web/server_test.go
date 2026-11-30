@@ -1574,3 +1574,14 @@ func TestAddPasskeyRefusedWhenSignerRemovedWhileWaiting(t *testing.T) {
 		t.Fatalf("passkeys after refused add: %+v", pks)
 	}
 }
+
+// Final review m5: a successful approval records when its passkey was used.
+func TestApprovalRecordsLastUsed(t *testing.T) {
+	e := newEnv(t)
+	a := e.withPasskey()
+	b := e.begin(map[string]any{"arm": "1h"})
+	e.json(e.do(http.MethodPost, "/api/finish", a.finishBody(b.Challenge)), http.StatusOK, nil)
+	if pks := e.st.Passkeys(); !pks[0].LastUsed.Equal(t0) {
+		t.Fatalf("LastUsed = %v, want %v", pks[0].LastUsed, t0)
+	}
+}

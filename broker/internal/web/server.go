@@ -1504,6 +1504,7 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.audit(audit.Event{Type: "passkey-add", Result: "ok", Passkey: pk.ID, Detail: "added " + p.NewPasskey.ID})
+		_ = s.d.Store.RecordUse(pk.ID, s.d.Clock.Now())
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
@@ -1539,6 +1540,8 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(audit.Event{Type: "web-approve", Result: "ok", Passkey: pk.ID, Detail: detail})
+	// Shown on the page as "used"; a failed write changes nothing decided.
+	_ = s.d.Store.RecordUse(pk.ID, s.d.Clock.Now())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

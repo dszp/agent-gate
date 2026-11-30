@@ -71,7 +71,7 @@ This directory installs opgate on a host. It is the only part of opgate that run
 | Path | Mode | Owner |
 |---|---|---|
 | `/var/lib/opgate` | 0700 | opgate:opgate |
-| `/var/log/opgate` | 0750 | opgate:opgate-clients |
+| `/var/log/opgate` | 2750 (setgid) | opgate:opgate-clients |
 | `/etc/opgate` | 0755 | root:root |
 | `/usr/local/libexec/opgate` | 0755 | root:root |
 | `/var/lib/opgate-build` | 0710 | root:opgate-build |
