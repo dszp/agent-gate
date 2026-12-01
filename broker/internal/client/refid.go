@@ -29,7 +29,7 @@ const rewriteMax = 1 << 20
 // rewriteRefs replaces every name reference in path with the same reference
 // by ID, so vault and item names stay out of a file that may be committed.
 // References already by ID are left alone. The file keeps its mode.
-func (s *session) rewriteRefs(req rpc.Req, o opts, path string) error {
+func (s *session) rewriteRefs(req rpc.Req, o opts, path string, keepField bool) error {
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(s.Cwd, path)
 	}
@@ -99,6 +99,13 @@ func (s *session) rewriteRefs(req rpc.Req, o opts, path string) error {
 		if err := s.simple(r, o, false, func(resp rpc.Resp) error { out = resp.Out; return nil }); err != nil {
 			return err
 		}
+		if keepField {
+			kept, err := keepFields(part, out)
+			if err != nil {
+				return err
+			}
+			out = kept
+		}
 		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 		if len(lines) != len(part) {
 			return fail("internal", "ref-id returned %d references for %d", len(lines), len(part))
@@ -147,4 +154,28 @@ func (s *session) rewriteRefs(req rpc.Req, o opts, path string) error {
 	}
 	fmt.Fprintf(s.Stderr, "opgate: rewrote %d references (%d distinct) in %s\n", len(hits), len(unique), path)
 	return nil
+}
+
+// keepFields puts each input ref's own field segment back on its ID form:
+// vault, item and section stay IDs, and the field keeps the name the caller
+// wrote (op://<vaultid>/<itemid>[/<sectionid>]/<field name>). The broker
+// resolves the name to the field's ID before anything is approved.
+func keepFields(in []string, out []byte) ([]byte, error) {
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(lines) != len(in) {
+		return nil, fail("internal", "ref-id returned %d references for %d", len(lines), len(in))
+	}
+	var b strings.Builder
+	for i, line := range lines {
+		orig, err1 := manifest.ParseRef(in[i])
+		id, err2 := manifest.ParseRef(line)
+		if err1 != nil || err2 != nil {
+			return nil, fail("internal", "ref-id returned an invalid reference")
+		}
+		if orig.Field != "" {
+			id.Field = orig.Field
+		}
+		b.WriteString(id.String() + "\n")
+	}
+	return []byte(b.String()), nil
 }

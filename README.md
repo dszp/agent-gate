@@ -119,7 +119,7 @@ A project lists the refs it needs in `.agents/vault.json` at its root:
 { "secrets": ["op://<vault-id>/<item-id>/<field-id>"] }
 ```
 
-Refs in a manifest use 1Password IDs, not names, so a committed manifest names no account, vault or item. `opgate ref-id` converts name refs to their ID form, and `opgate ref-id --rewrite <file>` converts every name ref in a file in place. It returns only IDs, so it needs no unlock and covers sensitive vaults; it works while anything is unlocked (Daily Arm, open access or any item), because the service account tokens are sealed otherwise.
+Refs in a manifest name the vault and item by 1Password ID, so a committed manifest names no account, vault or item. The field may be a name; opgate resolves it to the field ID before approval. `opgate ref-id` converts name refs to their ID form, and `opgate ref-id --rewrite <file>` converts every name ref in a file in place (`--keep-field` keeps field names). It returns only IDs, so it needs no unlock and covers sensitive vaults; it works while anything is unlocked (Daily Arm, open access or any item), because the service account tokens are sealed otherwise.
 
 The first time a project asks for a ref, opgate refuses, queues the ref for approval and lists it on the page with the agent's reason. The owner approves each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, with no further prompt.
 

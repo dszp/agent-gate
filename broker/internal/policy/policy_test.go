@@ -702,3 +702,32 @@ func TestNeedsOnce(t *testing.T) {
 	h.req.Project.Refs = []manifest.Ref{*h.req.Ref}
 	check(t, "once, no vault", h.decide(), false, "not_found", false)
 }
+
+// A field may be named in a project or sensitive vault as long as the vault
+// and item are IDs: the names that identify an account stay out of the
+// manifest, and the field name only picks a field within that one item.
+func TestFieldNameWithIDPathAccepted(t *testing.T) {
+	f := projReq(ref(vShared, itemID, "Client ID"))
+	f.req.Project.Refs = []manifest.Ref{*f.req.Ref}
+	check(t, "field name, ID vault and item", f.decide(), true, "", false)
+
+	g := projReq(ref(vShared, "My Item", "Client ID"))
+	g.req.Project.Refs = []manifest.Ref{*g.req.Ref}
+	check(t, "item name", g.decide(), false, "name_ref", false)
+
+	s := projReq(ref(vSens, itemID, "API token"))
+	s.req.Project.Refs = []manifest.Ref{*s.req.Ref}
+	s.it = sensItems("window", "/proj")
+	s.g.items["prod-db"] = true
+	d := s.decide()
+	check(t, "field name in sensitive item", d, true, "", false)
+	if !d.Sensitive {
+		t.Error("sensitive item served as non-sensitive")
+	}
+
+	n := projReq(ref("Sens", itemID, "API token"))
+	n.req.Project.Refs = []manifest.Ref{*n.req.Ref}
+	n.it = sensItems("window", "/proj")
+	n.g.items["prod-db"] = true
+	check(t, "vault name into sensitive", n.decide(), false, "name_ref", false)
+}

@@ -192,6 +192,7 @@ func (s *session) dispatch(args []string) error {
 
 	case "ref-id":
 		rewrite := fs.String("rewrite", "", "")
+		keepField := fs.Bool("keep-field", false, "")
 		pos, err := parse(fs, rest)
 		if err != nil {
 			return err
@@ -200,13 +201,23 @@ func (s *session) dispatch(args []string) error {
 			if len(pos) != 0 {
 				return fail("unsupported", "usage: opgate ref-id [flags] --rewrite <file>")
 			}
-			return s.rewriteRefs(req, o, *rewrite)
+			return s.rewriteRefs(req, o, *rewrite, *keepField)
 		}
 		if len(pos) == 0 {
-			return fail("unsupported", "usage: opgate ref-id [flags] <ref>... | --rewrite <file>")
+			return fail("unsupported", "usage: opgate ref-id [--keep-field] [flags] <ref>... | --rewrite <file>")
 		}
 		req.Args = pos
-		return s.simple(req, o, false, s.printOut)
+		if !*keepField {
+			return s.simple(req, o, false, s.printOut)
+		}
+		return s.simple(req, o, false, func(r rpc.Resp) error {
+			out, err := keepFields(pos, r.Out)
+			if err != nil {
+				return err
+			}
+			_, err = s.Stdout.Write(out)
+			return err
+		})
 
 	case "status":
 		asJSON := fs.Bool("json", false, "")

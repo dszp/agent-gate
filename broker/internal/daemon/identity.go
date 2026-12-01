@@ -110,7 +110,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 			}
 		}
 		if inProject {
-			if cfg.RequireIDRefs && !idOnly {
+			if cfg.RequireIDRefs && !r.ref.HasIDPath() {
 				b.mu.Unlock()
 				return failure("name_ref", "use IDs, not names")
 			}
@@ -138,11 +138,11 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 			return refFailure(opcli.ErrNotFound)
 		}
 		if !idOnly {
-			if b.names.SensitiveVaults[id] || key.Set == "sensitive" {
+			if !r.ref.HasIDPath() && (b.names.SensitiveVaults[id] || key.Set == "sensitive") {
 				b.mu.Unlock()
 				return failure("name_ref", "use IDs, not names")
 			}
-			if (inProject && !b.grants.Armed()) || (!inProject && !b.grants.OpenFor(key.Set)) {
+			if !b.mayResolveName(key, id, r.ref.Item, project, inProject) {
 				b.mu.Unlock()
 				return failure("locked", "unlock to verify the reference")
 			}
@@ -370,4 +370,35 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 		item += " / " + field
 	}
 	return item
+}
+
+// mayResolveName reports whether a ref with a name segment may be looked up
+// in 1Password. Outside a project (or for a ref the manifest does not list)
+// that needs open access to the ref's set. Inside a project it needs Daily
+// Arm, except in a sensitive vault, where only a field name is possible
+// (HasIDPath) and the lookup needs what serving would: a configured item at
+// that vault and item ID, listed for the project, unlocked unless per-use.
+// It needs b.mu.
+func (b *broker) mayResolveName(key opcli.TokenKey, vaultID, item string, project *manifest.Project, inProject bool) bool {
+	if !inProject {
+		return b.grants.OpenFor(key.Set)
+	}
+	if key.Set != "sensitive" && !b.names.SensitiveVaults[vaultID] {
+		return b.grants.Armed()
+	}
+	for name, it := range b.items.Items {
+		if it.Kind != "op-ref" {
+			continue
+		}
+		ref, err := manifest.ParseRef(it.Ref)
+		if err != nil || ref.Vault != vaultID || ref.Item != item {
+			continue
+		}
+		listed := false
+		for _, p := range it.Projects {
+			listed = listed || p == "*" || p == project.Root
+		}
+		return listed && (it.Mode == "per-use" || b.grants.ItemUnlocked(name))
+	}
+	return false
 }

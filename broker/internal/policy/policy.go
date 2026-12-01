@@ -192,7 +192,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 		if class != classRead {
 			return refuse(WordUnsupported, "projects may only read, inject or run")
 		}
-		if cfg.RequireIDRefs && !req.Ref.IsIDOnly() {
+		if cfg.RequireIDRefs && !req.Ref.HasIDPath() {
 			return refuse(WordNameRef, "use IDs, not names")
 		}
 	}
@@ -206,9 +206,11 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 		return *rerr
 	}
 
-	// Item segments given by name cannot be compared with configured IDs, so
-	// where an item could be sensitive they are not accepted at all.
-	if !req.Ref.IsIDOnly() && (res.tok.Set == setSensitive || idx.hasVault(res.vaultID)) {
+	// Vault or item segments given by name cannot be compared with
+	// configured IDs, so where an item could be sensitive they are not
+	// accepted at all. A field name is fine: items are matched by vault and
+	// item ID, and approvals bind to the resolved field ID.
+	if !req.Ref.HasIDPath() && (res.tok.Set == setSensitive || idx.hasVault(res.vaultID)) {
 		return res.refuse(WordNameRef, "use IDs, not names")
 	}
 

@@ -92,6 +92,18 @@ func (r Ref) IsIDOnly() bool {
 // through ParseRef and prints safely is accepted.
 var fieldSegment = regexp.MustCompile(`^[^/?\x00-\x20\x7f]{1,128}$`)
 
+// HasIDPath reports whether the ref names its vault, item and (if present)
+// section by 1Password ID; the field may be a name. This is what projects
+// and sensitive vaults require: vault and item names stay out of committed
+// files, and a field name can only pick a field within the one item the IDs
+// fix. A field name is resolved to its ID before anything is approved.
+func (r Ref) HasIDPath() bool {
+	if !idRe.MatchString(r.Vault) || !idRe.MatchString(r.Item) {
+		return false
+	}
+	return r.Section == "" || idRe.MatchString(r.Section)
+}
+
 // IsCanonical reports whether r has the shape of an identity the broker
 // verified against 1Password: vault, item and any section by generated ID,
 // and the field by the ID 1Password returned, whatever its shape. Consumers

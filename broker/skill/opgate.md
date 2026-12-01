@@ -21,6 +21,7 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 | `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
 | `opgate ref-id <ref>...` | Prints the ID form of each ref, one per line. Needs no unlock; covers sensitive vaults. |
 | `opgate ref-id --rewrite <file>` | Replaces every name ref in the file with its ID form, keeping the file mode. |
+| `opgate ref-id --keep-field ...` | Same, but keeps the field name you wrote: `op://<vaultid>/<itemid>/<field name>`. Ask the user first (see below). |
 | `opgate whoami` | Shows the service account. |
 | `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). Then it lists the items and SSH groups that are locked and can be requested, the per-use ones, and the opgate page address (`Page:`). `--json` prints the raw status. |
 | `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
@@ -101,11 +102,15 @@ OPGATE_REASON="deploy staging API: needs the database password" opgate read 'op:
 
 ## Use ID-only refs
 
-Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private_key` or `public_key` (the field IDs; the labels `private key` and `public key` are names). An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse names with `name_ref`.
+Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private_key` or `public_key` (the field IDs; the labels `private key` and `public key` are names). An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse a vault or item name with `name_ref`.
+
+The field may be a name, such as `op://<vaultid>/<itemid>/Client ID`, as long as the vault and item (and any section) are IDs. A field name only picks a field within the one item the IDs fix, and opgate resolves it to the field ID before anything is approved, so the approval binds to that ID. Resolving a field name inside a project needs Daily Arm, or for a sensitive item the item's own unlock.
 
 To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name/field'`. To convert every name ref in a file (a `.env`, a compose file, a template), run `opgate ref-id --rewrite <file>`; it fails without changing the file if any ref can't be resolved or parsed. `ref-id` returns only IDs, so it needs no unlock and works for sensitive vaults; it fails with `locked` only when nothing at all is unlocked (no Daily Arm, open access or item), because the service account tokens are sealed then. Refs are at most 256 bytes.
 
-A field created from an item JSON template keeps the ID the template chose, such as `client-id`, and `ref-id` prints that ID. Inside a project, such a ref still counts as a name ref and is refused with `name_ref`; outside a project, it is served under open access.
+A field created from an item JSON template keeps the ID the template chose, such as `client-id`, and `ref-id` prints that ID.
+
+Before saving a field name into a project file with `--keep-field`, ask the user whether that name is fine to commit. A field name rarely says more than the setting it fills (`API_KEY=op://…/API key`), but a name such as `Acme prod root token` can identify a customer or system. Without `--keep-field`, `ref-id` writes the field ID, which says nothing.
 
 ## Projects
 
@@ -193,7 +198,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 | `expired` | 75 | The unlock or one-time approval ended while you were using it. | Tell the owner. Ask again only after they renew it. |
 | `denied` | 78 | The owner denied the request. The owner can deny from the page without a passkey. | Stop. Ask the owner in chat before you request it again. |
 | `no_reason` | 65 | No reason, or one longer than the limit. | Set `OPGATE_REASON` to one short line and run the command once more. |
-| `name_ref` | 68 | A project or sensitive ref used a name. | Rewrite the ref with IDs, then run the command once more. |
+| `name_ref` | 68 | A project or sensitive ref named its vault, item or section. | Rewrite the ref with `opgate ref-id`, then run the command once more. |
 | `no_manifest` | 66 | The command needs a project and none was found above the working directory. | Run it from inside the project, or ask the owner to add `.agents/vault.json`. |
 | `not_found` | 67 | The vault, item or command does not exist, or is outside what you can reach. | Check the ref. Don't guess other refs. |
 | `bad_request` | 67 | A ref over 256 bytes, a project label over 64 characters, or invalid characters in a ref. | Fix the input. |

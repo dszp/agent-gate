@@ -58,3 +58,26 @@ func TestRefIDNeedsNoGrantAndCoversSensitiveVaults(t *testing.T) {
 		t.Fatalf("second ref failure = %+v", r)
 	}
 }
+
+// A manifest may name the field as long as vault and item are IDs. The name
+// is resolved under Daily Arm and the approval binds to the field's ID.
+func TestManifestFieldNameResolvesUnderArm(t *testing.T) {
+	f := newFixture(t)
+	byLabel := "op://" + testVault + "/" + testItem + "/Password"
+	putFile(t, f.manifest, `{"secrets":["`+byLabel+`"]}`, 0600)
+	wantWord(t, <-f.request(byLabel, 0), "locked")
+	f.arm()
+	r := <-f.request(byLabel, 0)
+	wantWord(t, r, "not_approved")
+	rows := f.b.store.Pending()
+	if len(rows) != 1 || rows[0].Ref != testRef || !rows[0].VerifiedRef {
+		t.Fatalf("pending rows %+v; want one verified row for %s", rows, testRef)
+	}
+	f.approve(f.key(), map[string]any{"approve": []string{r.RequestID}}, nil)
+	wantValue(t, <-f.request(byLabel, 0))
+
+	// An item name is still refused.
+	byItemName := "op://" + testVault + "/Example item/Password"
+	putFile(t, f.manifest, `{"secrets":["`+byItemName+`"]}`, 0600)
+	wantWord(t, <-f.request(byItemName, 0), "name_ref")
+}

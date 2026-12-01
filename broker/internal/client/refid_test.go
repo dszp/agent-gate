@@ -98,3 +98,22 @@ func TestRefIDAcceptsSeveralRefs(t *testing.T) {
 		t.Fatalf("got %d %q %q", r.code, r.stdout, r.err)
 	}
 }
+
+func TestRefIDKeepFieldKeepsTheFieldName(t *testing.T) {
+	v, i, s := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("s", 26)
+	h := &idHandler{ids: map[string]string{"op://Example vault/Example item/Prod/Client ID": "op://" + v + "/" + i + "/" + s + "/" + strings.Repeat("f", 26)}}
+	sock := serve(t, h)
+	r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", "op://Example vault/Example item/Prod/Client ID")
+	if want := "op://" + v + "/" + i + "/" + s + "/Client ID\n"; r.code != 0 || r.stdout != want {
+		t.Fatalf("got %d %q %q; want %q", r.code, r.stdout, r.err, want)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	os.WriteFile(path, []byte("A=\"op://Example vault/Example item/Prod/Client ID\"\n"), 0o600)
+	if r := do(t, sock, dir, nil, "", "ref-id", "--keep-field", "--rewrite", ".env"); r.code != 0 {
+		t.Fatalf("rewrite exit %d: %s", r.code, r.err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "A=\"op://"+v+"/"+i+"/"+s+"/Client ID\"\n" {
+		t.Fatalf("rewritten: %q", got)
+	}
+}
