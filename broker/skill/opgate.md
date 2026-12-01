@@ -63,7 +63,7 @@ jq -n --rawfile pw ./new-password '{category: "LOGIN", title: "Example admin",
 opgate item create --vault 'Shared Vault' --set shared --template ./item.json
 ```
 
-To change a secret in an existing item, edit with a template. A template edit can drop fields the template leaves out, so start from the whole item: get it as JSON, change the value, and pipe it back. Don't print the JSON or write it anywhere but a mode-0600 file.
+To change a secret in an existing item, edit with a template. A template edit replaces the item's fields: any field the template leaves out is emptied or removed. So start from the whole item: get it as JSON (which includes concealed values), change the value, and pipe it back. Don't print the JSON or write it anywhere but a mode-0600 file.
 
 ```bash
 opgate item get 'Example admin' --vault 'Shared Vault' --format json \
