@@ -142,7 +142,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 				b.mu.Unlock()
 				return failure("name_ref", "use IDs, not names")
 			}
-			if (project != nil && !b.grants.Armed()) || (project == nil && !b.grants.OpenFor(key.Set)) {
+			if (inProject && !b.grants.Armed()) || (!inProject && !b.grants.OpenFor(key.Set)) {
 				b.mu.Unlock()
 				return failure("locked", "unlock to verify the reference")
 			}
@@ -338,7 +338,7 @@ func (b *broker) displayWorker() {
 
 func (b *broker) lookupDisplay(target store.Approval) string {
 	ref, err := manifest.ParseRef(target.Ref)
-	if err != nil || !ref.IsIDOnly() {
+	if err != nil || !ref.IsCanonical() {
 		return ""
 	}
 	b.mu.Lock()

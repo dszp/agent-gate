@@ -1,0 +1,100 @@
+package client
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
+)
+
+// idHandler answers ref-id by mapping each argument through ids.
+type idHandler struct {
+	mu   sync.Mutex
+	ids  map[string]string
+	args [][]string
+}
+
+func (h *idHandler) Handle(_ context.Context, _ audit.Caller, req rpc.Req, _ *os.File) (rpc.Resp, func(bool)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.args = append(h.args, req.Args)
+	var out strings.Builder
+	for _, a := range req.Args {
+		id, ok := h.ids[a]
+		if !ok {
+			return rpc.Resp{Word: "not_found", Detail: "vault not found"}, nil
+		}
+		out.WriteString(id + "\n")
+	}
+	return rpc.Resp{OK: true, Out: []byte(out.String())}, nil
+}
+
+func TestRefIDRewriteReplacesNameRefsInPlace(t *testing.T) {
+	v, i, i2 := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("j", 26)
+	h := &idHandler{ids: map[string]string{
+		"op://Example vault/Example item/password": "op://" + v + "/" + i + "/password",
+		"op://Example vault/Other item/client-id":  "op://" + v + "/" + i2 + "/client-id",
+	}}
+	sock := serve(t, h)
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	already := "op://" + v + "/" + i + "/username"
+	in := "A=op://Example vault/Other item/client-id\n" +
+		"B=\"op://Example vault/Example item/password\"\n" +
+		"C='op://Example vault/Example item/password'\n" +
+		"D=" + already + "\n" +
+		"E={{ op://Example vault/Other item/client-id }}\n"
+	if err := os.WriteFile(path, []byte(in), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	r := do(t, sock, dir, nil, "", "ref-id", "--rewrite", ".env")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.err)
+	}
+	got, _ := os.ReadFile(path)
+	want := "A=op://" + v + "/" + i2 + "/client-id\n" +
+		"B=\"op://" + v + "/" + i + "/password\"\n" +
+		"C='op://" + v + "/" + i + "/password'\n" +
+		"D=" + already + "\n" +
+		"E={{ op://" + v + "/" + i2 + "/client-id }}\n"
+	if string(got) != want {
+		t.Fatalf("rewritten file:\n%s\nwant:\n%s", got, want)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode changed to %v", fi.Mode().Perm())
+	}
+	if len(h.args) != 1 || len(h.args[0]) != 2 {
+		t.Fatalf("server saw %v; want one request with the two distinct name refs", h.args)
+	}
+	if !strings.Contains(r.err, "rewrote 4 references (2 distinct)") {
+		t.Fatalf("stderr %q", r.err)
+	}
+}
+
+func TestRefIDRewriteLeavesFileOnFailure(t *testing.T) {
+	sock := serve(t, &idHandler{ids: map[string]string{}})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.env")
+	in := "A=op://Example vault/Missing/password\n"
+	os.WriteFile(path, []byte(in), 0o600)
+	r := do(t, sock, dir, nil, "", "ref-id", "--rewrite", path)
+	if r.code == 0 {
+		t.Fatal("rewrite succeeded with an unresolvable ref")
+	}
+	if got, _ := os.ReadFile(path); string(got) != in {
+		t.Fatalf("file changed: %q", got)
+	}
+}
+
+func TestRefIDAcceptsSeveralRefs(t *testing.T) {
+	h := &idHandler{ids: map[string]string{"op://A/b/c": "op://x/y/c", "op://A/d/c": "op://x/z/c"}}
+	r := do(t, serve(t, h), t.TempDir(), nil, "", "ref-id", "op://A/b/c", "op://A/d/c")
+	if r.code != 0 || r.stdout != "op://x/y/c\nop://x/z/c\n" {
+		t.Fatalf("got %d %q %q", r.code, r.stdout, r.err)
+	}
+}

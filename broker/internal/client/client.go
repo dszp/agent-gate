@@ -191,12 +191,19 @@ func (s *session) dispatch(args []string) error {
 		return s.simple(req, o, needProject, s.printOut)
 
 	case "ref-id":
+		rewrite := fs.String("rewrite", "", "")
 		pos, err := parse(fs, rest)
 		if err != nil {
 			return err
 		}
-		if len(pos) != 1 {
-			return fail("unsupported", "usage: opgate ref-id [flags] <ref>")
+		if *rewrite != "" {
+			if len(pos) != 0 {
+				return fail("unsupported", "usage: opgate ref-id [flags] --rewrite <file>")
+			}
+			return s.rewriteRefs(req, o, *rewrite)
+		}
+		if len(pos) == 0 {
+			return fail("unsupported", "usage: opgate ref-id [flags] <ref>... | --rewrite <file>")
 		}
 		req.Args = pos
 		return s.simple(req, o, false, s.printOut)

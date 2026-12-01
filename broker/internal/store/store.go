@@ -226,7 +226,7 @@ func Open(dir string) (*Store, error) {
 		s.pending[i].Waiting = 0
 		p := &s.pending[i]
 		if p.Kind == KindRef && p.DenyKey == "" {
-			if ref, err := manifest.ParseRef(p.Ref); err == nil && ref.IsIDOnly() {
+			if ref, err := manifest.ParseRef(p.Ref); err == nil && ref.IsCanonical() {
 				p.DenyKey = ref.Vault + "/" + ref.Item
 			}
 		}

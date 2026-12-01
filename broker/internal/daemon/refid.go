@@ -1,0 +1,100 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"github.com/dszp/agent-gate/broker/internal/opcli"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
+)
+
+// refIDMax bounds one ref-id request; each ref costs one op item get.
+const refIDMax = 64
+
+// refIDOp converts references by name into the same references by ID, one
+// output line per argument, in order.
+//
+// It needs no grant and covers every vault set, sensitive included: it
+// returns only IDs, never a value, and its purpose is to keep vault and item
+// names out of project files. It does need a readable service account token,
+// so it fails with locked while the seal is locked. A failure names the
+// argument it stopped at; nothing is printed for the refs after it.
+func (b *broker) refIDOp(ctx context.Context, caller audit.Caller, req rpc.Req) rpc.Resp {
+	if len(req.Args) == 0 || len(req.Args) > refIDMax {
+		return failure("unsupported", "ref-id takes 1 to 64 references")
+	}
+	refs := make([]manifest.Ref, len(req.Args))
+	for i, arg := range req.Args {
+		ref, err := manifest.ParseRef(arg)
+		if err != nil {
+			return failure("unsupported", "invalid 1Password reference")
+		}
+		refs[i] = ref
+	}
+	var out strings.Builder
+	for i, ref := range refs {
+		line, resp := b.refID(ctx, caller, req, ref)
+		if !resp.OK {
+			if len(refs) > 1 {
+				resp.Detail = "reference " + strconv.Itoa(i+1) + ": " + resp.Detail
+			}
+			return resp
+		}
+		out.WriteString(line + "\n")
+	}
+	return rpc.Resp{OK: true, Out: []byte(out.String())}
+}
+
+func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, ref manifest.Ref) (string, rpc.Resp) {
+	b.mu.Lock()
+	v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
+	vaultID := ref.Vault
+	key, ok := v.ByID(vaultID)
+	var err error
+	if !ok {
+		vaultID, key, err = v.ByName(ref.Vault, req.Account)
+		if errors.Is(err, opcli.ErrAmbiguous) {
+			b.mu.Unlock()
+			return "", failure("ambiguous", "vault name matches more than one account; pass --account")
+		}
+		if err != nil {
+			b.mu.Unlock()
+			return "", failure("not_found", "vault not found")
+		}
+	}
+	if req.Account != "" && key.Account != req.Account {
+		b.mu.Unlock()
+		return "", failure("not_found", "vault not found")
+	}
+	cfg := b.cfg
+	token, err := b.seal.Get(tokenName(cfg, key))
+	b.mu.Unlock()
+	if err != nil {
+		return "", failure("locked", "service account token unavailable while opgate is locked")
+	}
+	defer clear(token)
+	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ref.Vault = vaultID
+	id, err := b.runner(cfg).ToIDRef(lctx, token, ref.String())
+	event := audit.Event{Type: "ref-id", Result: "ok", Ref: vaultID + "/" + ref.Item, Account: key.Account, Caller: &caller}
+	if err != nil {
+		event.Result, event.Word = "failed", opFailureWord(err)
+	}
+	b.mu.Lock()
+	if err != nil {
+		b.logLimited(event)
+	} else {
+		b.log(event)
+	}
+	b.mu.Unlock()
+	if err != nil {
+		return "", opFailure(err)
+	}
+	return id, rpc.Resp{OK: true}
+}

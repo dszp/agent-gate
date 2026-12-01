@@ -314,7 +314,10 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 	}
 	if ref.Field != "" {
 		var match fieldMatch
-		match, err = d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+		// A canonical ref's field is an ID from 1Password even when it is
+		// not 26 characters; matching it by label could describe another field.
+		exact := manifest.IsFieldID(ref.Field) || ref.IsCanonical()
+		match, err = d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), exact)
 		field = match.label
 		if err != nil {
 			return "", "", "", err
@@ -405,7 +408,9 @@ func (doc *itemDoc) resolve(ref manifest.Ref) (manifest.Ref, error) {
 		}
 		target.Section, target.Field = match.sec, match.id
 	}
-	if !target.IsIDOnly() || (ref.Section != "" && target.Section == "") {
+	// The field ID is the one 1Password returned, so a template-chosen ID
+	// such as client-id is trusted; vault, item and section stay 26-char IDs.
+	if !target.IsCanonical() || (ref.Section != "" && target.Section == "") {
 		return manifest.Ref{}, errors.New("op item get: invalid canonical reference")
 	}
 	return target, nil
@@ -435,7 +440,7 @@ func (r Runner) ReadVerifiedItem(ctx context.Context, token []byte, targets []ma
 		return values, errs
 	}
 	for _, t := range targets {
-		if !t.IsIDOnly() || t.Field == "" {
+		if !t.IsCanonical() || t.Field == "" {
 			return fail(ErrNotFound)
 		}
 		if t.Vault != targets[0].Vault || t.Item != targets[0].Item {

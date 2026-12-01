@@ -19,7 +19,8 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 | `opgate inject [-i template] [-o file]` | Replaces each `{{ op://... }}` in the template, read from stdin without `-i`. `-o` writes a new mode-0600 file. |
 | `opgate run [--env-file f]... -- <cmd> [args]` | Runs the command with each `NAME=op://...` line set to its secret value. Other `NAME=value` lines are set as written. |
 | `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
-| `opgate ref-id <ref>` | Prints the ID-only form of a ref. Needs open access. |
+| `opgate ref-id <ref>...` | Prints the ID form of each ref, one per line. Needs no unlock; covers sensitive vaults. |
+| `opgate ref-id --rewrite <file>` | Replaces every name ref in the file with its ID form, keeping the file mode. |
 | `opgate whoami` | Shows the service account. |
 | `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). Then it lists the items and SSH groups that are locked and can be requested, the per-use ones, and the opgate page address (`Page:`). `--json` prints the raw status. |
 | `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
@@ -102,7 +103,9 @@ OPGATE_REASON="deploy staging API: needs the database password" opgate read 'op:
 
 Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private_key` or `public_key` (the field IDs; the labels `private key` and `public key` are names). An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse names with `name_ref`.
 
-To turn a name ref into an ID ref while open access is on, run `opgate ref-id 'op://Vault Name/Item Name/field'`. Refs are at most 256 bytes.
+To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name/field'`. To convert every name ref in a file (a `.env`, a compose file, a template), run `opgate ref-id --rewrite <file>`; it fails without changing the file if any ref can't be resolved or parsed. `ref-id` returns only IDs, so it needs no unlock and works for sensitive vaults; it fails with `locked` only when nothing at all is unlocked (no Daily Arm, open access or item), because the service account tokens are sealed then. Refs are at most 256 bytes.
+
+A field created from an item JSON template keeps the ID the template chose, such as `client-id`, and `ref-id` prints that ID. Inside a project, such a ref still counts as a name ref and is refused with `name_ref`; outside a project, it is served under open access.
 
 ## Projects
 

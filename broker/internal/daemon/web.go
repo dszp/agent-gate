@@ -289,7 +289,7 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		}
 		if row.Ref != "" && row.VerifiedRef {
 			ref, err := manifest.ParseRef(row.Ref)
-			if row.Account == "" || err != nil || !ref.IsIDOnly() {
+			if row.Account == "" || err != nil || !ref.IsCanonical() {
 				return nil, errors.New("request predates resolved identities; submit it again")
 			}
 		}

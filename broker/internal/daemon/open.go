@@ -13,7 +13,6 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
-	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
@@ -229,7 +228,6 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	var token opcli.TokenKey
 	var err error
 	var vaultID string
-	var idRef manifest.Ref
 	v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
 	switch req.Op {
 	case "whoami":
@@ -253,16 +251,6 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 			}
 		}
 		cmd.args = []string{"whoami"}
-	case "ref-id":
-		if len(req.Args) != 1 {
-			return failure("unsupported", "ref-id needs one reference")
-		}
-		ref, parseErr := manifest.ParseRef(req.Args[0])
-		if parseErr != nil {
-			return failure("unsupported", "invalid 1Password reference")
-		}
-		cmd.vault = ref.Vault
-		idRef = ref
 	default:
 		cmd, err = parseOpen(req)
 		if err != nil {
@@ -341,14 +329,7 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	b.mu.Unlock()
 	locked = false
 	var out []byte
-	if req.Op == "ref-id" {
-		var ref string
-		idRef.Vault = vaultID
-		ref, err = runner.ToIDRef(workCtx, secret, idRef.String())
-		out = []byte(ref + "\n")
-	} else {
-		out, err = runner.Run(workCtx, secret, cmd.args, cmd.stdin)
-	}
+	out, err = runner.Run(workCtx, secret, cmd.args, cmd.stdin)
 	b.mu.Lock()
 	locked = true
 	delete(b.openWork, work)

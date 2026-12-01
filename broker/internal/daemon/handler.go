@@ -258,6 +258,8 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	}
 	switch req.Op {
 	case "read", "vault-pass", "run", "inject", "check":
+	case "ref-id":
+		return b.refIDOp(ctx, caller, req), nil
 	default:
 		return b.openOp(ctx, caller, req), nil
 	}

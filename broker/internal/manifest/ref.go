@@ -86,6 +86,30 @@ func (r Ref) IsIDOnly() bool {
 	return IsFieldID(r.Field)
 }
 
+// fieldSegment is a field ID as 1Password reports it. Generated IDs are 26
+// characters, but an item created from a JSON template keeps the IDs the
+// template chose (client-id, token-id), so any segment that round-trips
+// through ParseRef and prints safely is accepted.
+var fieldSegment = regexp.MustCompile(`^[^/?\x00-\x20\x7f]{1,128}$`)
+
+// IsCanonical reports whether r has the shape of an identity the broker
+// verified against 1Password: vault, item and any section by generated ID,
+// and the field by the ID 1Password returned, whatever its shape. Consumers
+// of a canonical ref must match its field by ID only, never by label.
+// Requested refs keep IsIDOnly, which treats such a field as a name.
+func (r Ref) IsCanonical() bool {
+	if !idRe.MatchString(r.Vault) || !idRe.MatchString(r.Item) {
+		return false
+	}
+	if r.Section != "" && !idRe.MatchString(r.Section) {
+		return false
+	}
+	if r.Field == "" {
+		return r.Section == ""
+	}
+	return fieldSegment.MatchString(r.Field) && !strings.HasPrefix(r.Field, "-")
+}
+
 // Covers reports whether a grant for r authorises o. An item-level ref covers
 // every ref in the same vault and item; a field-level ref covers only itself.
 func (r Ref) Covers(o Ref) bool {
