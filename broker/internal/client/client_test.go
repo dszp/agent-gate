@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -432,5 +433,39 @@ func TestStatusPrintsThePage(t *testing.T) {
 	r := do(t, serve(t, h), t.TempDir(), nil, "", "status")
 	if !strings.HasSuffix(r.stdout, "Page: https://opgate.example\n") {
 		t.Fatalf("status = %q", r.stdout)
+	}
+}
+
+func TestItemTemplateTravelsInTheBody(t *testing.T) {
+	tmpl := `{"fields":[{"id":"password","value":"s3cret"}]}`
+	file := filepath.Join(t.TempDir(), "item.json")
+	if err := os.WriteFile(file, []byte(tmpl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		stdin string
+		args  []string
+	}{
+		"stdin":          {tmpl, []string{"item", "create", "--vault", "V", "--set", "shared", "-"}},
+		"template file":  {"", []string{"item", "create", "--vault", "V", "--set", "shared", "--template", file}},
+		"template= file": {"", []string{"item", "edit", "x", "--vault", "V", "--set", "shared", "--template=" + file}},
+	} {
+		h := &recordHandler{resp: rpc.Resp{OK: true}}
+		if r := do(t, serve(t, h), t.TempDir(), nil, c.stdin, c.args...); r.code != 0 {
+			t.Fatalf("%s: %+v", name, r)
+		}
+		req := h.last()
+		if string(req.Stdin) != tmpl || !slices.Contains(req.Args, "-") {
+			t.Errorf("%s: args %v stdin %q", name, req.Args, req.Stdin)
+		}
+		for _, a := range req.Args {
+			if strings.Contains(a, "s3cret") || strings.Contains(a, "--template") {
+				t.Errorf("%s: argument %q carries the template", name, a)
+			}
+		}
+	}
+	h := &recordHandler{resp: rpc.Resp{OK: true}}
+	if r := do(t, serve(t, h), t.TempDir(), nil, tmpl, "item", "create", "--vault", "V", "--set", "shared", "--template", file, "-"); r.code != 64 {
+		t.Fatalf("--template with - = %+v, want refused", r)
 	}
 }

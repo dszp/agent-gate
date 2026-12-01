@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -131,18 +132,40 @@ func parseOpen(req rpc.Req) (openCommand, error) {
 			return openCommand{}, errors.New("document contents must come from stdin")
 		}
 	case "item.create", "item.edit":
-		i := 0
+		head := pos[:0]
 		if req.Op == "item.edit" {
 			if pos[0] == "-" {
 				return openCommand{}, errors.New("an item identifier is required")
 			}
-			i = 1
+			head = pos[:1]
 		}
-		for _, s := range pos[i:] {
+		// One "-" among the assignments reads a JSON item template from
+		// stdin, so secret values never appear in any process's arguments:
+		// neither the client's nor op's. op wants it first for create and
+		// takes piped input without it for edit.
+		rest := slices.DeleteFunc(slices.Clone(pos[len(head):]), func(s string) bool { return s == "-" })
+		assignments := rest
+		switch len(pos) - len(head) - len(rest) {
+		case 0:
+			if len(req.Stdin) > 0 {
+				return openCommand{}, errors.New("stdin is read only with a - argument for an item template")
+			}
+		case 1:
+			if len(req.Stdin) == 0 {
+				return openCommand{}, errors.New("the item template on stdin is empty")
+			}
+			if req.Op == "item.create" {
+				rest = append([]string{"-"}, rest...)
+			}
+		default:
+			return openCommand{}, errors.New("- given more than once")
+		}
+		for _, s := range assignments {
 			if !assignment.MatchString(s) {
 				return openCommand{}, errors.New("expected item field assignments")
 			}
 		}
+		pos = append(slices.Clone(head), rest...)
 	default:
 		for _, s := range pos {
 			if s == "-" {

@@ -35,8 +35,8 @@ Every item and document command needs `--vault <vault>` after the subcommand. Wr
 |---|---|
 | `opgate item list --vault V` | No positional arguments. |
 | `opgate item get <item> --vault V` | One item. |
-| `opgate item create --vault V --set S [field=value]...` | Field assignments, such as `username=deploy` or `password[password]=...`. |
-| `opgate item edit <item> --vault V --set S [field=value]...` | One item, then field assignments. |
+| `opgate item create --vault V --set S [-\|--template F] [field=value]...` | An item JSON template from stdin (`-`) or a file (`--template F`), field assignments such as `username=deploy`, or both. |
+| `opgate item edit <item> --vault V --set S [-\|--template F] [field=value]...` | One item, then a template, field assignments, or both. |
 | `opgate item delete <item> --vault V --set S` | One item. |
 | `opgate document list --vault V` | No positional arguments. |
 | `opgate document get <document> --vault V` | One document. |
@@ -47,6 +47,31 @@ Every item and document command needs `--vault <vault>` after the subcommand. Wr
 ```bash
 opgate document create - --vault 'Shared Vault' --set shared --title 'nginx.conf' < ./nginx.conf
 ```
+
+#### Put secret values in a template, never in an assignment
+
+A field assignment is a command-line argument, and every process on the host can read another process's arguments. Put only non-secret values in assignments. Pass passwords, tokens and keys in an item JSON template, which opgate carries in the request body and hands to `op` on stdin, so the value appears in no process's arguments.
+
+```bash
+# Create: the template sets the category, title and fields.
+jq -n --rawfile pw ./new-password '{category: "LOGIN", title: "Example admin",
+  fields: [{id: "username", type: "STRING", value: "admin"},
+           {id: "password", type: "CONCEALED", value: ($pw | rtrimstr("\n"))}]}' \
+  | opgate item create --vault 'Shared Vault' --set shared - 'notesPlain=Rotated by the deploy agent'
+
+# Or from a mode-0600 file you wrote:
+opgate item create --vault 'Shared Vault' --set shared --template ./item.json
+```
+
+To change a secret in an existing item, edit with a template. A template edit can drop fields the template leaves out, so start from the whole item: get it as JSON, change the value, and pipe it back. Don't print the JSON or write it anywhere but a mode-0600 file.
+
+```bash
+opgate item get 'Example admin' --vault 'Shared Vault' --format json \
+  | jq --rawfile pw ./new-password '(.fields[] | select(.id == "password")).value = ($pw | rtrimstr("\n"))' \
+  | opgate item edit 'Example admin' --vault 'Shared Vault' --set shared -
+```
+
+Use `-` (stdin) or `--template <file>`, not both, and give `-` once. Field assignments after the template override its values. Remove any template file when you're done.
 
 If a write reports an uncertain outcome, check the target before you retry.
 

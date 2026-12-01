@@ -263,6 +263,13 @@ func (s *session) dispatch(args []string) error {
 			return fail("unsupported", "usage: opgate %s [flags] <subcommand> [args...]", verb)
 		}
 		req.Op, req.Args = verb+"."+pos[0], pos[1:]
+		if req.Op == "item.create" || req.Op == "item.edit" {
+			args, data, err := itemTemplate(req.Args, s.Stdin)
+			if err != nil {
+				return err
+			}
+			req.Args, req.Stdin = args, data
+		}
 		if req.Op == "document.create" || req.Op == "document.edit" {
 			if slices.Contains(req.Args, "-") {
 				data, err := io.ReadAll(io.LimitReader(s.Stdin, rpc.MaxRequest+1))
@@ -612,4 +619,62 @@ func parseEnvFile(r io.Reader) (refs, plain map[string]string) {
 		}
 	}
 	return refs, plain
+}
+
+// itemTemplate finds a JSON item template for item create or edit: "-" reads
+// it from stdin, and --template <file> (or --template=<file>) reads the file
+// and is passed on as "-". The template travels in the request body, so its
+// secret values never appear in any process's arguments.
+func itemTemplate(args []string, stdin io.Reader) ([]string, []byte, error) {
+	var out []string
+	path, dash := "", false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--template":
+			if i+1 == len(args) {
+				return nil, nil, fail("unsupported", "--template needs a file")
+			}
+			i++
+			a = "--template=" + args[i]
+			fallthrough
+		case strings.HasPrefix(a, "--template="):
+			if path != "" {
+				return nil, nil, fail("unsupported", "--template given more than once")
+			}
+			path = strings.TrimPrefix(a, "--template=")
+			if path == "" || path == "-" {
+				return nil, nil, fail("unsupported", "--template needs a file; use - to read stdin")
+			}
+			continue
+		case a == "-":
+			dash = true
+		}
+		out = append(out, a)
+	}
+	if path != "" && dash {
+		return nil, nil, fail("unsupported", "use --template or -, not both")
+	}
+	var r io.Reader
+	switch {
+	case path != "":
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, nil, fail("unsupported", "cannot read the template file")
+		}
+		defer f.Close()
+		r = f
+		// The daemon accepts the "-" anywhere among the assignments and
+		// puts it where op wants it.
+		out = append(out, "-")
+	case dash:
+		r = stdin
+	default:
+		return args, nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, rpc.MaxRequest+1))
+	if err != nil || len(data) > rpc.MaxRequest {
+		return nil, nil, fail("unsupported", "cannot read the item template")
+	}
+	return out, data, nil
 }
