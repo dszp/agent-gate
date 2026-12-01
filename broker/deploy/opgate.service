@@ -10,7 +10,7 @@ Wants=network-online.target
 Type=simple
 Sockets=opgate-admin.socket
 User=opgate
-Group=opgate
+Group=opgate-clients
 # No SupplementaryGroups=: systemd adds the user's groups from /etc/group, and
 # install.sh puts opgate in opgate-clients so the daemon can set that group on
 # /run/opgate, the client socket and the audit log.

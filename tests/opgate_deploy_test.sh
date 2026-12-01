@@ -859,7 +859,7 @@ test_install_sh_apply() {
 test_unit_file() {
     local u d
     u="$(cat "$DEPLOY/opgate.service")"
-    for d in Type=simple Sockets=opgate-admin.socket User=opgate Group=opgate RuntimeDirectory=opgate RuntimeDirectoryMode=0750 \
+    for d in Type=simple Sockets=opgate-admin.socket User=opgate Group=opgate-clients RuntimeDirectory=opgate RuntimeDirectoryMode=0750 \
              'ExecStart=/usr/local/libexec/opgate/opgate serve' "ExecReload=/bin/kill -HUP \$MAINPID" \
              Restart=on-failure NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes \
              PrivateDevices=yes ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes \

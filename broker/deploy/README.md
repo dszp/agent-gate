@@ -246,7 +246,7 @@ Until the token is enrolled, `opgate-admin status` shows a `pending:` line for i
 
 The `*` shadow password field disables Unix password authentication and allows key login on hosts that reject locked accounts. The installer reuses `deploy` only if it has a unique system UID, the expected home and shell, the `deploy` primary group, no supplementary groups, and the `*` shadow field. It refuses an existing key file with incorrect ownership, mode or restrictions. Inspect and correct rejected legacy accounts and files as root before rerunning the installer.
 
-`/run/opgate` comes from `RuntimeDirectory=` in the unit (0750, opgate:opgate). The daemon sets its group to `opgate-clients`, as it does for the client socket and the audit log. That works without `SupplementaryGroups=` because systemd gives the service the groups `opgate` has in `/etc/group`.
+`/run/opgate` comes from `RuntimeDirectory=` in the unit (0750, opgate:opgate-clients). The unit runs the daemon with `Group=opgate-clients` because systemd sets the runtime directory to `User:Group`, recursively, on every start and every `systemctl reload`. With any other group, a reload locks clients out of `/run/opgate` and its sockets. The daemon creates its state files with mode 0600 or 0700, so the group grants clients nothing else. It still sets the group of the client socket and the audit log to `opgate-clients` itself.
 
 ## Admin path
 
