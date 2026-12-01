@@ -109,6 +109,8 @@ The owner unlocks on the opgate page. Each unlock is one passkey approval that n
 
 An item can also be set to a number of uses (`budget`) or to need an approval for every use (`per-use`). Restarting opgate locks everything.
 
+Only some refusals reach the owner on their own. A project ref that isn't approved yet, and each use of a `per-use` item or SSH group, queue a request on the page. A locked window or budget item or SSH group answers `locked` and queues nothing, so the agent asks for it with `OPGATE_REASON="<why>" opgate request-unlock <name>`. That queues an unlock request, with a notification; the owner approves it on the page and chooses the duration, and the agent runs its command again. `opgate request-unlock arm` asks for the daily arm the same way. Open access can't be requested; an agent asks for it in chat. `opgate status` lists which items and SSH groups are locked and which are per-use, and prints the page address. Every queued request prints its own link on the page, and a `locked` answer prints the page address, so the agent can pass on a link the owner can open with one tap.
+
 #### Projects
 
 A project lists the refs it needs in `.agents/vault.json` at its root:

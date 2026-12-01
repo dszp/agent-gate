@@ -36,7 +36,7 @@ const (
 	defaultSocket  = "/run/opgate/opgate.sock"
 	connectTimeout = 2 * time.Second
 	maxResponse    = 64 << 20
-	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|lock|check|vault-pass ..."
+	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|lock|check|vault-pass ..."
 )
 
 // baseDeadline is the overall budget for one exchange; --wait adds to it.
@@ -87,12 +87,13 @@ type opts struct {
 
 type failure struct {
 	word, detail string
+	page         string // the opgate page, printed after a locked or expired answer
 }
 
 func (f *failure) Error() string { return f.word + ": " + f.detail }
 
 func fail(word, format string, a ...any) *failure {
-	return &failure{word, fmt.Sprintf(format, a...)}
+	return &failure{word: word, detail: fmt.Sprintf(format, a...)}
 }
 
 type session struct{ Env }
@@ -122,8 +123,13 @@ type exitStatus int
 
 func (x exitStatus) Error() string { return fmt.Sprintf("exit %d", int(x)) }
 
+// printFailure prints the failure line. A page address goes on a line of its
+// own so the owner can open it from wherever an agent relays it.
 func (s *session) printFailure(f *failure) int {
 	fmt.Fprintf(s.Stderr, "opgate: %s: %s\n", f.word, clean(f.detail))
+	if f.page != "" && (f.word == "locked" || f.word == "expired") {
+		fmt.Fprintf(s.Stderr, "Unlock on the opgate page:\n%s\n", clean(f.page))
+	}
 	return rpc.ExitCode(f.word)
 }
 
@@ -208,7 +214,11 @@ func (s *session) dispatch(args []string) error {
 			if *asJSON || r.Status == nil {
 				return s.printOut(r)
 			}
-			_, err := io.WriteString(s.Stdout, FormatStatus(*r.Status, r.ItemKinds, time.Now()))
+			out := FormatStatus(*r.Status, r.ItemKinds, r.ItemModes, time.Now())
+			if r.PageURL != "" {
+				out += "Page: " + clean(r.PageURL) + "\n"
+			}
+			_, err := io.WriteString(s.Stdout, out)
 			return err
 		})
 
@@ -220,6 +230,17 @@ func (s *session) dispatch(args []string) error {
 		if len(pos) != 0 {
 			return fail("unsupported", "usage: opgate %s [flags]", verb)
 		}
+		return s.simple(req, o, false, s.printOut)
+
+	case "request-unlock":
+		pos, err := parse(fs, rest)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return fail("unsupported", "usage: OPGATE_REASON=<why> opgate request-unlock <item or SSH group>")
+		}
+		req.Args = pos
 		return s.simple(req, o, false, s.printOut)
 
 	case "lock":
@@ -378,13 +399,19 @@ func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Re
 	if req.Wait == 0 && resp.RequestID != "" && (word == "" || word == "not_approved") {
 		// Queued without waiting. On a --wait connection not_approved is
 		// final and falls through to the ordinary failure line.
-		fmt.Fprintf(s.Stderr, "opgate: not_approved: queued as request %s; approve on the opgate page\n", clean(resp.RequestID))
+		if resp.PageURL != "" {
+			// The link goes on its own line so the owner can open it from
+			// wherever the agent relays it.
+			fmt.Fprintf(s.Stderr, "opgate: not_approved: queued as request %s\nApprove the request at:\n%s\n", clean(resp.RequestID), clean(resp.PageURL))
+		} else {
+			fmt.Fprintf(s.Stderr, "opgate: not_approved: queued as request %s; approve on the opgate page\n", clean(resp.RequestID))
+		}
 		return exitStatus(rpc.ExitCode("not_approved"))
 	}
 	if word == "" {
 		word = "internal"
 	}
-	return &failure{word, resp.Detail}
+	return &failure{word: word, detail: resp.Detail, page: resp.PageURL}
 }
 
 // openManifest returns the project's manifest descriptor, or nil when cwd is
@@ -406,7 +433,7 @@ func (s *session) openManifest(need bool) (*os.File, string, error) {
 		return nil, "", nil
 	}
 	if me != nil {
-		return nil, "", &failure{me.Word, me.Detail}
+		return nil, "", &failure{word: me.Word, detail: me.Detail}
 	}
 	return nil, "", fail("unsupported", "%v", err)
 }

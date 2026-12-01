@@ -349,6 +349,16 @@ test_install_survives_noop_run_during_wait() {
     teardown
 }
 
+test_request_prints_page_link() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/consume_timeout"; echo 77 > "$TMP/consume_rc"
+    printf 'origin = "https://opgate.example.ts.net"\n' >> "$R/etc/opgate/opgate.toml"
+    local out rc
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
+    assert_exit "install not approved" "$rc" "77"
+    assert_contains "says how to approve" "$out" "Request req-42. Approve the request at:"
+    assert_contains "prints the request link on its own line" "$out" $'\nhttps://opgate.example.ts.net/r/req-42\n'
+}
+
 test_install_consume_refuses() {
     dsetup; admin_tree; touch "$TMP/active" "$TMP/consume_timeout"; echo 77 > "$TMP/consume_rc"
     local out rc
@@ -1191,6 +1201,7 @@ test_deploy_enroll_token
 test_install_bad_commit
 test_build_source_rejected
 test_install_consume_refuses
+test_request_prints_page_link
 test_install_approved
 test_install_refuses_after_concurrent_change
 test_install_survives_noop_run_during_wait

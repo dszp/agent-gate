@@ -250,8 +250,10 @@ function renderPending() {
     box.disabled = !!p.truncated;
     box.checked = sel.approve.has(p.id);
     box.addEventListener('change', () => { tick(p.id, box.checked); renderPending(); selectionChanged(); });
-    const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}` : 'Ref access';
+    const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}`
+      : p.kind === 'unlock' ? 'Unlock request' : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
+    if (p.kind === 'unlock') meta.push('unlocks for the default time unless you pick one under Unlock');
     if (p.unverified) meta.push('not yet verified');
     if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
     if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);

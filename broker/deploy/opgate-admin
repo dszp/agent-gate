@@ -331,7 +331,14 @@ request_grant() { # allow-not-required, poll operation, approval kind, request a
     token_file="$(/usr/bin/mktemp -- "$WORK/redeem.XXXXXXXX")"
     printf '%s\n' "$token" >"$token_file"
     unset token
-    say "Request $REQUEST_ID: approve on the opgate page."
+    local page
+    page="$(page_origin)"
+    if [[ -n "$page" ]]; then
+        say "Request $REQUEST_ID. Approve the request at:"
+        say "$page/r/$REQUEST_ID"
+    else
+        say "Request $REQUEST_ID: approve on the opgate page."
+    fi
     await_grant "$deadline" "$token_file" "$poll"
     if [[ "$poll" == consume ]]; then
         REQUEST_ID=""
@@ -364,6 +371,22 @@ read_capped() {
         *) die "cannot read config input";;
     esac
     (( $(/usr/bin/stat -c '%s' -- "$1") <= MAX_STDIN )) || deny "input larger than $MAX_STDIN bytes"
+}
+
+# page_origin prints the first origin in opgate.toml that is a bare https
+# scheme, host and optional port, or nothing. It only decorates a message the
+# owner may click, so a missing or odd value is skipped, never fatal.
+page_origin() {
+    local f="$CONF/opgate.toml" line
+    local re='^[[:space:]]*origin[[:space:]]*=[[:space:]]*"(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?)/?"[[:space:]]*(#.*)?$'
+    [[ -f "$f" && -r "$f" ]] || return 0
+    while IFS= read -r line; do
+        if [[ "$line" =~ $re ]]; then
+            printf '%s' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <"$f"
+    return 0
 }
 
 build_source() {

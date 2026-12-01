@@ -40,6 +40,10 @@ const (
 	// Pending request kinds.
 	KindRef    = "ref"
 	KindAction = "action"
+	// KindUnlock is an agent's request that the owner unlock an item or SSH
+	// group (Action "unlock <name>"). It is never approved by ID: the row
+	// clears when the item is unlocked or the request is denied.
+	KindUnlock = "unlock"
 
 	// Platforms that count as PRF evidence.
 	platformIOS   = "ios"
@@ -74,7 +78,7 @@ type Passkey struct {
 }
 
 // Pending is a request waiting for a human decision. Kind is "ref" (Project and
-// Ref set) or "action" (Project and Action set).
+// Ref set), "action" (Project and Action set) or "unlock" (Action set).
 type Pending struct {
 	ID, Kind, Project, Ref, Action, Reason string
 	Sensitive                              bool
@@ -575,7 +579,7 @@ func samePending(a, b Pending) bool {
 	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account {
 		return false
 	}
-	if a.Kind == KindAction {
+	if a.Kind == KindAction || a.Kind == KindUnlock {
 		return a.Action == b.Action && a.Ref == b.Ref
 	}
 	return a.Ref == b.Ref
@@ -596,8 +600,8 @@ var ErrPendingFull = errors.New("pending queue is full")
 // First is kept, Last advances, and Count is incremented. An action with a
 // live waiter preserves its reason. A caller-supplied ID inserts a distinct row.
 func (s *Store) AddPending(p Pending) (Pending, error) {
-	if p.Kind != KindRef && p.Kind != KindAction {
-		return Pending{}, fmt.Errorf("store: pending kind %q must be %q or %q", p.Kind, KindRef, KindAction)
+	if p.Kind != KindRef && p.Kind != KindAction && p.Kind != KindUnlock {
+		return Pending{}, fmt.Errorf("store: pending kind %q must be %q, %q or %q", p.Kind, KindRef, KindAction, KindUnlock)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -636,16 +640,19 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 		return next[i], nil
 	}
 	if p.Admin == nil {
+		// Unlock requests stay out of the per-project count: they have no
+		// project, merge to one row per item, and would otherwise crowd out
+		// per-use SSH signatures, which share the empty project.
 		agentCount, projectCount := 0, 0
 		for _, row := range next {
 			if row.Admin == nil {
 				agentCount++
-				if row.Project == p.Project {
+				if row.Project == p.Project && row.Kind != KindUnlock {
 					projectCount++
 				}
 			}
 		}
-		if agentCount >= 200 || projectCount >= 20 {
+		if agentCount >= 200 || (p.Kind != KindUnlock && projectCount >= 20) {
 			return Pending{}, ErrPendingFull
 		}
 	}
@@ -699,6 +706,35 @@ func (s *Store) MarkRefsVerified(ids []string) error {
 	}
 	s.pending = next
 	return nil
+}
+
+// ClearUnlockRequests removes the unlock requests for the named items and
+// returns their IDs. An unlock request is answered by the unlock itself, so
+// any unlock of an item, ticked from the request or not, clears it.
+func (s *Store) ClearUnlockRequests(items []string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := map[string]bool{}
+	for _, n := range items {
+		names["unlock "+n] = true
+	}
+	var removed []string
+	next := make([]Pending, 0, len(s.pending))
+	for _, x := range s.pending {
+		if x.Kind == KindUnlock && names[x.Action] {
+			removed = append(removed, x.ID)
+			continue
+		}
+		next = append(next, x)
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	if err := s.writeDecisions(s.approvals, next, s.denies); err != nil {
+		return nil, err
+	}
+	s.pending = next
+	return removed, nil
 }
 
 // RemovePending deletes a pending request. A missing ID is not an error.

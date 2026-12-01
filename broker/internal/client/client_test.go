@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
@@ -401,5 +402,35 @@ func TestRunFailsWhenValueMissing(t *testing.T) {
 	code, _, execed := runInProc(t, rpc.Resp{OK: true, Values: map[string]string{}}, []string{"PATH=/bin"})
 	if code != 70 || execed {
 		t.Fatalf("code %d execed %v, want 70 and no exec", code, execed)
+	}
+}
+
+func TestQueuedRequestPrintsItsLink(t *testing.T) {
+	h := &recordHandler{resp: rpc.Resp{Word: "not_approved", RequestID: "r-1", PageURL: "https://opgate.example/r/r-1"}}
+	r := do(t, serve(t, h), t.TempDir(), nil, "", "read", "op://v/i/f")
+	want := "opgate: not_approved: queued as request r-1\nApprove the request at:\nhttps://opgate.example/r/r-1\n"
+	if r.code != 77 || r.err != want {
+		t.Fatalf("got %d %q, want %q", r.code, r.err, want)
+	}
+}
+
+func TestLockedPrintsThePage(t *testing.T) {
+	for word, want := range map[string]string{
+		"locked":    "opgate: locked: not unlocked\nUnlock on the opgate page:\nhttps://opgate.example\n",
+		"expired":   "opgate: expired: not unlocked\nUnlock on the opgate page:\nhttps://opgate.example\n",
+		"no_reason": "opgate: no_reason: not unlocked\n",
+	} {
+		h := &recordHandler{resp: rpc.Resp{Word: word, Detail: "not unlocked", PageURL: "https://opgate.example"}}
+		if r := do(t, serve(t, h), t.TempDir(), nil, "", "check"); r.err != want {
+			t.Errorf("%s: got %q, want %q", word, r.err, want)
+		}
+	}
+}
+
+func TestStatusPrintsThePage(t *testing.T) {
+	h := &recordHandler{resp: rpc.Resp{OK: true, Status: &grants.Status{}, PageURL: "https://opgate.example"}}
+	r := do(t, serve(t, h), t.TempDir(), nil, "", "status")
+	if !strings.HasSuffix(r.stdout, "Page: https://opgate.example\n") {
+		t.Fatalf("status = %q", r.stdout)
 	}
 }

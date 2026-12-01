@@ -50,7 +50,9 @@ type Resp struct {
 	Out          []byte
 	Values       map[string]string
 	Status       *grants.Status
-	ItemKinds    map[string]string // status: config kind of each item in Status.Items
+	ItemKinds    map[string]string // status: config kind of every configured item
+	ItemModes    map[string]string // status: mode of every configured item (window, per-use, budget)
+	PageURL      string            // the opgate page address when configured: status gives the page, a queued request its row
 	RequestID    string            // set when a request was queued (only when Wait was 0)
 }
 

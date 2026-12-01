@@ -1115,6 +1115,12 @@ func pendingTitle(p store.Pending) (string, bool) {
 	if group, ok := strings.CutPrefix(p.Action, "ssh-sign "); ok && p.Project == "" && p.Ref == "" {
 		return visible("SSH sign · " + group), false
 	}
+	if name, ok := strings.CutPrefix(p.Action, "unlock "); ok && p.Kind == store.KindUnlock {
+		if name == "arm" {
+			return "Unlock · daily arm", false
+		}
+		return visible("Unlock · " + name), false
+	}
 	return "", false
 }
 
@@ -1394,6 +1400,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		x.pending[p.ID] = p
 	}
 	var p approve.Payload
+	requested := map[string]time.Duration{}
 	for _, id := range sel.Approve {
 		pe, ok := x.pending[id]
 		if !ok {
@@ -1413,6 +1420,23 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			admin.Once = []string{id}
 			return admin, x, nil
 		}
+		if pe.Kind == store.KindUnlock {
+			// An unlock request is answered by unlocking its item, at the
+			// item's default duration unless the owner chose one. The row
+			// clears when the unlock applies, so it is not in the payload:
+			// the signed summary shows the unlock itself.
+			name := strings.TrimPrefix(pe.Action, "unlock ")
+			if name == "arm" {
+				requested[name] = s.d.Config.Tiers["arm"].Default
+				continue
+			}
+			it, ok := s.d.Items.Items[name]
+			if !ok || it.Mode == "per-use" {
+				return approve.Payload{}, x, bad("the requested item no longer exists or is per-use; deny the request")
+			}
+			requested[name] = it.Default
+			continue
+		}
 		if pe.Kind == store.KindAction {
 			p.Once = append(p.Once, id)
 			if pe.Account != "" {
@@ -1427,7 +1451,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		p.Pending = append(p.Pending, id)
 	}
 
-	u, err := s.buildUnlock(sel)
+	u, err := s.buildUnlock(sel, requested)
 	if err != nil {
 		return approve.Payload{}, x, err
 	}
@@ -1445,7 +1469,11 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 	return p, x, nil
 }
 
-func (s *server) buildUnlock(sel selection) (*grants.Unlock, error) {
+// buildUnlock turns the owner's unlock choices into a grant. requested holds
+// the default duration of each item, or of the daily arm ("arm"), that an
+// approved unlock request names; an explicit choice, or a preset that covers
+// the item, wins.
+func (s *server) buildUnlock(sel selection, requested map[string]time.Duration) (*grants.Unlock, error) {
 	u := grants.Unlock{Items: map[string]time.Duration{}}
 	tiers := s.d.Config.Tiers
 	var err error
@@ -1502,6 +1530,17 @@ func (s *server) buildUnlock(sel selection) (*grants.Unlock, error) {
 	for _, name := range sortedKeys(sel.Items) {
 		if err := item(name, sel.Items[name]); err != nil {
 			return nil, err
+		}
+	}
+	for _, name := range sortedKeys(requested) {
+		if name == "arm" {
+			if u.Arm == 0 {
+				u.Arm = requested[name]
+			}
+			continue
+		}
+		if _, set := u.Items[name]; !set {
+			u.Items[name] = requested[name]
 		}
 	}
 	if u.Arm == 0 && u.Open == 0 && len(u.Items) == 0 {

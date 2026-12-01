@@ -193,6 +193,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			defer b.mu.Unlock()
 			event.Type, event.Result, event.Word = "refused", "refused", resp.Word
 			b.logLimited(event)
+			if resp.PageURL == "" && (resp.Word == "locked" || resp.Word == "expired") && len(b.cfg.Origins) > 0 {
+				// The client prints the page so the owner can open it.
+				resp.PageURL = b.cfg.Origins[0].Origin
+			}
 		}
 	}()
 	// Deferred calls run last-first, so each guard below sits after a
@@ -206,12 +210,21 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	switch req.Op {
 	case "status":
 		s := b.grants.Snapshot()
-		kinds := map[string]string{}
-		for name := range s.Items {
-			kinds[name] = b.items.Items[name].Kind
+		// Every configured item is listed, locked or not, so an agent can
+		// name the one to request.
+		kinds, modes := map[string]string{}, map[string]string{}
+		for name, it := range b.items.Items {
+			kinds[name], modes[name] = it.Kind, it.Mode
+		}
+		page := ""
+		if len(b.cfg.Origins) > 0 {
+			page = b.cfg.Origins[0].Origin
 		}
 		b.mu.Unlock()
-		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds}, nil
+		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}, nil
+	case "request-unlock":
+		defer b.mu.Unlock()
+		return b.requestUnlock(req, &event), nil
 	case "lock":
 		if len(req.Args) > 1 {
 			b.mu.Unlock()
@@ -339,7 +352,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		b.notify(row, wait > 0)
 		if wait <= 0 {
 			b.mu.Unlock()
-			return rpc.Resp{Word: "not_approved", Detail: "approval requested", RequestID: row.ID}, nil
+			return rpc.Resp{Word: "not_approved", Detail: "approval requested", RequestID: row.ID, PageURL: b.requestLink(row.ID)}, nil
 		}
 		if !holding {
 			b.nwait++
@@ -640,11 +653,20 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	}
 }
 
+// requestLink is the page address that opens one pending request, or "" when
+// no origin is configured. Notifications and the client print the same link.
+func (b *broker) requestLink(id string) string {
+	if len(b.cfg.Origins) == 0 {
+		return ""
+	}
+	return b.cfg.Origins[0].Origin + "/r/" + id
+}
+
 func (b *broker) notify(row store.Pending, waiting bool) {
 	if len(b.cfg.Origins) == 0 || b.cfg.PushoverUser == "" {
 		return
 	}
-	link := b.cfg.Origins[0].Origin + "/r/" + row.ID
+	link := b.requestLink(row.ID)
 	p := b.pusher
 	what := row.Ref
 	if row.Action != "" {
@@ -657,8 +679,14 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	if row.Ref == "" {
 		event.Item = row.Action
 	}
+	project := row.Project
+	if row.Kind == store.KindUnlock {
+		// Titles and coalescing go by project; an unlock request has none,
+		// so its action ("unlock <name>") stands in, one key per item.
+		project = row.Action
+	}
 	b.sendNotification(event, func(sent func()) error {
-		return p.Pending(row.Project, what, row.Reason, link, waiting, sent)
+		return p.Pending(project, what, row.Reason, link, waiting, sent)
 	})
 }
 

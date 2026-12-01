@@ -514,6 +514,11 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		}
 		b.cancelOpenIfChanged()
 		b.logUnlock(*p.Unlock, pk.ID)
+		answered := slices.Collect(maps.Keys(p.Unlock.Items))
+		if p.Unlock.Arm > 0 {
+			answered = append(answered, "arm")
+		}
+		b.clearUnlockRequests(answered, pk.ID)
 	}
 	if failed {
 		if p.Unlock != nil {

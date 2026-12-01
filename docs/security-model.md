@@ -104,6 +104,8 @@ The same holds for unlocks. Any process that can reach opgate's socket (a member
 - A sensitive item serves the projects it lists, to any caller that claims one of them, and only refs the owner approved for that project.
 - An unlocked SSH group signs for any caller that reaches its socket, `/run/opgate/ssh-<group>.sock`, to log in to any host that accepts the group's key. opgate doesn't see which host the signature is for.
 
+An agent can ask for the daily arm or an unlock with `opgate request-unlock arm` or `opgate request-unlock <item or SSH group>`. The request grants nothing: it puts a row on the page and sends a notification, and the unlock still needs the owner's passkey, at a duration the owner chooses. Any agent can request any item, including one whose projects it can't use, and the request doesn't say which agent or project asked: the page shows only the item and the agent's reason, which is a claim like every other reason. `opgate status` tells any caller the name, kind and mode of every configured item and SSH group, so agents know what exists to ask for. Open access can't be requested, because it serves whole vault sets, writes included, to any caller without a project. A denied request can't be made again until the deny cooldown ends, and requests count against the same pending limits as any other request.
+
 Approve and unlock only what you would let every agent on the host use for that time. For an item or SSH group you won't trust to every agent for a whole unlock, set its `mode` in `items.toml` to `per-use`, which needs an approval for every use, or to `budget` with a number of `uses`.
 
 ### What notifications reveal

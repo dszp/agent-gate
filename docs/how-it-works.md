@@ -67,6 +67,8 @@ Each 1Password account that opgate serves has up to three sets of vaults. Each s
 
 An item can also be limited to a number of uses, or need an approval for every use.
 
+Every unlock happens on the page, with your passkey. An agent that finds the daily arm, a sensitive item or an SSH group locked can ask you with `opgate request-unlock arm` or `opgate request-unlock <name>`: the request shows on the page, ticked like the others, and approving it unlocks for the default time, unless you pick another duration under Unlock or tick a preset that covers the item. Agents can't request open access; they ask you in chat and give you the page address.
+
 ### Projects
 
 A project is a directory with a manifest, `.agents/vault.json`, that lists the refs the project needs:
@@ -87,6 +89,8 @@ Your agents need to know how to work with opgate, and they learn it from [`broke
 - to pass a reason with each request, so the page shows you why it asked
 - how to write ID-only refs and a project's `.agents/vault.json` manifest
 - when to wait for your approval, and what to tell you while it waits
+- which refusals queue a request for you on their own, and how to request the daily arm or an unlock for a locked item or SSH group with `opgate request-unlock`
+- to give you the request's link, or the page address, on a line of its own whenever it needs you to approve or unlock something
 - what each failure word means and what to do about it
 - when to suggest moving a settled project's secrets into the `project` vault
 
@@ -169,12 +173,14 @@ The agent sets a one-line reason and asks for the secret:
 ```console
 $ OPGATE_REASON="run the staging migration: needs the staging database password" \
     opgate read 'op://demovaultprojects000000001/demoitemstagingdb000000001/password'
-opgate: not_approved: queued as request Qd7mWx2PbR9kTn4sLh8vZa; approve on the opgate page
+opgate: not_approved: queued as request Qd7mWx2PbR9kTn4sLh8vZa
+Approve the request at:
+https://opgate.example.ts.net/r/Qd7mWx2PbR9kTn4sLh8vZa
 $ echo $?
 77
 ```
 
-Nothing waits by default: the command fails at once, and the request stays queued for you. The agent tells you the request ID and what the secret is for, then carries on with other work. If you're in the session and say you'll approve now, the agent can add `--wait 3m` to hold the request open until you decide.
+Nothing waits by default: the command fails at once, and the request stays queued for you. The agent tells you what the secret is for and passes on the link, which opens this request on the page, then carries on with other work. If you're in the session and say you'll approve now, the agent can add `--wait 3m` to hold the request open until you decide.
 
 If Pushover is enrolled, opgate sends a notification that links straight to the request, at `https://opgate.example.ts.net/r/<request-id>`. If the page is already open in a background tab with **Notify me** turned on, the browser shows a notification too.
 

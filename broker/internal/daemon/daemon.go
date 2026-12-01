@@ -608,6 +608,11 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 					b.answer(p.ID, "locked", false)
 				}
 			}
+			if !ok || next.Mode == "per-use" {
+				// An unlock request for an item that can no longer be
+				// unlocked as a window has nothing left to approve.
+				b.clearUnlockRequests([]string{name}, "")
+			}
 		}
 	}
 	for _, tier := range []string{"arm", "open"} {

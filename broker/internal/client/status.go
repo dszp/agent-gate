@@ -13,8 +13,10 @@ import (
 // FormatStatus renders a status answer as plain lines in local time, one
 // per kind of unlock. Anything not unlocked prints "off"; zero times are
 // never shown. kinds maps item names to their config kind, so SSH groups
-// get their own line; an item of unknown kind is listed under Items.
-func FormatStatus(st grants.Status, kinds map[string]string, now time.Time) string {
+// get their own line; an item of unknown kind is listed under Items. modes
+// maps every configured item to its mode: locked window and budget items
+// are listed as requestable, per-use items on a line of their own.
+func FormatStatus(st grants.Status, kinds, modes map[string]string, now time.Time) string {
 	at := func(t time.Time) string {
 		t, now := t.Local(), now.Local()
 		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
@@ -58,5 +60,24 @@ func FormatStatus(st grants.Status, kinds map[string]string, now time.Time) stri
 	}
 	line("Items", items)
 	line("SSH groups", ssh)
+	var locked, perUse []string
+	for _, name := range slices.Sorted(maps.Keys(modes)) {
+		label := name
+		if kinds[name] == "ssh-group" {
+			label += " (SSH group)"
+		}
+		switch {
+		case modes[name] == "per-use":
+			perUse = append(perUse, label)
+		case st.Items[name].IsZero():
+			locked = append(locked, label)
+		}
+	}
+	if len(locked) > 0 {
+		fmt.Fprintf(&b, "Locked, request with opgate request-unlock <name>: %s\n", strings.Join(locked, ", "))
+	}
+	if len(perUse) > 0 {
+		fmt.Fprintf(&b, "Per-use, queued for approval on each use: %s\n", strings.Join(perUse, ", "))
+	}
 	return b.String()
 }

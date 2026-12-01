@@ -9,7 +9,7 @@ opgate holds the 1Password service-account tokens and SSH keys for this host. Yo
 
 ## `1p` and opgate
 
-When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` pass their arguments to `opgate` unchanged, and `1p -p <profile>` becomes `--account <profile>`. opgate supports a smaller set of commands than the old `1p` gate, as listed below. `item template` and every `environment` command return `unsupported`. `1p status` and `1p lock` still act on the old `1p` profiles, not on opgate. Use `opgate status` and `opgate lock` for opgate.
+When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` pass their arguments to `opgate` unchanged, and `1p -p <profile>` becomes `--account <profile>`. opgate supports a smaller set of commands than the old `1p` gate, as listed below. `item template` and every `environment` command return `unsupported`. `1p status` and `1p lock` still act on the old `1p` profiles, not on opgate. Use `opgate status` and `opgate lock` for opgate. Only the owner unlocks opgate, on the opgate page.
 
 ## Commands
 
@@ -21,7 +21,8 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 | `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
 | `opgate ref-id <ref>` | Prints the ID-only form of a ref. Needs open access. |
 | `opgate whoami` | Shows the service account. |
-| `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). `--json` prints the raw status. |
+| `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). Then it lists the items and SSH groups that are locked and can be requested, the per-use ones, and the opgate page address (`Page:`). `--json` prints the raw status. |
+| `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
 | `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
 
 Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.
@@ -59,7 +60,10 @@ Flags go right after the verb, before any positional argument: `opgate read --wa
 
 ### SSH
 
-When the owner has unlocked an SSH key group, connect with `ssh -o IdentityAgent=/run/opgate/ssh-<group>.sock user@host`. The key stays in opgate; it signs each login.
+Connect through a group's socket: `ssh -o IdentityAgent=/run/opgate/ssh-<group>.sock user@host`. The key stays in opgate; it signs each login. What happens depends on the group's mode, which `opgate status` shows:
+
+- **Window group** (the default): while the owner has the group unlocked, every login is signed. While it is locked, the login fails at once and nothing reaches the owner. Request the unlock with `opgate request-unlock <group>`.
+- **Per-use group**: each login queues its own request on the opgate page and waits up to 5 minutes for the owner. You never request an unlock for it.
 
 ## Give a reason
 
@@ -88,7 +92,7 @@ opgate finds the nearest manifest above the working directory. The file must be 
 There are two kinds of approval:
 
 - **Project refs.** The owner approves each ref once for the project. After that it is served whenever the owner's daily arm is on. A new ref queues for approval the first time you ask for it.
-- **Sensitive items.** The owner unlocks each item separately, and only for the projects the item lists. Some items need an approval for every use; ask for those with `--once`.
+- **Sensitive items.** The owner unlocks each item separately, and only for the projects the item lists. A locked item answers `locked` and queues nothing; request it with `opgate request-unlock`. Some items need an approval for every use; ask for those with `--once`.
 
 A manifest puts its whole directory tree into project mode: `read`, `inject`, `run` and `check` run below it serve only manifest refs, even while open access is on. Item and document commands still use open access.
 
@@ -105,6 +109,45 @@ If the owner agrees:
 
 Don't suggest this for one-off or still-changing work. If the owner declines, don't suggest it again for that project.
 
+## Ask the owner to unlock
+
+Some refusals queue a request on the opgate page; others queue nothing, and the owner learns of them only if you say so. Before you ask the owner for anything, run `opgate status` to see what is unlocked, what is locked, which items are per-use, and the page address.
+
+| What you need | When it is locked | How to ask |
+|---|---|---|
+| A project ref the owner has not approved yet | `not_approved: queued as request <id>` | Already queued. Give the owner the request's link. |
+| A per-use item or SSH group | Each use queues a request | Read with `--once`; an SSH login waits on its own. |
+| The daily arm | `locked`; nothing is queued | `OPGATE_REASON="<why>" opgate request-unlock arm`, then give the owner the request's link. |
+| A window or budget item, or SSH group | `locked`; nothing is queued | `OPGATE_REASON="<why>" opgate request-unlock <name>`, then give the owner the request's link. |
+| Open access | `locked`; nothing is queued | Can't be requested. Ask the owner in chat, with the page address. |
+
+`request-unlock` returns at once and grants nothing. The owner approves it on the opgate page with a passkey and chooses how long the unlock lasts. When the item or daily arm is unlocked, by this request or otherwise, the request disappears. Run your command again only after the owner says they approved it, or after `opgate status` shows it unlocked. Asking again while a request is pending adds to it rather than queuing a second one. A denied request can't be renewed until the owner's cooldown ends (`denied`).
+
+```bash
+OPGATE_REASON="deploy staging with Ansible: needs SSH to the web hosts" opgate request-unlock deploy-hosts
+```
+
+### Tell the owner, with the link
+
+Whenever you need the owner to approve or unlock something, say so in one line that names exactly what, then put the address on a line of its own, so the owner can open it with one tap:
+
+- For a queued request, use the link opgate printed after `Approve the request at:`. It opens that request.
+- For anything without its own link (open access, a `locked` answer, a reminder), use the page address: the `Page:` line of `opgate status`, or the line opgate prints after `Unlock on the opgate page:`.
+
+```text
+Approve the request to unlock deploy-hosts (SSH for the staging deploy) at:
+https://<opgate page>/r/<request-id>
+```
+
+```text
+I need open access to the shared set to create the new API item. Turn it on at:
+https://<opgate page>
+```
+
+Copy the address exactly as opgate printed it; don't build one yourself. If opgate printed no address, the owner hasn't configured one: say "on the opgate page" instead.
+
+Asking in chat is also how you remind the owner of something you will need soon, before you hit the refusal, such as "Please turn on the daily arm when you get a moment; the deploy is next." Use `request-unlock` only for the daily arm, items and SSH groups, and only when the work needs it now.
+
 ## When to wait
 
 Use `--wait` only when the owner is in this session with you and has said they will approve. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients can wait at once. Waiting may also send the owner a notification, subject to their settings and rate limits.
@@ -118,7 +161,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 | Word | Exit | Meaning | What you do |
 |---|---|---|---|
 | `not_approved` | 77 | See the next section. | Act on the detail, as described below. |
-| `locked` | 69 | What you asked for is not unlocked: no daily arm, no open access, or the item is locked. | Tell the owner what to unlock on the opgate page. |
+| `locked` | 69 | What you asked for is not unlocked: no daily arm, no open access, or the item or SSH group is locked. Nothing was queued. The next lines give the page address. | Run `opgate status`. For the daily arm or a locked item or SSH group, request it with `opgate request-unlock`. For open access, ask the owner in chat, with the page address. See [Ask the owner to unlock](#ask-the-owner-to-unlock). |
 | `expired` | 75 | The unlock or one-time approval ended while you were using it. | Tell the owner. Ask again only after they renew it. |
 | `denied` | 78 | The owner denied the request. The owner can deny from the page without a passkey. | Stop. Ask the owner in chat before you request it again. |
 | `no_reason` | 65 | No reason, or one longer than the limit. | Set `OPGATE_REASON` to one short line and run the command once more. |
@@ -135,7 +178,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 
 `not_approved` does not always mean a request is waiting for the owner. Check the detail:
 
-- `queued as request <id>; approve on the opgate page`: a request is pending. Tell the owner the request ID and what it is for. Run the command again only after they say they approved it. A pending request that nobody waits on is dropped 24 hours after its last request.
+- `queued as request <id>`, followed by `Approve the request at:` and its link (or `; approve on the opgate page` when no address is configured): a request is pending. Tell the owner what it is for and give the link on its own line, as in [Tell the owner, with the link](#tell-the-owner-with-the-link). Run the command again only after they say they approved it. A pending request that nobody waits on is dropped 24 hours after its last request.
 - `reference is not in the project manifest`: nothing was queued. Add the ref to `.agents/vault.json`, or ask the owner to, before asking again.
 - `project is not listed for this item`: nothing was queued. The sensitive item does not list this project; only the owner can change that.
 - `recently denied`: nothing was queued. The owner denied this ref a few minutes ago. Ask them in chat before asking again.
