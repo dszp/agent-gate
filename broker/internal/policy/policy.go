@@ -164,6 +164,18 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 		return refuse(WordUnsupported, "verb needs a reference")
 	}
 
+	// A ref the manifest does not list is decided as if outside the project,
+	// so open access still serves it there. The manifest scopes what the
+	// project's approvals and the daily arm cover; it is not a fence around
+	// open access, which the same user could use from outside the tree. With
+	// open access off, say why nothing was served rather than "locked".
+	if req.Project != nil && !inManifest(req.Project, *req.Ref) {
+		if !d.Grants.OpenFor(setShared) && !d.Grants.OpenFor(setProject) {
+			return refuse(WordNotApproved, "reference is not in the project manifest")
+		}
+		req.Project = nil
+	}
+
 	// Without a project, only open access or a one-time grant can serve
 	// anything. Say so before resolving, so a locked broker answers every
 	// ref identically.
@@ -177,9 +189,6 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 	}
 
 	if req.Project != nil {
-		if !inManifest(req.Project, *req.Ref) {
-			return refuse(WordNotApproved, "reference is not in the project manifest")
-		}
 		if class != classRead {
 			return refuse(WordUnsupported, "projects may only read, inject or run")
 		}

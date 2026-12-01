@@ -119,7 +119,7 @@ There are two kinds of approval:
 - **Project refs.** The owner approves each ref once for the project. After that it is served whenever the owner's daily arm is on. A new ref queues for approval the first time you ask for it.
 - **Sensitive items.** The owner unlocks each item separately, and only for the projects the item lists. A locked item answers `locked` and queues nothing; request it with `opgate request-unlock`. Some items need an approval for every use; ask for those with `--once`.
 
-A manifest puts its whole directory tree into project mode: `read`, `inject`, `run` and `check` run below it serve only manifest refs, even while open access is on. Item and document commands still use open access.
+Below a manifest, refs it lists follow the project rules above. A ref it doesn't list is served only under open access, as it would be outside the project; with open access off it is refused with `reference is not in the project manifest`. Item and document commands use open access.
 
 ## Suggest moving a settled project to the project vault
 
@@ -127,7 +127,7 @@ When a project reads secrets from a `shared` vault under open access and has set
 
 If the owner agrees:
 
-1. While open access covers the `project` set, create each item in the account's `project` vault with `opgate item create --vault <project vault> --set project ...`. Copy each value without printing it. If the project already has a manifest, read the old values from outside its directory tree, because project mode serves only manifest refs.
+1. While open access covers the `project` set, create each item in the account's `project` vault with `opgate item create --vault <project vault> --set project ...`. Copy each value without printing it.
 2. Get each new ref's ID form with `opgate ref-id 'op://<vault>/<item>/<field>'`. Write `.agents/vault.json` with those refs, and switch the project's files to them.
 3. Run the project once with `OPGATE_REASON` set. Each new ref is refused as `not_approved: queued as request <id>`. Give the owner the request IDs.
 4. After the owner approves, the owner deletes the old copies in the `shared` vault. Don't delete them yourself.
@@ -204,7 +204,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 `not_approved` does not always mean a request is waiting for the owner. Check the detail:
 
 - `queued as request <id>`, followed by `Approve the request at:` and its link (or `; approve on the opgate page` when no address is configured): a request is pending. Tell the owner what it is for and give the link on its own line, as in [Tell the owner, with the link](#tell-the-owner-with-the-link). Run the command again only after they say they approved it. A pending request that nobody waits on is dropped 24 hours after its last request.
-- `reference is not in the project manifest`: nothing was queued. Add the ref to `.agents/vault.json`, or ask the owner to, before asking again.
+- `reference is not in the project manifest`: nothing was queued, and open access is off. Add the ref to `.agents/vault.json`, or ask the owner to, before asking again; or ask the owner in chat for open access.
 - `project is not listed for this item`: nothing was queued. The sensitive item does not list this project; only the owner can change that.
 - `recently denied`: nothing was queued. The owner denied this ref a few minutes ago. Ask them in chat before asking again.
 - `too many waiting clients`: nothing was queued. Try later without `--wait`, or ask the owner.

@@ -950,3 +950,20 @@ func TestSSHAgentProtocolLogRateLimit(t *testing.T) {
 		t.Fatalf("unexpected agent stderr: %q", out.String())
 	}
 }
+
+// A ref the manifest does not list is refused inside the project while open
+// access is off, and served under open access, as it would be outside it.
+func TestOpenAccessServesRefOutsideManifest(t *testing.T) {
+	f := newFixture(t)
+	other := "op://" + testVault + "/dddddddddddddddddddddddddd/password"
+	r := <-f.request(other, 0)
+	wantWord(t, r, "not_approved")
+	if r.RequestID != "" || len(f.b.store.Pending()) != 0 {
+		t.Fatal("a ref outside the manifest queued a request")
+	}
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	wantValue(t, <-f.request(other, 0))
+	if len(f.b.store.Pending()) != 0 {
+		t.Fatal("open access read queued a request")
+	}
+}

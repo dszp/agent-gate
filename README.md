@@ -123,7 +123,7 @@ Refs in a manifest use 1Password IDs, not names, so a committed manifest names n
 
 The first time a project asks for a ref, opgate refuses, queues the ref for approval and lists it on the page with the agent's reason. The owner approves each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, with no further prompt.
 
-A manifest puts its whole directory tree into project mode. Inside that tree, `read`, `inject`, `run` and `check` serve only refs in the manifest, under the project rules above, even while open access is on. Item and document commands still use open access. To read a ref outside the manifest, add it to the manifest or run the command outside the tree.
+Inside a project's directory tree, refs in the manifest follow the project rules above. A ref the manifest doesn't list is served only under open access, the same as outside any project. With open access off, it is refused as not in the manifest and nothing is queued. Item and document commands use open access.
 
 A project's identity is the path the client sends. Every agent runs as the same user, so any agent can claim any project. Approve a ref for a project only if you would let every agent on the host read it while the daily arm is on.
 

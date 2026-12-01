@@ -92,18 +92,27 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 			b.mu.Unlock()
 			return failure("locked", "unlock to verify the reference")
 		}
-		if project != nil {
-			if cfg.RequireIDRefs && !idOnly {
-				b.mu.Unlock()
-				return failure("name_ref", "use IDs, not names")
-			}
+		// A ref the manifest does not list is handled as if outside the
+		// project, so open access can still serve it (policy.Decide does
+		// the same).
+		inProject := project != nil
+		if inProject {
 			covered := false
 			for _, declared := range project.Refs {
 				covered = covered || declared.Covers(r.ref)
 			}
 			if !covered {
+				if !b.grants.OpenFor("shared") && !b.grants.OpenFor("project") {
+					b.mu.Unlock()
+					return failure("not_approved", "reference is not in the project manifest")
+				}
+				inProject = false
+			}
+		}
+		if inProject {
+			if cfg.RequireIDRefs && !idOnly {
 				b.mu.Unlock()
-				return failure("not_approved", "reference is not in the project manifest")
+				return failure("name_ref", "use IDs, not names")
 			}
 			if req.Op != "check" && !idOnly && (strings.TrimSpace(req.Reason) == "" || utf8.RuneCountInString(req.Reason) > cfg.ReasonMax) {
 				b.mu.Unlock()

@@ -412,6 +412,27 @@ func TestSensitiveNotInManifest(t *testing.T) {
 	check(t, "not in manifest", f.decide(), false, "not_approved", false)
 }
 
+func TestOpenAccessServesRefOutsideManifest(t *testing.T) {
+	f := projReq(ref(vShared, itemID, "password"))
+	f.req.Project.Refs = nil
+	f.ap = fakeApprovals{}
+	f.g.open["shared"] = true
+	d := f.decide()
+	check(t, "open shared, not in manifest", d, true, "", false)
+	if d.Mode != "open" {
+		t.Errorf("mode %q, want open", d.Mode)
+	}
+	f.g.open = map[string]bool{"project": true}
+	check(t, "open for the other set only", f.decide(), false, "locked", false)
+
+	s := projReq(ref(vSens, itemID, "password"))
+	s.req.Project.Refs = nil
+	s.it = sensItems("window", "/proj")
+	s.g.open = map[string]bool{"shared": true, "project": true}
+	s.g.items["prod-db"] = true
+	check(t, "sensitive outside manifest under open access", s.decide(), false, "locked", false)
+}
+
 func TestResolution(t *testing.T) {
 	f := projReq(ref(vShared, itemID, "password"))
 	f.req.Project = nil
