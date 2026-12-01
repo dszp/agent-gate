@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"slices"
@@ -21,6 +23,7 @@ type openCommand struct {
 	vault, set string
 	target     string
 	write      bool
+	stdin      []byte // what op reads on stdin: a document, or a checked item template
 }
 type opShape struct {
 	min, max int
@@ -127,9 +130,13 @@ func parseOpen(req rpc.Req) (openCommand, error) {
 		if pos[0] != "-" {
 			return openCommand{}, errors.New("document contents must come from stdin")
 		}
+		cmd.stdin = req.Stdin
 	case "document.edit":
 		if pos[0] == "-" || (len(pos) > 1 && pos[1] != "-") {
 			return openCommand{}, errors.New("document contents must come from stdin")
+		}
+		if len(pos) > 1 {
+			cmd.stdin = req.Stdin
 		}
 	case "item.create", "item.edit":
 		head := pos[:0]
@@ -151,9 +158,11 @@ func parseOpen(req rpc.Req) (openCommand, error) {
 				return openCommand{}, errors.New("stdin is read only with a - argument for an item template")
 			}
 		case 1:
-			if len(req.Stdin) == 0 {
-				return openCommand{}, errors.New("the item template on stdin is empty")
+			tmpl, err := itemTemplate(req.Stdin)
+			if err != nil {
+				return openCommand{}, err
 			}
+			cmd.stdin = tmpl
 			if req.Op == "item.create" {
 				rest = append([]string{"-"}, rest...)
 			}
@@ -338,7 +347,7 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 		ref, err = runner.ToIDRef(workCtx, secret, idRef.String())
 		out = []byte(ref + "\n")
 	} else {
-		out, err = runner.Run(workCtx, secret, cmd.args, req.Stdin)
+		out, err = runner.Run(workCtx, secret, cmd.args, cmd.stdin)
 	}
 	b.mu.Lock()
 	locked = true
@@ -382,4 +391,31 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	}
 	b.markUse("open")
 	return rpc.Resp{OK: true, Out: out}
+}
+
+// itemTemplate checks an item JSON template and removes its top-level "vault"
+// and "id". The broker authorized and logged the --vault and item it was
+// given; a template naming another would let op write elsewhere, within the
+// token's vaults, under an audit record that names the wrong target. An item
+// JSON from "item get" carries both, so they are dropped, not refused.
+func itemTemplate(data []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errors.New("the item template on stdin is empty")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
+		return nil, errors.New("the item template must be a JSON object")
+	}
+	for k := range obj {
+		// op decodes with Go's case-insensitive field matching, so "Vault"
+		// or "ID" would count as well.
+		if strings.EqualFold(k, "vault") || strings.EqualFold(k, "id") {
+			delete(obj, k)
+		}
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, errors.New("the item template must be a JSON object")
+	}
+	return out, nil
 }

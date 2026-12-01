@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 
@@ -37,6 +38,27 @@ func TestItemTemplateFromStdin(t *testing.T) {
 			t.Errorf("%s: refused: %v", c.name, err)
 		case c.want != nil && !slices.Equal(cmd.args, c.want):
 			t.Errorf("%s: op args %v, want %v", c.name, cmd.args, c.want)
+		}
+	}
+}
+
+func TestItemTemplateDropsVaultAndID(t *testing.T) {
+	v := "--vault=" + testVault
+	in := []byte(`{"id":"other-item","Vault":{"id":"other-vault"},"VAULT":"x","title":"t","fields":[{"id":"password","value":"v"}]}`)
+	cmd, err := parseOpen(rpc.Req{Op: "item.edit", Args: []string{"item", "-", v, "--set=shared"}, Stdin: in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(cmd.stdin, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got["title"] == nil || got["fields"] == nil {
+		t.Fatalf("template passed to op = %s, want only title and fields", cmd.stdin)
+	}
+	for _, bad := range []string{`[]`, `null`, `"x"`, `not json`, "  "} {
+		if _, err := parseOpen(rpc.Req{Op: "item.create", Args: []string{"-", v, "--set=shared"}, Stdin: []byte(bad)}); err == nil {
+			t.Errorf("template %q accepted", bad)
 		}
 	}
 }
