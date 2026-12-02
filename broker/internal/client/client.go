@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -36,7 +37,7 @@ const (
 	defaultSocket  = "/run/opgate/opgate.sock"
 	connectTimeout = 2 * time.Second
 	maxResponse    = 64 << 20
-	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|lock|check|vault-pass ..."
+	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass ..."
 )
 
 // baseDeadline is the overall budget for one exchange; --wait adds to it.
@@ -260,6 +261,24 @@ func (s *session) dispatch(args []string) error {
 		}
 		req.Args = pos
 		return s.simple(req, o, false, s.printOut)
+
+	case "wait":
+		timeout := fs.Duration("timeout", 0, "")
+		pos, err := parse(fs, idsAfterFlags(rest))
+		if err != nil {
+			return err
+		}
+		if len(pos) == 0 || o.wait != 0 || o.once || o.account != "" || *timeout < 0 {
+			return fail("unsupported", "usage: opgate wait [--timeout <duration>] <request-id>...")
+		}
+		req.Args = pos
+		// Without --timeout, wait as long as the server allows (wait_max).
+		// --timeout 0 reports where each request stands and returns at once.
+		o.wait = rpc.WaitServerMax
+		if timeoutSet(fs) {
+			o.wait = *timeout
+		}
+		return s.simple(req, o, false, func(r rpc.Resp) error { return s.printWait(r, pos) })
 
 	case "lock":
 		pos, err := parse(fs, rest)
@@ -695,4 +714,83 @@ func itemTemplate(args []string, stdin io.Reader) ([]string, []byte, error) {
 		return nil, nil, fail("unsupported", "cannot read the item template")
 	}
 	return out, data, nil
+}
+
+// waitID matches a request ID: 16 random bytes, unpadded base64url.
+var waitID = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
+
+// idsAfterFlags ends flag parsing at the first request ID. About one ID in 64
+// starts with "-", and the flag package would otherwise read it as a flag.
+func idsAfterFlags(args []string) []string {
+	for i, a := range args {
+		if a == "--" {
+			return args
+		}
+		if waitID.MatchString(a) && (i == 0 || args[i-1] != "--timeout" && args[i-1] != "-timeout") {
+			return append(append(append([]string{}, args[:i]...), "--"), args[i:]...)
+		}
+	}
+	return args
+}
+
+// timeoutSet reports whether --timeout was given, so an explicit 0 can mean
+// "do not wait" while an absent flag means "wait as long as the server allows".
+func timeoutSet(fs *flag.FlagSet) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			set = true
+		}
+	})
+	return set
+}
+
+// waitSeverity orders the states opgate wait can report, worst first, with
+// the exit status each one gives when it is the worst of the batch.
+var waitSeverity = []struct {
+	state string
+	word  string
+}{
+	{"denied", "denied"},
+	{"expired", "expired"},
+	{"unknown", "not_found"},
+	{"pending", "not_approved"},
+}
+
+// printWait prints the server's "<id> <state>" lines and exits 0 only when
+// every request asked about was reported approved; otherwise with the status
+// of the worst state. Anything it cannot match to a request it asked about,
+// in order, counts as unknown, so a garbled answer never reads as approval.
+func (s *session) printWait(r rpc.Resp, asked []string) error {
+	known := map[string]bool{"approved": true}
+	for _, w := range waitSeverity {
+		known[w.state] = true
+	}
+	seen := map[string]bool{}
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSpace(string(r.Out)), "\n") {
+		if line != "" {
+			lines = append(lines, clean(line))
+		}
+	}
+	if len(lines) != len(asked) {
+		seen["unknown"] = true
+	}
+	for i, line := range lines {
+		if _, err := fmt.Fprintln(s.Stdout, line); err != nil {
+			return err
+		}
+		f := strings.Fields(line)
+		if len(f) != 2 || !known[f[1]] || i >= len(asked) || f[0] != asked[i] {
+			seen["unknown"] = true
+			continue
+		}
+		seen[f[1]] = true
+	}
+	for _, w := range waitSeverity {
+		if seen[w.state] {
+			return exitStatus(rpc.ExitCode(w.word))
+		}
+	}
+	return nil
 }

@@ -25,6 +25,7 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 | `opgate whoami` | Shows the service account. |
 | `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). Then it lists the items and SSH groups that are locked and can be requested, the per-use ones, and the opgate page address (`Page:`). `--json` prints the raw status. |
 | `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
+| `opgate wait [--timeout <d>] <request-id>...` | Waits until the owner has decided every listed request, then prints `<id> <state>` for each: `approved`, `denied`, `expired`, `pending` (still open when the wait ended) or `unknown`. Exits 0 only if all were approved. Grants nothing. See [Wait for the owner's decision](#wait-for-the-owners-decision). |
 | `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
 
 Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.
@@ -154,11 +155,34 @@ Some refusals queue a request on the opgate page; others queue nothing, and the 
 | A window or budget item, or SSH group | `locked`; nothing is queued | `OPGATE_REASON="<why>" opgate request-unlock <name>`, then give the owner the request's link. |
 | Open access | `locked`; nothing is queued | Can't be requested. Ask the owner in chat, with the page address. |
 
-`request-unlock` returns at once and grants nothing. The owner approves it on the opgate page with a passkey and chooses how long the unlock lasts. When the item or daily arm is unlocked, by this request or otherwise, the request disappears. Run your command again only after the owner says they approved it, or after `opgate status` shows it unlocked. Asking again while a request is pending adds to it rather than queuing a second one. A denied request can't be renewed until the owner's cooldown ends (`denied`).
+`request-unlock` returns at once and grants nothing. The owner approves it on the opgate page with a passkey and chooses how long the unlock lasts. When the item or daily arm is unlocked, by this request or otherwise, the request disappears. Run your command again only after the owner says they approved it, after `opgate wait` reports it `approved`, or after `opgate status` shows it unlocked. Asking again while a request is pending adds to it rather than queuing a second one. A denied request can't be renewed until the owner's cooldown ends (`denied`).
 
 ```bash
 OPGATE_REASON="deploy staging with Ansible: needs SSH to the web hosts" opgate request-unlock deploy-hosts
 ```
+
+### Wait for the owner's decision
+
+After you queue a request, whether with `request-unlock` or a project ref that answered `queued as request <id>`, you can learn the owner's decision without asking them. Run `opgate wait` with the request IDs as a background command, and carry on with other work. It returns as soon as the owner has approved or denied every listed request:
+
+```bash
+opgate wait Xq3vT8kLm2Pn5Rw7Yz1AbC Hd4fG6jK8mN0pQ2sT4uV6w
+```
+
+```
+Xq3vT8kLm2Pn5Rw7Yz1AbC approved
+Hd4fG6jK8mN0pQ2sT4uV6w denied
+```
+
+- **Without `--timeout`** it waits as long as the server allows (`wait_max`, 10 minutes by default). If any request is still open then, it reports `pending` and exits 77; run it again to keep waiting.
+- **`--timeout 0`** reports where each request stands and returns at once.
+- **Exit status:** 0 when every request was approved. Otherwise the code of the worst state: `denied` 78, `expired` 75, `unknown` 67, `pending` 77.
+- **`approved` means the request was answered, not that you hold anything.** Run your command again to get the value or signature.
+- **Don't use `wait` for per-use items.** A one-time approval goes only to the connection that asked for it, so read those with `--once` while the owner approves. If that connection has gone, `wait` reports the approval as `expired`.
+- **`expired`** means the request timed out unanswered, its item can no longer be unlocked, or it was a one-time approval nobody could receive. **`unknown`** means opgate has no record of that ID: a wrong ID, or one decided more than an hour ago.
+- Up to 32 IDs per call, and at most 8 waits at once across all agents.
+
+In Claude Code, run it with `run_in_background`: you are notified when it exits, so you resume when the owner approves instead of polling.
 
 ### Tell the owner, with the link
 
@@ -183,7 +207,7 @@ Asking in chat is also how you remind the owner of something you will need soon,
 
 ## When to wait
 
-Use `--wait` only when the owner is in this session with you and has said they will approve. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients can wait at once. Waiting may also send the owner a notification, subject to their settings and rate limits.
+Use `--wait` only when the owner is in this session with you and has said they will approve. To learn the decision on a request you already queued, use `opgate wait` instead; it holds nothing open on the request. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients can wait at once. Waiting may also send the owner a notification, subject to their settings and rate limits.
 
 Use `--once` for a single read of a sensitive secret that the owner has agreed to approve now. A one-time approval is delivered only on the connection that asked for it. If that command ended (timeout, interrupt), the approval is gone: agree with the owner first, then make a new `--once` request.
 

@@ -225,6 +225,9 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	case "request-unlock":
 		defer b.mu.Unlock()
 		return b.requestUnlock(req, &event), nil
+	case "wait":
+		b.mu.Unlock()
+		return b.watchOp(ctx, caller, req), nil
 	case "lock":
 		if len(req.Args) > 1 {
 			b.mu.Unlock()

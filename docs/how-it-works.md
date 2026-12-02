@@ -67,7 +67,7 @@ Each 1Password account that opgate serves has up to three sets of vaults. Each s
 
 An item can also be limited to a number of uses, or need an approval for every use.
 
-Every unlock happens on the page, with your passkey. An agent that finds the daily arm, a sensitive item or an SSH group locked can ask you with `opgate request-unlock arm` or `opgate request-unlock <name>`: the request shows on the page, ticked like the others, and approving it unlocks for the default time, unless you pick another duration under Unlock or tick a preset that covers the item. Agents can't request open access; they ask you in chat and give you the page address.
+Every unlock happens on the page, with your passkey. An agent that finds the daily arm, a sensitive item or an SSH group locked can ask you with `opgate request-unlock arm` or `opgate request-unlock <name>`: the request shows on the page, ticked like the others, and approving it unlocks for the default time, unless you pick another duration under Unlock or tick a preset that covers the item. Agents can't request open access; they ask you in chat and give you the page address. An agent that queued a request can run `opgate wait` in the background and resume as soon as you approve or deny it.
 
 ### Projects
 
@@ -89,7 +89,7 @@ Your agents need to know how to work with opgate, and they learn it from [`broke
 - to pass a reason with each request, so the page shows you why it asked
 - how to write ID-only refs and a project's `.agents/vault.json` manifest
 - when to wait for your approval, and what to tell you while it waits
-- which refusals queue a request for you on their own, and how to request the daily arm or an unlock for a locked item or SSH group with `opgate request-unlock`
+- which refusals queue a request for you on their own, and how to request the daily arm or an unlock for a locked item or SSH group with `opgate request-unlock`, and how to wait for your decision with `opgate wait`
 - to give you the request's link, or the page address, on a line of its own whenever it needs you to approve or unlock something
 - what each failure word means and what to do about it
 - when to suggest moving a settled project's secrets into the `project` vault

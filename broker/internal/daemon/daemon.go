@@ -88,6 +88,9 @@ type broker struct {
 	nwait              int
 	onceKeys           map[string]onceGrant
 	waitOwners         map[string]*waiter
+	outcomes           map[string]outcome // recent decisions on requests, for the wait op
+	settled            chan struct{}      // closed and replaced whenever an outcome is recorded
+	nwatch             int
 	admin              map[string]*adminApproval
 	cfgPath, itemsPath string
 	checkBin           func(string) error
@@ -153,7 +156,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		return nil, err
 	}
 	b := &broker{ctx: ctx, cfg: cfg, items: items, store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
-		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]onceGrant{}, waitOwners: map[string]*waiter{},
+		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]onceGrant{}, waitOwners: map[string]*waiter{}, outcomes: map[string]outcome{}, settled: make(chan struct{}),
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
 	b.writeRoutes = b.names.Routes
@@ -301,6 +304,7 @@ func (b *broker) expireStalePending() time.Time {
 		if err := b.store.RemovePending(p.ID); err != nil {
 			continue // retried at the next pass
 		}
+		b.settle(p.ID, outcomeExpired)
 		b.log(audit.Event{Type: "pending-expire", Result: "expired", Project: p.Project, Ref: p.Ref, Account: p.Account, Detail: p.ID})
 	}
 	return next

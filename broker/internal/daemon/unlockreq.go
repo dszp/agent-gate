@@ -85,11 +85,12 @@ func (b *broker) clearUnlockRequests(names []string, passkey string) {
 		b.log(audit.Event{Type: "unlock-request-clear", Result: "failed", Detail: err.Error()})
 		return
 	}
-	result := "ok"
+	result, outcome := "ok", outcomeApproved
 	if passkey == "" {
-		result = "expired"
+		result, outcome = "expired", outcomeExpired
 	}
 	for _, id := range ids {
+		b.settle(id, outcome)
 		b.log(audit.Event{Type: "unlock-request-answered", Result: result, Passkey: passkey, Detail: id})
 	}
 }

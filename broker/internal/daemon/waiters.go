@@ -83,9 +83,23 @@ func (b *broker) discardOnce(key string) {
 }
 
 func (b *broker) answer(id, word string, once bool) {
+	owner := b.waitOwners[id]
+	switch {
+	case once && owner == nil:
+		// A one-time approval goes only to the connection that asked. With
+		// that connection gone nobody can use it, so it must not read as
+		// approved.
+		b.settle(id, outcomeExpired)
+	case once || word == "":
+		b.settle(id, outcomeApproved)
+	case word == "denied":
+		b.settle(id, outcomeDenied)
+	}
+	// "locked" (an item changed on reload or SSH key import) and
+	// "not_approved" (the waiting connection went away) leave the request
+	// pending, so there is no outcome to record.
 	ws := b.waiters[id]
 	delete(b.waiters, id)
-	owner := b.waitOwners[id]
 	delete(b.waitOwners, id)
 	b.store.AdjustWaiting(id, -len(ws))
 	for _, w := range ws {
