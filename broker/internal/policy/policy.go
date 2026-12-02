@@ -347,7 +347,7 @@ func indexItems(items config.Items) (itemIndex, error) {
 			continue
 		}
 		r, err := manifest.ParseRef(it.Ref)
-		if err != nil || !r.IsIDOnly() {
+		if err != nil || !r.HasIDPath() {
 			return nil, errItemConfig
 		}
 		if _, dup := idx[r.Vault][r.Item]; dup {

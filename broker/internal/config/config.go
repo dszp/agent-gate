@@ -375,8 +375,8 @@ func validateItem(it Item) error {
 		case "", "sealed":
 		case "vault":
 			ref, err := manifest.ParseRef(it.Ref)
-			if err != nil || !ref.IsIDOnly() {
-				return fmt.Errorf("SSH group needs an ID-only vault reference")
+			if err != nil || !ref.HasIDPath() {
+				return fmt.Errorf("SSH group ref must name the vault and item by ID, not by name")
 			}
 			if _, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(it.PublicKey)); err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
 				return fmt.Errorf("vault-backed SSH group needs one public_key")
@@ -392,7 +392,7 @@ func validateItem(it Item) error {
 		if err != nil {
 			return fmt.Errorf("ref: %w", err)
 		}
-		if !r.IsIDOnly() {
+		if !r.HasIDPath() {
 			return fmt.Errorf("ref must name the vault and item by ID, not by name")
 		}
 	default:

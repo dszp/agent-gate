@@ -8,7 +8,7 @@ default = "4h"
 max = "12h"
 storage = "sealed"
 
-# Vault-backed SSH groups use storage = "vault", an ID-only ref in the sensitive
+# Vault-backed SSH groups use storage = "vault", a ref with vault and item IDs in the sensitive
 # set and public_key set to the corresponding OpenSSH public key.
 
 # Enroll the sensitive service account before enabling these examples.

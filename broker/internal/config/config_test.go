@@ -164,6 +164,7 @@ func TestItemValidation(t *testing.T) {
 		{"budget without uses", "[item.d]\nkind=\"ssh-group\"\nlabel=\"D\"\nmode=\"budget\"\ndefault=\"1h\"\nmax=\"2h\"", "uses"},
 		{"op-ref without ref", "[item.e]\nkind=\"op-ref\"\nlabel=\"E\"\ndefault=\"1h\"\nmax=\"2h\"", "ref"},
 		{"op-ref name ref", "[item.f]\nkind=\"op-ref\"\nlabel=\"F\"\nref=\"op://Vault/Item/password\"\ndefault=\"1h\"\nmax=\"2h\"", "ID"},
+		{"op-ref item name", "[item.f2]\nkind=\"op-ref\"\nlabel=\"F\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/Item/password\"\ndefault=\"1h\"\nmax=\"2h\"", "ID"},
 		{"op-ref unparseable", "[item.g]\nkind=\"op-ref\"\nlabel=\"G\"\nref=\"nonsense\"\ndefault=\"1h\"\nmax=\"2h\"", "ref"},
 		{"op-ref duplicate identity", "[item.h]\nkind=\"op-ref\"\nlabel=\"H\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password\"\ndefault=\"1h\"\nmax=\"2h\"\n[item.i]\nkind=\"op-ref\"\nlabel=\"I\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/username\"\ndefault=\"1h\"\nmax=\"2h\"", "same vault and item"},
 		{"preset missing item", "[preset.p]\nlabel=\"P\"\nitems=[\"ghost\"]", "ghost"},
@@ -178,6 +179,17 @@ func TestItemValidation(t *testing.T) {
 				t.Errorf("error %q does not mention %q", err, c.wantIn)
 			}
 		})
+	}
+}
+
+// An item ref may name its field (a template ID like client-id or a label)
+// as long as the vault and item are IDs; the daemon resolves the field.
+func TestItemRefFieldName(t *testing.T) {
+	for _, field := range []string{"client-id", "Client ID"} {
+		body := "[item.svc]\nkind=\"op-ref\"\nlabel=\"S\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/" + field + "\"\ndefault=\"1h\"\nmax=\"2h\""
+		if _, _, err := Load(write(t, "opgate.toml", ""), write(t, "items.toml", body)); err != nil {
+			t.Errorf("field %q: %v", field, err)
+		}
 	}
 }
 
