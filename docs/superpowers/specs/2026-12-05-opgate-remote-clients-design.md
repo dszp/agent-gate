@@ -69,9 +69,11 @@ uid = 981
 label = "Mac (Xcode)"
 ```
 
-When a caller's kernel-checked UID matches a `[remote.*]` entry, the request is remote, from that name. A remote name may contain only `[a-z0-9-]`. Config validation refuses:
-- a remote UID that is the owner's UID, root, or the `opgate` user;
-- two entries with the same UID or name.
+When a caller's kernel-checked UID matches a `[remote.*]` entry, the request is remote, from that name. A remote name may contain only `[a-z0-9-]`. Config validation refuses two entries with the same UID or name. At startup and on reload, the daemon looks the UID up and refuses the config unless:
+- the UID is not root and not the daemon's own UID;
+- the UID's user name is exactly `opgate-r-<name>`.
+
+The naming rule is how opgate keeps the owner's own account out of the remote map. The daemon has no record of which UID is the owner's, but no owner account is named `opgate-r-*`. (Builder's call, recorded in the plan.)
 
 The relay doesn't send a machine name. If it did, the daemon would ignore it.
 
