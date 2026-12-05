@@ -240,7 +240,8 @@ func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, req rpc.Req
 		return failure("not_approved", "too many waiting clients")
 	}
 	action := "git-sign " + name
-	if time.Now().Before(b.store.DeniedUntil("", action)) {
+	denyKey := remoteDenyKey(caller.Remote, action)
+	if time.Now().Before(b.store.DeniedUntil("", denyKey)) {
 		b.mu.Unlock()
 		return failure("denied", "a signature for "+name+" was denied recently")
 	}
@@ -249,7 +250,7 @@ func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, req rpc.Req
 	// first one's summary. The cooldown stays per item.
 	digest := sha256.Sum256(req.Stdin)
 	row, err := b.store.AddPending(store.Pending{Kind: store.KindAction, Action: action, Reason: bounded(strings.TrimSpace(req.Reason), 200),
-		Facts: tag.facts(), Digest: hex.EncodeToString(digest[:]), DenyKey: action, Sensitive: true, Waiting: 1})
+		Facts: tag.facts(), Digest: hex.EncodeToString(digest[:]), DenyKey: denyKey, Sensitive: true, Waiting: 1, Origin: caller.Remote})
 	if err != nil {
 		b.mu.Unlock()
 		if errors.Is(err, store.ErrPendingFull) {

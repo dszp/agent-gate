@@ -190,6 +190,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		// Refused below, after the audit defer is in place.
 		res = failure("unsupported", "remote machine not configured")
 	}
+	if mapped && req.Op == "vault-pass" {
+		// The vault password unlocks a whole ansible vault; a remote client
+		// has no business holding it. Refused before the manifest loads.
+		res = failure("unsupported", "not available to remote callers")
+	}
 	switch req.Op {
 	case "read", "inject", "run", "check", "vault-pass":
 		if res.Word != "" {
@@ -248,7 +253,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}, nil
 	case "request-unlock":
 		defer b.mu.Unlock()
-		return b.requestUnlock(req, &event), nil
+		return b.requestUnlock(req, caller.Remote, &event), nil
 	case "wait":
 		b.mu.Unlock()
 		return b.watchOp(ctx, caller, req), nil
@@ -342,7 +347,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 				break
 			}
 			if pending == nil {
-				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive, VerifiedRef: r.verified}
+				row := store.Pending{Kind: d.PendKind, Project: project, Ref: d.Key, Account: d.Token.Account, DenyKey: d.DenyKey, Reason: req.Reason, Sensitive: d.Sensitive, VerifiedRef: r.verified, Origin: caller.Remote}
 				if row.Kind == store.KindAction {
 					row.Action = req.Op + " " + d.Key
 				}
@@ -709,6 +714,9 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	}
 	if row.Account != "" {
 		what = "Account " + row.Account + " · " + what
+	}
+	if row.Origin != "" {
+		what = "from " + b.remoteLabel(row.Origin) + ": " + what
 	}
 	event := audit.Event{Project: row.Project, Ref: row.Ref, Account: row.Account, Detail: row.ID}
 	if row.Ref == "" {

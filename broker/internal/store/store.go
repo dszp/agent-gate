@@ -87,7 +87,11 @@ type Pending struct {
 	Admin                                  *AdminApproval `json:",omitempty"`
 	Account                                string         `json:",omitempty"`
 	DenyKey                                string         `json:",omitempty"`
-	VerifiedRef                            bool           `json:",omitempty"`
+	// Origin names the remote client that asked, "" for a local caller.
+	// Rows merge only within one origin, so an approval for a local
+	// request never stands in for a remote one.
+	Origin      string `json:",omitempty"`
+	VerifiedRef bool   `json:",omitempty"`
 	// Facts are broker-built, labelled values describing what an action
 	// does (a git tag's name, object, tagger and message), shown apart
 	// from the agent's Reason.
@@ -587,7 +591,7 @@ func (s *Store) AdminRequests() []Pending {
 }
 
 func samePending(a, b Pending) bool {
-	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest {
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin {
 		return false
 	}
 	if a.Kind == KindAction || a.Kind == KindUnlock {

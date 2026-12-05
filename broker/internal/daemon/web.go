@@ -180,12 +180,12 @@ type applyPlan struct {
 }
 
 type rowIdentity struct {
-	ID, Kind, Project, Ref, Action, Account, Digest string
-	Sensitive                                       bool
+	ID, Kind, Project, Ref, Action, Account, Digest, Origin string
+	Sensitive                                               bool
 }
 
 func pendingIdentity(p store.Pending) rowIdentity {
-	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Sensitive: p.Sensitive}
+	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive}
 }
 
 // apply holds b.mu for the whole decision (Ruling AS): lookups, routing,

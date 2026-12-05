@@ -445,3 +445,17 @@ func TestDecisionBatchRejectsStaleRows(t *testing.T) {
 		t.Fatal("denial did not persist atomically")
 	}
 }
+
+// Two git-sign rows for one item and one tag, asked by different origins,
+// stay separate: approving one must not serve the other.
+func TestSamePendingOrigin(t *testing.T) {
+	row := func(origin string) Pending {
+		return Pending{Kind: KindAction, Action: "git-sign tags", Digest: "abc", Origin: origin}
+	}
+	if !samePending(row(""), row("")) || !samePending(row("mac-dev"), row("mac-dev")) {
+		t.Error("rows from the same origin do not merge")
+	}
+	if samePending(row(""), row("mac-dev")) || samePending(row("mac-dev"), row("mac-two")) {
+		t.Error("rows from different origins merged")
+	}
+}

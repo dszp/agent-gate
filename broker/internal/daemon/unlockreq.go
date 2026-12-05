@@ -21,7 +21,7 @@ import (
 // access cannot be requested: it serves writes to whole vault sets without a
 // project, so it stays something the owner turns on unprompted. Item and
 // group names reserve "arm", so it cannot collide with an item.
-func (b *broker) requestUnlock(req rpc.Req, event *audit.Event) rpc.Resp {
+func (b *broker) requestUnlock(req rpc.Req, origin string, event *audit.Event) rpc.Resp {
 	if len(req.Args) != 1 {
 		return failure("unsupported", "request-unlock takes arm, or one item or SSH group name")
 	}
@@ -47,11 +47,11 @@ func (b *broker) requestUnlock(req rpc.Req, event *audit.Event) rpc.Resp {
 	if (name == "arm" && b.grants.Armed()) || (name != "arm" && b.grants.ItemUnlocked(name)) {
 		return rpc.Resp{OK: true, Out: []byte(fmt.Sprintf("%s is already unlocked\n", name))}
 	}
-	key := "unlock " + name
+	key := remoteDenyKey(origin, "unlock "+name)
 	if until := b.store.DeniedUntil("", key); time.Now().Before(until) {
 		return failure("denied", "the owner denied this unlock; ask again after "+until.Local().Format("15:04"))
 	}
-	row, err := b.store.AddPending(store.Pending{Kind: store.KindUnlock, Action: key, Reason: req.Reason, DenyKey: key, Sensitive: true})
+	row, err := b.store.AddPending(store.Pending{Kind: store.KindUnlock, Action: "unlock " + name, Reason: req.Reason, DenyKey: key, Sensitive: true, Origin: origin})
 	if err != nil {
 		if errors.Is(err, store.ErrPendingFull) {
 			return failure("unavailable", "approval queue is full")

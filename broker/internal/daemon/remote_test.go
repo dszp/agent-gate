@@ -3,11 +3,14 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/user"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
@@ -235,5 +238,141 @@ func TestReloadRefusesItemNamingUndefinedRemote(t *testing.T) {
 	}
 	if _, ok := f.b.items.Items["vault"]; ok {
 		t.Error("refused items file was applied")
+	}
+}
+
+// localCaller is the broker's own UID: unmapped and not an opgate-r-* user.
+func localCaller() audit.Caller { return audit.Caller{UID: daemonUID()} }
+
+func TestRemoteRowsSeparate(t *testing.T) {
+	f := remoteFixture(t)
+	f.addUnlockItems()
+	ctx := context.Background()
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Close()
+	read := func(c audit.Caller) {
+		t.Helper()
+		resp, _ := f.b.Handle(ctx, c, rpc.Req{Op: "read", Args: []string{testRef}, ProjectLabel: "/x", Reason: "example reason"}, mf)
+		wantWord(t, resp, "not_approved")
+	}
+	// A local approval for /x does not serve the remote's /x: the remote
+	// gets its own row, stamped with its origin.
+	if err := f.b.store.Approve(store.Approval{Project: "/x", Account: "example", Ref: testRef}); err != nil {
+		t.Fatal(err)
+	}
+	read(audit.Caller{UID: os.Getuid()})
+	rows := f.b.store.Pending()
+	if len(rows) != 1 || rows[0].Origin != "mac-dev" || rows[0].Project != "remote:mac-dev:/x" {
+		t.Fatalf("remote ref rows = %+v", rows)
+	}
+
+	// The same request-unlock from local and remote is two rows.
+	for _, c := range []audit.Caller{localCaller(), {UID: os.Getuid()}} {
+		resp, _ := f.b.Handle(ctx, c, unlockReq("arm", "deploy"), nil)
+		if !resp.OK {
+			t.Fatalf("request-unlock from %+v: %+v", c, resp)
+		}
+	}
+	unlocks := f.unlockRows()
+	if len(unlocks) != 2 {
+		t.Fatalf("unlock rows = %+v", unlocks)
+	}
+	origins := map[string]string{}
+	for _, r := range unlocks {
+		origins[r.Origin] = r.DenyKey
+	}
+	if origins[""] != "unlock arm" || origins["mac-dev"] != "remote:mac-dev:unlock arm" {
+		t.Errorf("origin -> DenyKey = %v", origins)
+	}
+
+	// Denying the remote's row leaves the local request open.
+	until := time.Now().Add(time.Hour)
+	if err := f.b.store.Deny("", "remote:mac-dev:unlock arm", until); err != nil {
+		t.Fatal(err)
+	}
+	resp, _ := f.b.Handle(ctx, localCaller(), unlockReq("arm", "deploy"), nil)
+	if !resp.OK {
+		t.Errorf("local request-unlock refused after a remote deny: %+v", resp)
+	}
+	resp, _ = f.b.Handle(ctx, audit.Caller{UID: os.Getuid()}, unlockReq("arm", "deploy"), nil)
+	wantWord(t, resp, "denied")
+}
+
+func TestRemoteGitSignRowsSeparate(t *testing.T) {
+	f := remoteFixture(t)
+	pub := f.addGitSign()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	local := make(chan rpc.Resp, 1)
+	go func() {
+		resp, _ := f.b.Handle(ctx, localCaller(), gitSignReq("tags", pub, "git", exampleTag), nil)
+		local <- resp
+	}()
+	remote := f.gitSignAsync(gitSignReq("tags", pub, "git", exampleTag))
+	f.waitingIDs(2)
+	origins := map[string]bool{}
+	for _, r := range f.gitSignRows() {
+		origins[r.Origin] = true
+		want := "git-sign tags"
+		if r.Origin != "" {
+			want = "remote:" + r.Origin + ":git-sign tags"
+		}
+		if r.DenyKey != want {
+			t.Errorf("origin %q DenyKey = %q, want %q", r.Origin, r.DenyKey, want)
+		}
+	}
+	if len(f.gitSignRows()) != 2 || !origins[""] || !origins["mac-dev"] {
+		t.Fatalf("git-sign rows = %+v", f.gitSignRows())
+	}
+	cancel()
+	<-local
+	_ = remote
+}
+
+func TestRemoteVaultPassRefused(t *testing.T) {
+	f := remoteFixture(t)
+	mf, _ := os.Open(f.manifest)
+	defer mf.Close()
+	resp, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{Op: "vault-pass", ProjectLabel: "/x", Reason: "example reason"}, mf)
+	if resp.Word != "unsupported" || resp.Detail != "not available to remote callers" {
+		t.Fatalf("resp = %+v", resp)
+	}
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Errorf("%d rows queued", n)
+	}
+}
+
+func TestRemoteNotifyNamesOrigin(t *testing.T) {
+	f := remoteFixture(t)
+	messages := make(chan string, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil || r.Method != http.MethodPost || r.Form.Get("token") == "" {
+			http.NotFound(w, r)
+			return
+		}
+		messages <- r.Form.Get("message")
+		_, _ = w.Write([]byte(`{"status":1}`))
+	}))
+	defer srv.Close()
+	f.b.mu.Lock()
+	f.b.cfg.PushoverUser = "example"
+	f.b.pusher = f.b.newPusher(f.b.cfg)
+	f.b.pusher.Endpoint = srv.URL
+	err := f.b.seal.PutAlways("pushover", []byte("example-token"))
+	f.b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.handleRead(testRef, "")
+	select {
+	case m := <-messages:
+		if !strings.HasPrefix(m, "from Mac (Xcode): ") {
+			t.Errorf("message = %q", m)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no notification")
 	}
 }

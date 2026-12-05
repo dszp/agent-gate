@@ -38,6 +38,28 @@ func (b *broker) remoteFor(uid int) (config.Remote, bool) {
 	return r, ok
 }
 
+// remoteDenyKey scopes a deny cooldown to the origin that asked, so denying a
+// remote's request does not cool down the same action for local callers (or
+// the reverse). Rows with a project are already scoped by it; this is for the
+// project-less action and unlock rows. Set and check both go through it.
+func remoteDenyKey(origin, key string) string {
+	if origin == "" {
+		return key
+	}
+	return "remote:" + origin + ":" + key
+}
+
+// remoteLabel returns the display label for a remote name, or the name when
+// the config no longer lists it. The caller holds b.mu.
+func (b *broker) remoteLabel(name string) string {
+	for _, r := range b.cfg.Remotes {
+		if r.Name == name {
+			return r.Label
+		}
+	}
+	return name
+}
+
 // validateRemoteUsers refuses a remote map that could cover a real account:
 // root, the daemon's own UID, or any user not named opgate-r-<name>.
 func validateRemoteUsers(rs []config.Remote, self int, lookup func(uid string) (*user.User, error)) error {
