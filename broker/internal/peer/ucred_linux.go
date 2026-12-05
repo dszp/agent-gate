@@ -17,19 +17,9 @@ import (
 // cwdLabel is client-supplied and recorded as-is; opgate cannot read another
 // UID's /proc/<pid>/cwd, so the cwd is never taken from /proc.
 func FromConn(c *net.UnixConn, cwdLabel string) (audit.Caller, error) {
-	rc, err := c.SyscallConn()
+	cred, err := peerCred(c)
 	if err != nil {
 		return audit.Caller{}, err
-	}
-	var cred *unix.Ucred
-	var serr error
-	if err := rc.Control(func(fd uintptr) {
-		cred, serr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		return audit.Caller{}, err
-	}
-	if serr != nil {
-		return audit.Caller{}, fmt.Errorf("SO_PEERCRED: %w", serr)
 	}
 	return audit.Caller{
 		UID:     int(cred.Uid),
@@ -43,24 +33,33 @@ func FromConn(c *net.UnixConn, cwdLabel string) (audit.Caller, error) {
 // (SO_PEERCRED). The client calls it before sending anything, so a request
 // never reaches an impostor that bound the socket path.
 func VerifyServer(c *net.UnixConn, expectedUID int) error {
-	rc, err := c.SyscallConn()
+	cred, err := peerCred(c)
 	if err != nil {
 		return err
+	}
+	if int(cred.Uid) != expectedUID {
+		return fmt.Errorf("listener runs as uid %d, want uid %d", cred.Uid, expectedUID)
+	}
+	return nil
+}
+
+// peerCred reads the kernel-attested credentials of c's peer.
+func peerCred(c *net.UnixConn) (*unix.Ucred, error) {
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return nil, err
 	}
 	var cred *unix.Ucred
 	var serr error
 	if err := rc.Control(func(fd uintptr) {
 		cred, serr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	if serr != nil {
-		return fmt.Errorf("SO_PEERCRED: %v", serr)
+		return nil, fmt.Errorf("SO_PEERCRED: %w", serr)
 	}
-	if int(cred.Uid) != expectedUID {
-		return fmt.Errorf("listener runs as uid %d, want uid %d", cred.Uid, expectedUID)
-	}
-	return nil
+	return cred, nil
 }
 
 func readCmdline(pid int) string {

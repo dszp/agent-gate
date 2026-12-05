@@ -11,13 +11,18 @@ import (
 	"syscall"
 
 	"github.com/dszp/agent-gate/broker/internal/daemon"
+	"github.com/dszp/agent-gate/broker/internal/peer"
+	"github.com/dszp/agent-gate/broker/internal/relay"
 )
 
 // runServerVerb runs the verbs that need the daemon's code: the daemon and
 // the root admin client. Only linux builds them.
 func runServerVerb(args []string) int {
-	if args[0] == "serve" {
+	switch args[0] {
+	case "serve":
 		return serve(args[1:])
+	case "relay":
+		return runRelay(args[1:])
 	}
 	return admin(args[1:], os.Stdin, os.Stdout, os.Stderr, func(req daemon.AdminRequest) daemon.AdminResponse {
 		return daemon.CallAdmin(daemon.AdminSocket, req)
@@ -51,6 +56,23 @@ func serve(args []string) int {
 	defer cancel()
 	if err := daemon.Run(ctx, *cfg, *items, *state, *runtime, listener); err != nil {
 		fmt.Fprintln(os.Stderr, "opgate:", err)
+		return 70
+	}
+	return 0
+}
+
+// runRelay is the SSH forced command for remote clients. It takes no
+// arguments and ignores SSH_ORIGINAL_COMMAND: what the remote user typed
+// must never choose what runs here.
+func runRelay(args []string) int {
+	if len(args) != 0 {
+		fmt.Fprintln(os.Stderr, "opgate: relay takes no arguments")
+		return 64
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := relay.Run(ctx, os.Stdin, os.Stdout, relay.DefaultSocket, peer.VerifyBroker); err != nil {
+		fmt.Fprintln(os.Stderr, "opgate: relay:", err)
 		return 70
 	}
 	return 0

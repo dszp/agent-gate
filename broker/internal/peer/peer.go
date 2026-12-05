@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/user"
 	"strings"
 	"unicode/utf8"
 
@@ -132,4 +133,33 @@ func recvFirst(c *net.UnixConn, allowNone bool) (*os.File, error) {
 	// guarantee does not depend on the runtime.
 	unix.CloseOnExec(fds[0])
 	return os.NewFile(uintptr(fds[0]), "manifest-fd"), nil
+}
+
+// BrokerUser is the system account the daemon runs as.
+const BrokerUser = "opgate"
+
+// BrokerUID returns the UID of the BrokerUser account, the identity a
+// client or relay requires of the process listening on the socket.
+func BrokerUID() (int, error) {
+	u, err := user.Lookup(BrokerUser)
+	if err != nil {
+		return 0, fmt.Errorf("cannot look up user %s: %v", BrokerUser, err)
+	}
+	var uid int
+	if _, err := fmt.Sscan(u.Uid, &uid); err != nil {
+		return 0, fmt.Errorf("user %s has a non-numeric uid %q", BrokerUser, u.Uid)
+	}
+	return uid, nil
+}
+
+// VerifyBroker checks that the process listening on c is the opgate daemon.
+func VerifyBroker(c *net.UnixConn) error {
+	want, err := BrokerUID()
+	if err != nil {
+		return err
+	}
+	if err := VerifyServer(c, want); err != nil {
+		return fmt.Errorf("%s: %w", BrokerUser, err)
+	}
+	return nil
 }

@@ -29,7 +29,7 @@ func run(args []string) int {
 		return client.Main(args)
 	}
 	switch args[0] {
-	case "serve", "admin":
+	case "serve", "admin", "relay":
 		return runServerVerb(args)
 	default:
 		return client.Main(args)

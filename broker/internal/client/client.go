@@ -18,7 +18,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -29,13 +28,14 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/peer"
+	"github.com/dszp/agent-gate/broker/internal/relay"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
 const (
-	defaultSocket  = "/run/opgate/opgate.sock"
+	defaultSocket  = relay.DefaultSocket
 	connectTimeout = 2 * time.Second
-	maxResponse    = 64 << 20
+	maxResponse    = relay.MaxResponse
 	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass|git-sign ..."
 )
 
@@ -538,23 +538,10 @@ func (s *session) call(req rpc.Req, mf *os.File) (rpc.Resp, error) {
 	return resp, nil
 }
 
-// brokerUser is the system account the daemon runs as.
-const brokerUser = "opgate"
-
 // expectedServerUID returns the UID the connected peer must have. A variable
 // so tests in this package can substitute their own UID; there is no
 // environment or flag override.
-var expectedServerUID = func() (int, error) {
-	u, err := user.Lookup(brokerUser)
-	if err != nil {
-		return 0, fmt.Errorf("cannot look up user %s: %v", brokerUser, err)
-	}
-	var uid int
-	if _, err := fmt.Sscan(u.Uid, &uid); err != nil {
-		return 0, fmt.Errorf("user %s has a non-numeric uid %q", brokerUser, u.Uid)
-	}
-	return uid, nil
-}
+var expectedServerUID = peer.BrokerUID
 
 // verifyServer checks the kernel-attested UID of the listening process
 // against the opgate account.
@@ -563,7 +550,10 @@ func verifyServer(c *net.UnixConn) error {
 	if err != nil {
 		return err
 	}
-	return peer.VerifyServer(c, want)
+	if err := peer.VerifyServer(c, want); err != nil {
+		return fmt.Errorf("%s: %w", peer.BrokerUser, err)
+	}
+	return nil
 }
 
 func (s *session) printOut(r rpc.Resp) error {
