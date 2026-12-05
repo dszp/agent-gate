@@ -322,7 +322,7 @@ opgate is built with CGO disabled, so it looks up a caller's UID in `/etc/passwd
 
 ### Install a new build
 
-1. Push the reviewed commit to the `build_source` remote.
+1. Push the reviewed commit to the `build_source` remote. For a release, read its entry in [`CHANGELOG.md`](../../CHANGELOG.md) first, and install the commit its tag points to: `git rev-parse vX.Y.Z^{commit}`.
 2. Run the install over deploy SSH, or as root:
 
    ```bash

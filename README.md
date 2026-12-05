@@ -224,6 +224,10 @@ bash tests/run.sh
 
 Dependency-free: every external binary the gates touch (`ssh-agent`, `ssh-add`, `op`, `systemctl`, `systemd-run`) is stubbed on a temporary `PATH`.
 
+## Changelog
+
+[`CHANGELOG.md`](CHANGELOG.md) lists what changed in each release, and what to check before upgrading. Releases are signed tags, `vX.Y.Z`.
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
