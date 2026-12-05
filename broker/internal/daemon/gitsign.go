@@ -235,7 +235,7 @@ func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, req rpc.Req
 	case !b.sshKeyMatches(name, pub):
 		b.mu.Unlock()
 		return failure("unsupported", "the signing key is not the key of git-sign item "+name)
-	case b.nwait >= min(3, b.cfg.MaxWaiters):
+	case b.waitSlotsFull(caller.Remote):
 		b.mu.Unlock()
 		return failure("not_approved", "too many waiting clients")
 	}
@@ -258,8 +258,8 @@ func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, req rpc.Req
 		}
 		return internal()
 	}
-	b.nwait++
-	defer b.releaseWaitSlot()
+	b.takeWaitSlot(caller.Remote)
+	defer b.releaseWaitSlot(caller.Remote)
 	once := b.addWaiter(row)
 	// Releasing the waiter after a decision is a no-op; before one (timeout,
 	// disconnect) it answers the row not_approved, so a later approval

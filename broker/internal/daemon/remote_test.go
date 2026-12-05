@@ -312,7 +312,7 @@ func TestRemoteGitSignRowsSeparate(t *testing.T) {
 		resp, _ := f.b.Handle(ctx, localCaller(), gitSignReq("tags", pub, "git", exampleTag), nil)
 		local <- resp
 	}()
-	remote := f.gitSignAsync(gitSignReq("tags", pub, "git", exampleTag))
+	remote := f.dialGitSign(gitSignReq("tags", pub, "git", exampleTag))
 	f.waitingIDs(2)
 	origins := map[string]bool{}
 	for _, r := range f.gitSignRows() {
@@ -330,7 +330,8 @@ func TestRemoteGitSignRowsSeparate(t *testing.T) {
 	}
 	cancel()
 	<-local
-	_ = remote
+	remote.Close()
+	f.waitingIDs(0)
 }
 
 func TestRemoteVaultPassRefused(t *testing.T) {
@@ -639,5 +640,195 @@ func TestPageLocksRemoteWindow(t *testing.T) {
 	defer f.b.mu.Unlock()
 	if f.b.grants.OpenFor("mac-dev", "project") || !f.b.grants.OpenFor("", "project") {
 		t.Fatal("page lock ended the wrong window")
+	}
+}
+
+func onceReadReq() rpc.Req {
+	return rpc.Req{Op: "read", Args: []string{onceRef}, Once: true, Reason: "example reason"}
+}
+
+// A project-less --once read queues a row with no project. Denying it on
+// one origin must not cool down the same read from another origin.
+func TestOnceDenyIsPerOrigin(t *testing.T) {
+	for _, denied := range []string{"remote", "local"} {
+		t.Run(denied, func(t *testing.T) {
+			f := remoteFixture(t)
+			f.addSensitive()
+			first, other := f.remoteCall, f.localCall
+			if denied == "local" {
+				first, other = f.localCall, f.remoteCall
+			}
+			r := first(onceReadReq(), nil)
+			if r.Word != "not_approved" || r.RequestID == "" {
+				t.Fatalf("first request = %+v", r)
+			}
+			if err := f.b.deny([]string{r.RequestID}); err != nil {
+				t.Fatal(err)
+			}
+			r = first(onceReadReq(), nil)
+			// The cooldown leaves no one-time path, so the read answers as
+			// it would without --once, and queues nothing.
+			if r.OK || r.RequestID != "" || len(f.b.store.Pending()) != 0 {
+				t.Errorf("re-request from the denied origin = %+v, pending = %+v", r, f.b.store.Pending())
+			}
+			r = other(onceReadReq(), nil)
+			if r.Word != "not_approved" || r.RequestID == "" {
+				t.Errorf("other origin's request = %+v, want a queued row", r)
+			}
+		})
+	}
+}
+
+// Denying a remote's git-sign row through the page's deny path cools down
+// that remote only.
+func TestRemoteGitSignDenyIsPerOrigin(t *testing.T) {
+	f := remoteFixture(t)
+	pub := f.addGitSign()
+	remote := f.gitSignAsync(gitSignReq("tags", pub, "git", exampleTag))
+	ids := f.waitingIDs(1)
+	if err := f.b.deny(ids); err != nil {
+		t.Fatal(err)
+	}
+	wantWord(t, <-remote, "denied")
+	wantWord(t, <-f.gitSignAsync(gitSignReq("tags", pub, "git", exampleTag)), "denied")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	local := make(chan rpc.Resp, 1)
+	go func() {
+		resp, _ := f.b.Handle(ctx, localCaller(), gitSignReq("tags", pub, "git", exampleTag), nil)
+		local <- resp
+	}()
+	f.waitingIDs(1)
+	cancel()
+	if r := <-local; r.Word == "denied" {
+		t.Errorf("local git-sign refused after a remote deny: %+v", r)
+	}
+}
+
+// Denying a remote's unlock request through the page's deny path cools down
+// that remote only.
+func TestRemoteUnlockDenyIsPerOrigin(t *testing.T) {
+	f := remoteFixture(t)
+	f.addUnlockItems()
+	r := f.remoteCall(unlockReq("arm", "deploy"), nil)
+	if !r.OK || r.RequestID == "" {
+		t.Fatalf("remote request-unlock = %+v", r)
+	}
+	if err := f.b.deny([]string{r.RequestID}); err != nil {
+		t.Fatal(err)
+	}
+	wantWord(t, f.remoteCall(unlockReq("arm", "deploy"), nil), "denied")
+	if r := f.localCall(unlockReq("arm", "deploy"), nil); !r.OK {
+		t.Errorf("local request-unlock refused after a remote deny: %+v", r)
+	}
+}
+
+// waitingRead starts a read that waits for approval, as caller.
+func (f *fixture) waitingRead(ctx context.Context, caller audit.Caller, label string) <-chan rpc.Resp {
+	f.t.Helper()
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := make(chan rpc.Resp, 1)
+	go func() {
+		defer mf.Close()
+		resp, _ := f.b.Handle(ctx, caller, rpc.Req{Op: "read", Args: []string{testRef}, ProjectLabel: label, Reason: "example reason", Wait: time.Minute}, mf)
+		out <- resp
+	}()
+	return out
+}
+
+// waitersOn waits until the row for project has n waiting connections.
+func (f *fixture) waitersOn(project string, n int) {
+	f.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, p := range f.b.store.Pending() {
+			if p.Project == project && p.Waiting == n {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.t.Fatalf("never saw %d waiters on %q", n, project)
+}
+
+// Waiter slots are per origin: a remote holding all of its slots does not
+// starve this host's waiting reads and git signatures.
+func TestRemoteWaitersDoNotStarveLocal(t *testing.T) {
+	f := remoteFixture(t)
+	pub := f.addGitSign()
+	items, err := os.ReadFile(f.items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, f.items, string(items)+"\n[item.example]\nkind = \"op-ref\"\nref = \""+onceRef+"\"\nmode = \"per-use\"\nprojects = [\"*\"]\ndefault = \"1h\"\nmax = \"1h\"\n", 0600)
+	if err := f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var all []<-chan rpc.Resp
+	defer func() {
+		cancel()
+		// A channel localWaiting already read from never answers again.
+		for _, ch := range all {
+			select {
+			case <-ch:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}()
+	remote := audit.Caller{UID: os.Getuid()}
+	for range 3 {
+		all = append(all, f.waitingRead(ctx, remote, "/x"))
+	}
+	f.waitersOn("remote:mac-dev:/x", 3)
+	r := <-f.waitingRead(ctx, remote, "/x")
+	if r.Word != "not_approved" || r.Detail != "too many waiting clients" {
+		t.Fatalf("fourth remote wait = %+v, want too many waiting clients", r)
+	}
+
+	// A local project-less --once read waits for its approval.
+	read := make(chan rpc.Resp, 1)
+	all = append(all, read)
+	go func() {
+		req := onceReadReq()
+		req.Wait = time.Minute
+		resp, _ := f.b.Handle(ctx, localCaller(), req, nil)
+		read <- resp
+	}()
+	f.localWaiting(read, func(p store.Pending) bool { return p.Action == "read "+onceRef })
+
+	// So does a local git-sign.
+	sign := make(chan rpc.Resp, 1)
+	all = append(all, sign)
+	go func() {
+		resp, _ := f.b.Handle(ctx, localCaller(), gitSignReq("tags", pub, "git", exampleTag), nil)
+		sign <- resp
+	}()
+	f.localWaiting(sign, func(p store.Pending) bool { return strings.HasPrefix(p.Action, "git-sign ") })
+}
+
+// localWaiting waits until a local row matching match has a waiter, and
+// fails if resp answers first.
+func (f *fixture) localWaiting(resp <-chan rpc.Resp, match func(store.Pending) bool) {
+	f.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		for _, p := range f.b.store.Pending() {
+			if p.Origin == "" && p.Waiting == 1 && match(p) {
+				return
+			}
+		}
+		select {
+		case r := <-resp:
+			f.t.Fatalf("local request returned instead of waiting: %+v", r)
+		default:
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("local request never waited; pending = %+v", f.b.store.Pending())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

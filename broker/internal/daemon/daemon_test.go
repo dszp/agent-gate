@@ -550,7 +550,7 @@ func TestWaitExpiresAndReleasesSlot(t *testing.T) {
 	wantWord(t, <-ch, "not_approved")
 	f.b.mu.Lock()
 	defer f.b.mu.Unlock()
-	if f.b.nwait != 0 || len(f.b.waiters) != 0 || f.b.store.Pending()[0].ID != id || f.b.store.Pending()[0].Waiting != 0 {
+	if len(f.b.nwait) != 0 || len(f.b.waiters) != 0 || f.b.store.Pending()[0].ID != id || f.b.store.Pending()[0].Waiting != 0 {
 		t.Fatal("the expired connection did not release its wait slot")
 	}
 	assertAudit(t, f, func(e audit.Event) bool { return e.Type == "wait-start" && e.Detail == id })

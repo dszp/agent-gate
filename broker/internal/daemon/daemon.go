@@ -87,7 +87,7 @@ type broker struct {
 	recentUse          map[string]time.Time
 	warned             map[string]time.Time
 	waiters            map[string][]*waiter
-	nwait              int
+	nwait              map[string]int // waiting connections by origin ("" for this host)
 	onceKeys           map[string]onceGrant
 	waitOwners         map[string]*waiter
 	outcomes           map[string]outcome // recent decisions on requests, for the wait op

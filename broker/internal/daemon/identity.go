@@ -29,15 +29,26 @@ func (s accountApprovals) IsApproved(project, ref string) bool {
 	return s.IsApprovedAccount(project, ref, s.account)
 }
 
+// accountDenies looks up a ref's cooldown. A project key already names the
+// origin; without a project the key is scoped by origin (remoteDenyKey), as
+// decide scopes the row's DenyKey, so a deny on one origin does not cool
+// down another.
 type accountDenies struct {
 	*store.Store
 	account string
 	ref     manifest.Ref
+	origin  string
 }
 
 func (s accountDenies) DeniedUntil(project, _ string) time.Time {
-	return maxTime(s.Store.DeniedUntil(project, refIdentity(s.account, s.ref.String())),
-		s.Store.DeniedUntil(project, s.ref.Vault+"/"+s.ref.Item))
+	key := func(k string) string {
+		if project == "" {
+			return remoteDenyKey(s.origin, k)
+		}
+		return k
+	}
+	return maxTime(s.Store.DeniedUntil(project, key(refIdentity(s.account, s.ref.String()))),
+		s.Store.DeniedUntil(project, key(s.ref.Vault+"/"+s.ref.Item)))
 }
 
 // lookupConcurrency bounds the op processes one request runs at once.

@@ -657,12 +657,13 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 	if p.Admin == nil {
 		// Unlock requests stay out of the per-project count: they have no
 		// project, merge to one row per item, and would otherwise crowd out
-		// per-use SSH signatures, which share the empty project.
+		// per-use SSH signatures, which share the empty project. Project-less
+		// rows count per origin, so one machine cannot fill another's share.
 		agentCount, projectCount := 0, 0
 		for _, row := range next {
 			if row.Admin == nil {
 				agentCount++
-				if row.Project == p.Project && row.Kind != KindUnlock {
+				if row.Project == p.Project && row.Origin == p.Origin && row.Kind != KindUnlock {
 					projectCount++
 				}
 			}

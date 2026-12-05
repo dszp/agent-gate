@@ -80,3 +80,23 @@ func TestDenyLegacyPendingBackfillsCooldown(t *testing.T) {
 		t.Fatal("denying a recoverable legacy ref did not apply cooldown")
 	}
 }
+
+// The project-less cap of 20 is per origin: a remote filling it does not
+// refuse this host's project-less rows, and the reverse.
+func TestProjectlessCapacityPerOrigin(t *testing.T) {
+	s := open(t, t.TempDir())
+	for i := 0; i < 20; i++ {
+		if _, err := s.AddPending(Pending{Kind: KindAction, Action: fmt.Sprint("read ", i), Origin: "mac-dev"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AddPending(Pending{Kind: KindAction, Action: "read overflow", Origin: "mac-dev"}); !errors.Is(err, ErrPendingFull) {
+		t.Fatalf("remote's own cap: %v", err)
+	}
+	if _, err := s.AddPending(Pending{Kind: KindAction, Action: "read local"}); err != nil {
+		t.Fatalf("a remote's full queue refused a local row: %v", err)
+	}
+	if _, err := s.AddPending(Pending{Kind: KindAction, Action: "read other", Origin: "build-2"}); err != nil {
+		t.Fatalf("one remote's full queue refused another's row: %v", err)
+	}
+}

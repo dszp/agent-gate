@@ -257,7 +257,8 @@ func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c 
 	var once *waiter
 	var keepOnce bool
 	if item.Mode == "per-use" {
-		if b.nwait >= min(3, b.cfg.MaxWaiters) {
+		// SSH agent sockets are local only; a remote cannot reach them.
+		if b.waitSlotsFull("") {
 			b.mu.Unlock()
 			return sshAuthorization{}, "not_approved"
 		}
@@ -273,8 +274,8 @@ func (b *broker) acquireSSH(name string, item config.Item, pub ssh.PublicKey, c 
 			}
 			return sshAuthorization{}, "internal"
 		}
-		b.nwait++
-		defer b.releaseWaitSlot()
+		b.takeWaitSlot("")
+		defer b.releaseWaitSlot("")
 		once = b.addWaiter(row)
 		defer func() {
 			if !keepOnce {

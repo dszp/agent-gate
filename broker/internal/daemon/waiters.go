@@ -39,10 +39,27 @@ func (b *broker) addWaiter(row store.Pending) *waiter {
 	return w
 }
 
-func (b *broker) releaseWaitSlot() {
+// waitSlotsFull reports whether origin ("" for this host) holds all of its
+// waiter slots. Each origin has its own min(3, max_waiters), so one machine's
+// waits cannot starve another's. Needs b.mu.
+func (b *broker) waitSlotsFull(origin string) bool {
+	return b.nwait[origin] >= min(3, b.cfg.MaxWaiters)
+}
+
+// takeWaitSlot needs b.mu.
+func (b *broker) takeWaitSlot(origin string) {
+	if b.nwait == nil {
+		b.nwait = map[string]int{}
+	}
+	b.nwait[origin]++
+}
+
+func (b *broker) releaseWaitSlot(origin string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.nwait--
+	if b.nwait[origin]--; b.nwait[origin] <= 0 {
+		delete(b.nwait, origin)
+	}
 }
 
 func (b *broker) releaseWaiter(id string, w *waiter) {

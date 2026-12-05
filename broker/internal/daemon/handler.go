@@ -323,7 +323,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			b.releaseWaiter(id, w)
 		}
 		if holding {
-			b.releaseWaitSlot()
+			b.releaseWaitSlot(caller.Remote)
 		}
 	}()
 	defer b.crashOnPanic()
@@ -373,7 +373,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			res := b.serveRefs(ctx, req, caller.Remote, p, refs, decisions, once, event, &commit) // releases b.mu
 			return res, commit
 		}
-		if wait > 0 && !holding && b.nwait >= min(3, b.cfg.MaxWaiters) {
+		if wait > 0 && !holding && b.waitSlotsFull(caller.Remote) {
 			b.mu.Unlock()
 			return failure("not_approved", "too many waiting clients"), nil
 		}
@@ -399,7 +399,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			return rpc.Resp{Word: "not_approved", Detail: "approval requested", RequestID: row.ID, PageURL: b.requestLink(row.ID)}, nil
 		}
 		if !holding {
-			b.nwait++
+			b.takeWaitSlot(caller.Remote)
 			holding = true
 		}
 		w := b.addWaiter(row)
@@ -474,7 +474,7 @@ func (b *broker) decide(origin string, req rpc.Req, p *manifest.Project, r refRe
 		q.Reason = "availability check"
 	}
 	v := accountVaults{vaults{b.names}, r.account, b.writeRoutes}
-	deps := policy.Deps{Grants: b.grants, Approvals: accountApprovals{b.store, r.account}, Denies: accountDenies{b.store, r.account, target}, Vaults: v}
+	deps := policy.Deps{Grants: b.grants, Approvals: accountApprovals{b.store, r.account}, Denies: accountDenies{b.store, r.account, target, origin}, Vaults: v}
 	// A duplicate still routes to its first sorted token. Membership in the
 	// sensitive set prevents a non-sensitive route from serving that vault.
 	id := r.target.Vault
@@ -493,7 +493,7 @@ func (b *broker) decide(origin string, req rpc.Req, p *manifest.Project, r refRe
 		q.OnceAvailable = true
 		if candidate := policy.Decide(q, deps, *b.items, b.cfg, time.Now()); candidate.Allow && candidate.NeedsOnce {
 			candidate.Allow, candidate.NeedsOnce, candidate.Pend = false, false, true
-			candidate.DenyKey = refIdentity(r.account, target.String())
+			candidate.DenyKey = projectlessDenyKey(origin, p, refIdentity(r.account, target.String()))
 			candidate.PendKind, candidate.Word, candidate.Detail = policy.PendAction, "not_approved", "one-time approval requested"
 			return candidate
 		}
@@ -502,7 +502,17 @@ func (b *broker) decide(origin string, req rpc.Req, p *manifest.Project, r refRe
 	if r.account != "" {
 		d.DenyKey = refIdentity(r.account, d.DenyKey)
 	}
+	d.DenyKey = projectlessDenyKey(origin, p, d.DenyKey)
 	return d
+}
+
+// projectlessDenyKey scopes a ref's deny key by origin when there is no
+// project to scope it; accountDenies checks the same key.
+func projectlessDenyKey(origin string, p *manifest.Project, key string) string {
+	if p != nil {
+		return key
+	}
+	return remoteDenyKey(origin, key)
 }
 
 type budgetReservation struct {
