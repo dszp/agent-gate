@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/relay"
@@ -300,10 +301,161 @@ func TestRemoteSSHFailureShowsStderr(t *testing.T) {
 }
 
 func TestRemoteSSHStderrBounded(t *testing.T) {
-	var b boundedBuf
-	n, err := b.Write(bytes.Repeat([]byte("x"), 3*maxSSHStderr))
-	if err != nil || n != 3*maxSSHStderr || b.buf.Len() != maxSSHStderr {
-		t.Fatalf("wrote %d, kept %d, %v", n, b.buf.Len(), err)
+	f, err := os.CreateTemp(t.TempDir(), "e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	f.Write(bytes.Repeat([]byte("x"), 3*maxSSHStderr))
+	if got := readStderr(f); len(got) != maxSSHStderr {
+		t.Fatalf("kept %d bytes, want %d", len(got), maxSSHStderr)
+	}
+}
+
+func TestSSHArgsPersistZeroRejected(t *testing.T) {
+	for _, bad := range []string{"0", "0m", "00", "0s0m"} {
+		if _, err := sshArgs("opgate-host", envOf(map[string]string{"OPGATE_REMOTE_PERSIST": bad}), shortDir(t)); err == nil {
+			t.Errorf("persist %q accepted", bad)
+		}
+	}
+}
+
+func TestSSHArgsNoCacheDirTurnsSharingOff(t *testing.T) {
+	args, err := sshArgs("opgate-host", envOf(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ControlMaster=no", "ControlPath=none"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("args %q lack %q", args, want)
+		}
+	}
+	// callRemote, too: a failing cache lookup must not fall back to /tmp.
+	old := userCacheDir
+	userCacheDir = func() (string, error) { return "", errors.New("no home") }
+	defer func() { userCacheDir = old }()
+	sock := serve(t, &recordHandler{resp: rpc.Resp{OK: true, Out: []byte("x")}})
+	getenv, environ := remoteEnv(t, sock, map[string]string{"OPGATE_REMOTE_SHARE": ""})
+	userCacheDir = func() (string, error) { return "", errors.New("no home") }
+	if r := runRemote(t, getenv, environ, t.TempDir(), "whoami"); r.code != 0 {
+		t.Fatalf("got %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(os.TempDir(), "opgate", "ssh")); err == nil {
+		t.Fatal("control dir created under the temp directory")
+	}
+}
+
+func TestSSHArgsRefusesSymlinkedControlDir(t *testing.T) {
+	cache := shortDir(t)
+	target := shortDir(t)
+	if err := os.MkdirAll(filepath.Join(cache, "opgate"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(cache, "opgate", "ssh")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sshArgs("opgate-host", envOf(nil), cache)
+	var fl *failure
+	if !errors.As(err, &fl) || fl.word != "unavailable" {
+		t.Fatalf("err %v", err)
+	}
+	// The same for the parent.
+	cache = shortDir(t)
+	if err := os.Symlink(target, filepath.Join(cache, "opgate")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sshArgs("opgate-host", envOf(nil), cache); err == nil {
+		t.Fatal("symlinked parent accepted")
+	}
+}
+
+// A control dir of ours with a wide mode is fixed to 0700, not refused.
+func TestSSHArgsFixesWideControlDir(t *testing.T) {
+	cache := shortDir(t)
+	dir := filepath.Join(cache, "opgate", "ssh")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sshArgs("opgate-host", envOf(nil), cache); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+}
+
+// The parent is not ours to tighten: group- or world-writable is refused.
+func TestSSHArgsRefusesWritableParent(t *testing.T) {
+	cache := shortDir(t)
+	parent := filepath.Join(cache, "opgate")
+	if err := os.MkdirAll(filepath.Join(parent, "ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sshArgs("opgate-host", envOf(nil), cache)
+	var fl *failure
+	if !errors.As(err, &fl) || fl.word != "unavailable" {
+		t.Fatalf("err %v", err)
+	}
+	if fi, _ := os.Stat(parent); fi.Mode().Perm() != 0o777 {
+		t.Fatalf("parent chmodded to %v", fi.Mode().Perm())
+	}
+}
+
+// holdHandler blocks until released and reports whether its context ended,
+// which is what the daemon does when the connection drops.
+type holdHandler struct {
+	started   chan struct{}
+	cancelled chan struct{}
+	release   chan struct{}
+}
+
+func newHoldHandler() *holdHandler {
+	return &holdHandler{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+}
+
+func (h *holdHandler) Handle(ctx context.Context, _ audit.Caller, _ rpc.Req, _ *os.File) (rpc.Resp, func(bool)) {
+	close(h.started)
+	select {
+	case <-ctx.Done():
+		close(h.cancelled)
+	case <-h.release:
+	}
+	return rpc.Resp{OK: true}, nil
+}
+
+// The deadline kills ssh and call returns promptly; ssh dying closes the
+// relay's stdin, so the broker sees the request withdrawn.
+func TestRemoteDeadlineKillsSSHAndCancelsRequest(t *testing.T) {
+	old := baseDeadline
+	baseDeadline = 500 * time.Millisecond
+	defer func() { baseDeadline = old }()
+	h := newHoldHandler()
+	defer close(h.release)
+	sock := serve(t, h)
+	getenv, environ := remoteEnv(t, sock, nil)
+	start := time.Now()
+	r := runRemote(t, getenv, environ, t.TempDir(), "whoami")
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("call took %v", took)
+	}
+	if r.code != rpc.ExitCode("unavailable") || !strings.Contains(r.err, "timed out") {
+		t.Fatalf("got %+v", r)
+	}
+	select {
+	case <-h.started:
+	default:
+		t.Fatal("request never reached the broker")
+	}
+	select {
+	case <-h.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("broker did not see the request withdrawn")
 	}
 }
 

@@ -2,7 +2,6 @@ package client
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -32,8 +32,11 @@ const (
 	defaultPersist = "10m"
 	// maxSSHStderr bounds the ssh diagnostics kept for an error message.
 	maxSSHStderr = 4 << 10
-	// sshWaitDelay bounds how long Wait lingers on ssh's pipes after ssh
-	// exits. A ControlMaster started by this very call can keep them open.
+	// sshWaitDelay matters only on the timeout path: when the deadline kills
+	// ssh, a child it started (ProxyCommand, a ControlMaster) may still hold
+	// stdin or stdout, and Wait gives up on them after this long. On a normal
+	// exit there is no copy goroutine to wait for: stdin and stdout are pipes
+	// this code owns and stderr is a file.
 	sshWaitDelay = 3 * time.Second
 	// muxSuffix is what ssh appends to ControlPath while it creates the
 	// socket: "." and 16 random characters.
@@ -44,6 +47,10 @@ const (
 
 // userCacheDir is os.UserCacheDir; a variable so tests can substitute it.
 var userCacheDir = os.UserCacheDir
+
+// nonzeroRE finds a nonzero digit. In OpenSSH a ControlPersist of 0 means the
+// master never exits, so an all-zero value is refused.
+var nonzeroRE = regexp.MustCompile(`[1-9]`)
 
 // persistRE is ssh's time format: digits with an optional unit, repeated
 // ("90", "10m", "1h30m"). Checked so the value cannot be anything but a time.
@@ -58,37 +65,42 @@ func sockPathMax() int {
 }
 
 // sshArgs is the argv after "ssh" for one remote call. The client's -o
-// options take precedence over the host entry in ~/.ssh/config.
+// options take precedence over the host entry in ~/.ssh/config. An empty
+// cacheDir (no user cache directory) turns sharing off: a shared temp
+// directory would let another local user pre-create the control path.
 func sshArgs(alias string, env func(string) string, cacheDir string) ([]string, error) {
 	// An alias beginning with "-" would be an ssh option (-oProxyCommand=...)
 	// and whitespace has no place in a host name.
 	if alias == "" || strings.HasPrefix(alias, "-") || strings.IndexFunc(alias, unicode.IsSpace) >= 0 {
-		return nil, fmt.Errorf("OPGATE_REMOTE %q is not an ssh host alias", alias)
+		return nil, fail("unsupported", "OPGATE_REMOTE %q is not an ssh host alias", alias)
 	}
 	args := []string{"-T", "-o", "BatchMode=yes"}
-	if env("OPGATE_REMOTE_SHARE") == "0" {
+	if env("OPGATE_REMOTE_SHARE") == "0" || cacheDir == "" {
 		return append(args, "-o", "ControlMaster=no", "-o", "ControlPath=none", "--", alias), nil
 	}
 	persist := defaultPersist
 	if p := env("OPGATE_REMOTE_PERSIST"); p != "" {
-		if !persistRE.MatchString(p) {
-			return nil, fmt.Errorf("OPGATE_REMOTE_PERSIST %q is not a duration such as 10m", p)
+		if !persistRE.MatchString(p) || !nonzeroRE.MatchString(p) {
+			return nil, fail("unsupported", "OPGATE_REMOTE_PERSIST %q is not a nonzero duration such as 10m", p)
 		}
 		persist = p
 	}
-	dir := filepath.Join(cacheDir, "opgate", "ssh")
+	parent := filepath.Join(cacheDir, "opgate")
+	dir := filepath.Join(parent, "ssh")
 	// macOS limits a unix socket path to 104 bytes. %C keeps the name to 40
 	// hex characters, but a long home directory can still overflow, and ssh's
 	// own error for that does not name the cause.
 	if n := len(dir) + 1 + cHashLen + muxSuffix + 1; n > sockPathMax() {
-		return nil, fmt.Errorf("ssh control socket path under %s would be %d bytes, over the %d-byte limit; set OPGATE_REMOTE_SHARE=0", dir, n, sockPathMax())
+		return nil, fail("unsupported", "ssh control socket path under %s would be %d bytes, over the %d-byte limit; set OPGATE_REMOTE_SHARE=0", dir, n, sockPathMax())
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("ssh control directory: %w", err)
+		return nil, fail("unavailable", "ssh control directory: %v", err)
 	}
-	// MkdirAll applies the umask and leaves an existing directory alone.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("ssh control directory: %w", err)
+	if err := checkControlDir(parent, false); err != nil {
+		return nil, err
+	}
+	if err := checkControlDir(dir, true); err != nil {
+		return nil, err
 	}
 	return append(args,
 		"-o", "ControlMaster=auto",
@@ -97,15 +109,45 @@ func sshArgs(alias string, env func(string) string, cacheDir string) ([]string, 
 		"--", alias), nil
 }
 
-// boundedBuf keeps the first maxSSHStderr bytes written and discards the
-// rest, still reporting success so ssh never blocks on a full pipe.
-type boundedBuf struct{ buf bytes.Buffer }
-
-func (b *boundedBuf) Write(p []byte) (int, error) {
-	if room := maxSSHStderr - b.buf.Len(); room > 0 {
-		b.buf.Write(p[:min(room, len(p))])
+// checkControlDir requires path to be a real directory (Lstat, so a symlink
+// fails), owned by this user and not writable by group or others: anyone who
+// can write there can plant or replace the control socket. exact is the
+// control dir itself, which must be 0700; a wider mode of our own is
+// tightened, but a directory owned by someone else is never touched.
+func checkControlDir(path string, exact bool) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return fail("unavailable", "ssh control directory: %v", err)
 	}
-	return len(p), nil
+	if !fi.IsDir() {
+		return fail("unavailable", "ssh control path %s is not a plain directory (symlink or file); set OPGATE_REMOTE_SHARE=0 or remove it", path)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return fail("unavailable", "ssh control directory %s is not owned by this user; set OPGATE_REMOTE_SHARE=0 or remove it", path)
+	}
+	if exact && fi.Mode().Perm() != 0o700 {
+		if err := os.Chmod(path, 0o700); err != nil {
+			return fail("unavailable", "ssh control directory: %v", err)
+		}
+		if fi, err = os.Lstat(path); err != nil || fi.Mode().Perm() != 0o700 {
+			return fail("unavailable", "ssh control directory %s is not mode 0700", path)
+		}
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fail("unavailable", "ssh control directory %s is writable by group or others; run chmod go-w on it or set OPGATE_REMOTE_SHARE=0", path)
+	}
+	return nil
+}
+
+// readStderr returns the first maxSSHStderr bytes of ssh's diagnostics.
+func readStderr(f *os.File) string {
+	if f == nil {
+		return ""
+	}
+	b := make([]byte, maxSSHStderr)
+	n, _ := f.ReadAt(b, 0)
+	return clean(strings.TrimSpace(string(b[:n])))
 }
 
 // callRemote performs one exchange through ssh and the relay.
@@ -125,13 +167,14 @@ func (s *session) callRemote(alias string, line []byte, mf *os.File) (rpc.Resp, 
 		}
 	}
 
+	// No cache directory means no sharing (sshArgs treats "" that way).
 	cache, err := userCacheDir()
 	if err != nil {
-		cache = os.TempDir()
+		cache = ""
 	}
 	args, err := sshArgs(alias, s.Getenv, cache)
 	if err != nil {
-		return rpc.Resp{}, fail("unsupported", "%v", err)
+		return rpc.Resp{}, err
 	}
 	bin := s.Getenv("OPGATE_SSH")
 	if bin == "" {
@@ -149,8 +192,16 @@ func (s *session) callRemote(alias string, line []byte, mf *os.File) (rpc.Resp, 
 	if len(s.Environ) > 0 {
 		cmd.Env = s.Environ
 	}
-	var stderr boundedBuf
-	cmd.Stderr = &stderr
+	// Stderr is an unlinked file, not a pipe: with *os.File Go starts no copy
+	// goroutine, so Wait cannot linger on a ProxyCommand child holding it.
+	// The file is private (O_EXCL, 0600) and holds only ssh's error text.
+	var stderr *os.File
+	if f, err := os.CreateTemp("", "opgate-ssh-"); err == nil {
+		os.Remove(f.Name())
+		defer f.Close()
+		stderr = f
+		cmd.Stderr = f
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return rpc.Resp{}, fail("internal", "ssh stdin: %v", err)
@@ -197,7 +248,7 @@ func (s *session) callRemote(alias string, line []byte, mf *os.File) (rpc.Resp, 
 	}
 	werr := cmd.Wait()
 	if rerr != nil {
-		msg := clean(strings.TrimSpace(stderr.buf.String()))
+		msg := readStderr(stderr)
 		if ctx.Err() != nil {
 			return rpc.Resp{}, fail("unavailable", "ssh %s: timed out after %s", alias, deadlineFor(req.Wait))
 		}
