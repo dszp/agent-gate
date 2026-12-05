@@ -496,6 +496,10 @@ func (s *session) call(req rpc.Req, mf *os.File) (rpc.Resp, error) {
 		return rpc.Resp{}, fail("unsupported", "request too large (limit %d bytes)", rpc.MaxRequest)
 	}
 
+	if alias := s.Getenv("OPGATE_REMOTE"); alias != "" {
+		return s.callRemote(alias, line, mf)
+	}
+
 	sock := s.Getenv("OPGATE_SOCKET")
 	if sock == "" {
 		sock = defaultSocket

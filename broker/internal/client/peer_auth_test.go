@@ -18,6 +18,9 @@ import (
 var lookupBrokerUID = expectedServerUID
 
 func TestMain(m *testing.M) {
+	if os.Getenv(fakeSSHSocket) != "" {
+		os.Exit(fakeSSH()) // the remote tests run this binary as ssh
+	}
 	expectedServerUID = func() (int, error) { return os.Getuid(), nil }
 	os.Exit(m.Run())
 }
