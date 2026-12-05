@@ -12,6 +12,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
+	"github.com/dszp/agent-gate/broker/internal/policy"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -394,11 +395,7 @@ func (b *broker) mayResolveName(key opcli.TokenKey, vaultID, item string, projec
 		if err != nil || ref.Vault != vaultID || ref.Item != item {
 			continue
 		}
-		listed := false
-		for _, p := range it.Projects {
-			listed = listed || p == "*" || p == project.Root
-		}
-		return listed && (it.Mode == "per-use" || b.grants.ItemUnlocked(name))
+		return policy.ProjectListed(it, project.Root) && (it.Mode == "per-use" || b.grants.ItemUnlocked(name))
 	}
 	return false
 }

@@ -46,6 +46,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"github.com/dszp/agent-gate/broker/internal/policy"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -882,7 +883,7 @@ func serveState(a store.Approval, items config.Items, names store.NameCache, sna
 			label = n
 		}
 		switch {
-		case !slices.Contains(it.Projects, "*") && !slices.Contains(it.Projects, a.Project):
+		case !policy.ProjectListed(it, a.Project):
 			return serveView{Locked: label + " does not list this project"}
 		case it.Mode == "per-use":
 			return serveView{Locked: label + " needs a one-time approval for each use"}

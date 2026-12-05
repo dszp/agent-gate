@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 
@@ -37,6 +38,15 @@ type Config struct {
 	MaxWaiters, NotifyMax, ReasonMax int
 	Tiers                            map[string]Tier
 	Accounts                         []Account
+	Remotes                          []Remote // sorted by name
+}
+
+// Remote maps one kernel-checked caller UID to a remote machine. The daemon
+// treats requests from that UID as arriving through an SSH relay.
+type Remote struct {
+	Name  string
+	UID   int
+	Label string // shown to the owner on the approval page
 }
 
 type Item struct {
@@ -59,24 +69,30 @@ type Items struct {
 // Wire shapes. Durations arrive as strings so they can use ParseDuration;
 // pointers distinguish "absent" from a zero value so defaults apply.
 type rawConfig struct {
-	OpBin         string             `toml:"op_bin"`
-	TSHostname    string             `toml:"ts_hostname"`
-	TSStateDir    string             `toml:"ts_state_dir"`
-	PushoverUser  string             `toml:"pushover_user"`
-	BuildSource   string             `toml:"build_source"`
-	AllowedNodes  []string           `toml:"allowed_nodes"`
-	RequireIDRefs *bool              `toml:"require_id_refs"`
-	RequirePRF    bool               `toml:"require_prf"`
-	WaitMax       string             `toml:"wait_max"`
-	DenyCooldown  string             `toml:"deny_cooldown"`
-	NotifyWindow  string             `toml:"notify_window"`
-	ApproveSettle string             `toml:"approve_settle"`
-	MaxWaiters    *int               `toml:"max_waiters"`
-	NotifyMax     *int               `toml:"notify_max"`
-	ReasonMax     *int               `toml:"reason_max"`
-	Origin        []rawOrigin        `toml:"origin"`
-	Tier          map[string]rawTier `toml:"tier"`
-	Account       []rawAccount       `toml:"account"`
+	OpBin         string               `toml:"op_bin"`
+	TSHostname    string               `toml:"ts_hostname"`
+	TSStateDir    string               `toml:"ts_state_dir"`
+	PushoverUser  string               `toml:"pushover_user"`
+	BuildSource   string               `toml:"build_source"`
+	AllowedNodes  []string             `toml:"allowed_nodes"`
+	RequireIDRefs *bool                `toml:"require_id_refs"`
+	RequirePRF    bool                 `toml:"require_prf"`
+	WaitMax       string               `toml:"wait_max"`
+	DenyCooldown  string               `toml:"deny_cooldown"`
+	NotifyWindow  string               `toml:"notify_window"`
+	ApproveSettle string               `toml:"approve_settle"`
+	MaxWaiters    *int                 `toml:"max_waiters"`
+	NotifyMax     *int                 `toml:"notify_max"`
+	ReasonMax     *int                 `toml:"reason_max"`
+	Origin        []rawOrigin          `toml:"origin"`
+	Tier          map[string]rawTier   `toml:"tier"`
+	Account       []rawAccount         `toml:"account"`
+	Remote        map[string]rawRemote `toml:"remote"`
+}
+
+type rawRemote struct {
+	UID   *int   `toml:"uid"`
+	Label string `toml:"label"`
 }
 
 type rawOrigin struct {
@@ -297,7 +313,68 @@ func loadConfig(path string, snapshot ...[]byte) (*Config, error) {
 		}
 		c.Accounts = append(c.Accounts, Account{a.Name, a.Sets})
 	}
+	if c.Remotes, err = loadRemotes(r.Remote); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// RemoteName is the shape of a remote's name. It becomes part of project
+// keys (remote:<name>:<label>) and of the relay's system user, so it carries
+// no ":" and no case.
+var RemoteName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+const remoteLabelMax = 64
+
+func loadRemotes(raw map[string]rawRemote) ([]Remote, error) {
+	var out []Remote
+	uids := map[int]string{}
+	for name, rr := range raw {
+		if !RemoteName.MatchString(name) {
+			return nil, fmt.Errorf("remote %q: name must be 1 to 32 characters of a-z, 0-9 and -", name)
+		}
+		if rr.UID == nil || *rr.UID < 0 {
+			return nil, fmt.Errorf("remote %q: uid is required and must not be negative", name)
+		}
+		if other, dup := uids[*rr.UID]; dup {
+			return nil, fmt.Errorf("remote %q: uid %d already belongs to %q", name, *rr.UID, other)
+		}
+		uids[*rr.UID] = name
+		if rr.Label == "" || utf8.RuneCountInString(rr.Label) > remoteLabelMax {
+			return nil, fmt.Errorf("remote %q: label is required and at most %d characters", name, remoteLabelMax)
+		}
+		out = append(out, Remote{Name: name, UID: *rr.UID, Label: rr.Label})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// splitRemoteProject splits remote:<name>:<rest>.
+func splitRemoteProject(p string) (name, rest string, ok bool) {
+	after, ok := strings.CutPrefix(p, "remote:")
+	if !ok {
+		return "", "", false
+	}
+	return strings.Cut(after, ":")
+}
+
+// validProjectEntry reports whether an item's projects entry has a form the
+// matcher understands: "*", an absolute path, or either of those scoped to a
+// remote as remote:<name>:*, remote:<name>:/<path>. Whether the remote exists
+// is the daemon's check, since config and items load separately.
+func validProjectEntry(p string) bool {
+	if p == "*" || strings.HasPrefix(p, "/") {
+		return true
+	}
+	name, rest, ok := splitRemoteProject(p)
+	return ok && RemoteName.MatchString(name) && (rest == "*" || strings.HasPrefix(rest, "/"))
+}
+
+// RemoteOfProject returns the remote name an items projects entry scopes to,
+// or "" for a local entry.
+func RemoteOfProject(p string) string {
+	name, _, _ := splitRemoteProject(p)
+	return name
 }
 
 func loadItems(path string, snapshot ...[]byte) (*Items, error) {
@@ -326,6 +403,11 @@ func loadItems(path string, snapshot ...[]byte) (*Items, error) {
 		}
 		if err := validateItem(it); err != nil {
 			return nil, fmt.Errorf("item %q: %w", name, err)
+		}
+		for _, p := range it.Projects {
+			if !validProjectEntry(p) {
+				return nil, fmt.Errorf("item %q: projects entry %q must be \"*\", an absolute path, remote:<name>:* or remote:<name>:/<path>", name, p)
+			}
 		}
 		out.Items[name] = it
 	}

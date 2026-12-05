@@ -97,7 +97,7 @@ func TestSealedApproveOnlyVerifiesAndApprovesValidRow(t *testing.T) {
 	if w = f.finish(key, w, nil); w.Code != http.StatusOK {
 		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
 	}
-	if !f.b.store.IsApprovedAccount("example", testRef, "example") || f.b.seal.Unlocked() {
+	if !f.b.store.IsApprovedAccount("/example", testRef, "example") || f.b.seal.Unlocked() {
 		t.Fatal("valid deferred row was not approved, or the seal stayed open")
 	}
 }
@@ -129,14 +129,14 @@ func TestVerificationSeparatesAbsentFromUncheckedAndSharesLookups(t *testing.T) 
 			t.Fatalf("row %s (%s) verified=%v after the refused batch", row.ID, row.Ref, row.VerifiedRef)
 		}
 	}
-	if f.b.store.IsApprovedAccount("example", testRef, "example") {
+	if f.b.store.IsApprovedAccount("/example", testRef, "example") {
 		t.Fatal("refused batch recorded an approval")
 	}
 }
 
 func sensitiveRow(t *testing.T, f *fixture, reason string) store.Pending {
 	t.Helper()
-	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "example", Account: "example", Ref: onceRef, Reason: reason, Sensitive: true, VerifiedRef: true})
+	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "/example", Account: "example", Ref: onceRef, Reason: reason, Sensitive: true, VerifiedRef: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestAbsentRefIsCachedForIntakeAndDisplay(t *testing.T) {
 	for range 3 {
 		wantWord(t, <-f.request(absentRef, 0), "not_found")
 	}
-	if label := f.b.lookupDisplay(store.Approval{Project: "example", Ref: absentRef, Account: "example"}); label != "" {
+	if label := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: absentRef, Account: "example"}); label != "" {
 		t.Fatalf("absent ref has a label %q", label)
 	}
 	if n := lookups(t, log, absentItem); n != 1 {

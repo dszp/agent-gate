@@ -211,7 +211,7 @@ func TestRequestUnlockTickedWithRefApproval(t *testing.T) {
 	wantWord(t, ref, "not_approved")
 	r := f.call(unlockReq("vault", "deploy"))
 	f.approve(f.key(), map[string]any{"approve": []string{ref.RequestID, r.RequestID}, "arm": "1h"}, nil)
-	if len(f.b.store.Pending()) != 0 || !f.b.store.IsApprovedAccount("example", testRef, "example") {
+	if len(f.b.store.Pending()) != 0 || !f.b.store.IsApprovedAccount("/example", testRef, "example") {
 		t.Fatalf("pending after a mixed approval: %+v", f.b.store.Pending())
 	}
 	if f.remaining("vault") == 0 {

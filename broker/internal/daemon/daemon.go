@@ -68,6 +68,7 @@ type broker struct {
 	mu                 sync.Mutex
 	cfg                *config.Config
 	items              *config.Items
+	remotes            map[int]config.Remote // by UID, guarded by mu
 	store              *store.Store
 	seal               *seal.Store
 	grants             *grants.State
@@ -136,6 +137,9 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if _, err = validateSensitive(cfg, items, st.Names(), ss.Has); err != nil {
 		return nil, err
 	}
+	if err = validateRemotes(cfg, items); err != nil {
+		return nil, err
+	}
 	proofs := map[string]string{}
 	for _, pk := range st.Passkeys() {
 		proofs[pk.ID] = ""
@@ -155,7 +159,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{ctx: ctx, cfg: cfg, items: items, store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
+	b := &broker{ctx: ctx, cfg: cfg, items: items, remotes: remoteMap(cfg.Remotes), store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
 		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]onceGrant{}, waitOwners: map[string]*waiter{}, outcomes: map[string]outcome{}, settled: make(chan struct{}),
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
@@ -631,7 +635,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		b.pusher = b.newPusher(cfg)
 	}
 	b.clearOnce()
-	b.cfg, b.items, b.page = cfg, items, h
+	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
 	// Open streams were admitted by the old page; pages reconnect and are
 	// checked against the new allowed_nodes.
 	b.events.Reset()
@@ -646,6 +650,9 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 		return err
 	}
 	if _, err := validateSensitive(cfg, items, b.names, b.seal.Has); err != nil {
+		return err
+	}
+	if err := validateRemotes(cfg, items); err != nil {
 		return err
 	}
 	for _, item := range items.Items {

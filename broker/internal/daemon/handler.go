@@ -51,12 +51,16 @@ func (b *broker) crashOnPanic() {
 func failure(word, detail string) rpc.Resp { return rpc.Resp{Word: word, Detail: detail} }
 func internal() rpc.Resp                   { return failure("internal", "broker operation failed") }
 
-func (b *broker) loadManifest(ctx context.Context, f *os.File, label string, uid int) (*manifest.Project, rpc.Resp) {
+func (b *broker) loadManifest(ctx context.Context, f *os.File, label string, caller audit.Caller) (*manifest.Project, rpc.Resp) {
 	if f == nil {
 		return nil, rpc.Resp{}
 	}
 	if label == "" {
 		return nil, failure("no_manifest", "missing project label")
+	}
+	key, err := projectKey(caller, label)
+	if err != nil {
+		return nil, failure(rpc.WordBadRequest, err.Error())
 	}
 	select {
 	case b.manifestSlots <- struct{}{}:
@@ -79,7 +83,7 @@ func (b *broker) loadManifest(ctx context.Context, f *os.File, label string, uid
 	go func() {
 		defer func() { <-b.manifestSlots }()
 		defer copy.Close()
-		p, err := manifest.LoadFD(copy, label, uid)
+		p, err := manifest.LoadFD(copy, key, caller.UID)
 		ch <- result{p, err}
 	}()
 	timer := time.NewTimer(2 * time.Second)
@@ -173,11 +177,17 @@ func requestedRefs(req rpc.Req, p *manifest.Project, vaultPassword string) ([]re
 
 func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, mf *os.File) (resp rpc.Resp, commit func(bool)) {
 	defer b.crashOnPanic()
+	// Before anything logs or queues: every audit event carries caller.
+	b.mu.Lock()
+	if r, ok := b.remoteFor(caller.UID); ok {
+		caller.Remote = r.Name
+	}
+	b.mu.Unlock()
 	var p *manifest.Project
 	var res rpc.Resp
 	switch req.Op {
 	case "read", "inject", "run", "check", "vault-pass":
-		p, res = b.loadManifest(ctx, mf, req.ProjectLabel, caller.UID)
+		p, res = b.loadManifest(ctx, mf, req.ProjectLabel, caller)
 	}
 	project := ""
 	if p != nil {

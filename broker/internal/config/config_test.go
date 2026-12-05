@@ -277,3 +277,50 @@ func TestWaitMaxCapAndSetNames(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRemoteParse(t *testing.T) {
+	body := "[remote.mac-dev]\nuid = 981\nlabel = \"Mac (Xcode)\"\n[remote.build-2]\nuid = 982\nlabel = \"Build box\"\n"
+	cfg, _, err := Load(write(t, "opgate.toml", body), write(t, "items.toml", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Remote{{"build-2", 982, "Build box"}, {"mac-dev", 981, "Mac (Xcode)"}}
+	if !reflect.DeepEqual(cfg.Remotes, want) {
+		t.Errorf("Remotes = %+v, want %+v", cfg.Remotes, want)
+	}
+}
+
+func TestRemoteRejects(t *testing.T) {
+	cases := []struct{ name, body, wantIn string }{
+		{"bad name", "[remote.Mac_1]\nuid=981\nlabel=\"M\"", "name"},
+		{"colon in name", "[remote.\"a:b\"]\nuid=981\nlabel=\"M\"", "name"},
+		{"duplicate uid", "[remote.a]\nuid=981\nlabel=\"A\"\n[remote.b]\nuid=981\nlabel=\"B\"", "uid 981"},
+		{"missing uid", "[remote.a]\nlabel=\"A\"", "uid"},
+		{"missing label", "[remote.a]\nuid=981", "label"},
+		{"long label", "[remote.a]\nuid=981\nlabel=\"" + strings.Repeat("x", 65) + "\"", "label"},
+		{"unknown key", "[remote.a]\nuid=981\nlabel=\"A\"\nhost=\"h\"", "host"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, err := Load(write(t, "opgate.toml", c.body), write(t, "items.toml", ""))
+			if err == nil || !strings.Contains(err.Error(), c.wantIn) {
+				t.Errorf("error %v, want one mentioning %q", err, c.wantIn)
+			}
+		})
+	}
+}
+
+func TestItemProjectEntries(t *testing.T) {
+	item := func(p string) string {
+		return "[item.s]\nkind=\"op-ref\"\nlabel=\"S\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password\"\ndefault=\"1h\"\nmax=\"2h\"\nprojects=[\"" + p + "\"]"
+	}
+	for p, ok := range map[string]bool{
+		"*": true, "/home/x/proj": true, "remote:mac-dev:*": true, "remote:mac-dev:/Users/x/proj": true,
+		"proj": false, "remote:mac-dev": false, "remote:mac-dev:proj": false, "remote:Mac_1:*": false, "remote::*": false,
+	} {
+		_, _, err := Load(write(t, "opgate.toml", ""), write(t, "items.toml", item(p)))
+		if (err == nil) != ok {
+			t.Errorf("projects entry %q: err = %v, want ok = %v", p, err, ok)
+		}
+	}
+}

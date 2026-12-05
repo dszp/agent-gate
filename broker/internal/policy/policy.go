@@ -362,9 +362,24 @@ func indexItems(items config.Items) (itemIndex, error) {
 	return idx, nil
 }
 
+// ProjectListed reports whether item lists the project key root.
+func ProjectListed(item config.Item, root string) bool { return projectListed(item, root) }
+
+// projectListed matches a project key against an item's projects entries.
+// Local keys are absolute paths and remote keys are remote:<name>:<label>, so
+// "*" must not match a remote key: a remote needs its own remote:<name>:*.
 func projectListed(item config.Item, root string) bool {
 	for _, p := range item.Projects {
-		if p == wildcard || p == root {
+		switch {
+		case p == wildcard:
+			if strings.HasPrefix(root, "/") {
+				return true
+			}
+		case strings.HasPrefix(p, "remote:") && strings.HasSuffix(p, ":*"):
+			if strings.HasPrefix(root, strings.TrimSuffix(p, "*")) {
+				return true
+			}
+		case p == root:
 			return true
 		}
 	}

@@ -216,7 +216,7 @@ func TestBudgetIsAnchoredToRequestStart(t *testing.T) {
 			t.Fatalf("over-budget approval: %d %s", w.Code, w.Body.String())
 		}
 	}
-	if f.b.grants.Armed() || f.b.seal.Unlocked() || f.b.store.IsApprovedAccount("example", testRef, "example") {
+	if f.b.grants.Armed() || f.b.seal.Unlocked() || f.b.store.IsApprovedAccount("/example", testRef, "example") {
 		t.Fatal("an over-budget approval changed state")
 	}
 }
@@ -234,7 +234,7 @@ func TestApproveOnlyIgnoresUnrelatedDiscoveryFailure(t *testing.T) {
 	putFile(t, f.b.cfg.OpBin, strings.Replace(string(script), "vault:sensitive-token) printf", "vault:sensitive-token) exit 1; printf", 1), 0700)
 	ids := f.pendingIDs(testRef)
 	f.approve(key, map[string]any{"approve": ids}, nil)
-	if !f.b.store.IsApprovedAccount("example", testRef, "example") {
+	if !f.b.store.IsApprovedAccount("/example", testRef, "example") {
 		t.Fatal("valid row not approved")
 	}
 }

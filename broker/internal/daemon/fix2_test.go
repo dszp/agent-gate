@@ -24,7 +24,7 @@ func TestDisplayRefreshCoversBacklogAndPreservesLabelsAfterRestart(t *testing.T)
 	targets := map[string]store.Approval{}
 	for i := range 6 {
 		ref := fmt.Sprintf("op://%s/%026d/password", testVault, i)
-		target := store.Approval{Project: "example", Account: "example", Ref: ref}
+		target := store.Approval{Project: "/example", Account: "example", Ref: ref}
 		targets[refIdentity(target.Account, target.Ref)] = target
 		if i < 5 {
 			if _, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: target.Project, Account: target.Account, Ref: target.Ref}); err != nil {
@@ -131,7 +131,7 @@ func TestNamedReferenceRequiresArmAndReturnsFixedResolutionDetail(t *testing.T) 
 func TestUnverifiedLegacyPendingCannotBecomeApproval(t *testing.T) {
 	f := newFixture(t)
 	key := f.key()
-	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "example", Account: "example", Ref: testRef})
+	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "/example", Account: "example", Ref: testRef})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestWraplessPasskeyApprovesWithoutOpeningSeal(t *testing.T) {
 	}
 	f.b.seal.Lock()
 	f.b.mu.Unlock()
-	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "example", Account: "example", Ref: onceRef, Sensitive: true, VerifiedRef: true})
+	row, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Project: "/example", Account: "example", Ref: onceRef, Sensitive: true, VerifiedRef: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestLegacyWrapFingerprintCannotAuthorizeRemovalUntilDurableRetry(t *testing
 
 func TestExpiredOnceAuditSurvivesWaiterCleanupExactlyOnce(t *testing.T) {
 	f := newFixture(t)
-	row := store.Pending{ID: "once-request", Kind: store.KindAction, Project: "example", Account: "example", Ref: onceRef, Reason: "private reason"}
+	row := store.Pending{ID: "once-request", Kind: store.KindAction, Project: "/example", Account: "example", Ref: onceRef, Reason: "private reason"}
 	f.b.mu.Lock()
 	w := f.b.addWaiter(row)
 	f.b.answer(row.ID, "", true)

@@ -158,7 +158,7 @@ func (f *fixture) request(ref string, wait time.Duration) <-chan rpc.Resp {
 	if err = peer.SendFD(c, mf); err != nil {
 		f.t.Fatal(err)
 	}
-	if err = json.NewEncoder(c).Encode(rpc.Req{Op: "read", Args: []string{ref}, ProjectLabel: "example", Reason: "example reason", Wait: wait}); err != nil {
+	if err = json.NewEncoder(c).Encode(rpc.Req{Op: "read", Args: []string{ref}, ProjectLabel: "/example", Reason: "example reason", Wait: wait}); err != nil {
 		f.t.Fatal(err)
 	}
 	out := make(chan rpc.Resp, 1)
@@ -312,7 +312,7 @@ func TestEndToEndProjectFlow(t *testing.T) {
 	if w = f.finish(key, w, nil); w.Code != 200 {
 		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
 	}
-	if len(f.b.store.Pending()) != 0 || !f.b.store.IsApprovedAccount("example", testRef, "example") {
+	if len(f.b.store.Pending()) != 0 || !f.b.store.IsApprovedAccount("/example", testRef, "example") {
 		t.Fatal("verified request was not approved")
 	}
 	wantValue(t, <-f.request(testRef, 0))
@@ -806,7 +806,7 @@ func TestPushoverLinkUsesConfiguredOriginAndOpaqueID(t *testing.T) {
 		}
 		for _, e := range events {
 			if e.Type == "notify-sent" {
-				if e.Project != "example" || e.Ref != testRef || e.Account != "example" || e.Detail != r.RequestID || e.Reason != "" {
+				if e.Project != "/example" || e.Ref != testRef || e.Account != "example" || e.Detail != r.RequestID || e.Reason != "" {
 					t.Fatalf("notification audit lost or exposed request details: %+v", e)
 				}
 				return

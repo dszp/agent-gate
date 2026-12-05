@@ -731,3 +731,24 @@ func TestFieldNameWithIDPathAccepted(t *testing.T) {
 	n.g.items["prod-db"] = true
 	check(t, "vault name into sensitive", n.decide(), false, "name_ref", false)
 }
+
+func TestProjectListedRemote(t *testing.T) {
+	for _, c := range []struct {
+		entry, root string
+		want        bool
+	}{
+		{"*", "/a", true},
+		{"*", "remote:m:/a", false},
+		{"remote:m:*", "remote:m:/a", true},
+		{"remote:m:*", "remote:n:/a", false},
+		{"remote:m:*", "/a", false},
+		{"remote:m:/a", "remote:m:/a", true},
+		{"remote:m:/a", "remote:m:/b", false},
+		{"/a", "/a", true},
+		{"/a", "remote:m:/a", false},
+	} {
+		if got := projectListed(config.Item{Projects: []string{c.entry}}, c.root); got != c.want {
+			t.Errorf("projectListed(%q, %q) = %v, want %v", c.entry, c.root, got, c.want)
+		}
+	}
+}

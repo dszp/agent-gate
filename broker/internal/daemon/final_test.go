@@ -86,7 +86,7 @@ func TestDecisionEventsSayWhatWasDecided(t *testing.T) {
 	key := f.key()
 	f.approve(key, map[string]any{"approve": []string{r.RequestID}, "arm": "2h"}, nil)
 	approved := eventsOf(t, f, "approve")
-	if len(approved) != 1 || approved[0].Project != "example" || approved[0].Ref != testRef || approved[0].Account != "example" || approved[0].Passkey != key.pk.ID {
+	if len(approved) != 1 || approved[0].Project != "/example" || approved[0].Ref != testRef || approved[0].Account != "example" || approved[0].Passkey != key.pk.ID {
 		t.Fatalf("approve events %+v", approved)
 	}
 	unlocks := eventsOf(t, f, "unlock")
@@ -97,7 +97,7 @@ func TestDecisionEventsSayWhatWasDecided(t *testing.T) {
 	h := sha256.Sum256([]byte(a.Project + "\x00" + a.Ref + "\x00" + a.Account))
 	f.approve(key, map[string]any{"revoke": []string{base64.RawURLEncoding.EncodeToString(h[:12])}}, nil)
 	revoked := eventsOf(t, f, "revoke")
-	if len(revoked) != 1 || revoked[0].Ref != testRef || revoked[0].Project != "example" || revoked[0].Account != "example" {
+	if len(revoked) != 1 || revoked[0].Ref != testRef || revoked[0].Project != "/example" || revoked[0].Account != "example" {
 		t.Fatalf("revoke events %+v", revoked)
 	}
 
@@ -182,7 +182,7 @@ func (f *fixture) send(req rpc.Req) rpc.Resp {
 		f.t.Fatal(err)
 	}
 	if req.ProjectLabel == "" {
-		req.ProjectLabel, req.Reason = "example", "example reason"
+		req.ProjectLabel, req.Reason = "/example", "example reason"
 	}
 	if err = json.NewEncoder(c).Encode(req); err != nil {
 		f.t.Fatal(err)

@@ -26,6 +26,8 @@ storage = "sealed"
 # default = "4h"
 # max = "12h"
 # projects = ["/home/<owner>/workspace/<playbooks-repo>"]
+# A remote machine's projects need the remote: prefix; "*" matches only local paths.
+# projects = ["remote:mac-dev:*", "remote:mac-dev:/Users/<user>/<repo>"]
 
 # [item.example-api-token]
 # kind = "op-ref"

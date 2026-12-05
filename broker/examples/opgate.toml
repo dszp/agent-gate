@@ -38,3 +38,12 @@ name = "example-account"
 shared = "example-shared-token"
 project = "example-project-token"
 sensitive = "example-sensitive-token"
+
+# One entry per remote machine that reaches the daemon through `opgate relay`
+# over SSH. uid is the UID of the system user behind that machine's forced-
+# command key; the user must be named opgate-r-<name> (name: a-z, 0-9, -).
+# label is what the approval page shows. Items reach a remote's projects as
+# remote:<name>:* or remote:<name>:/<path>; "*" never matches a remote.
+# [remote.mac-dev]
+# uid = 981
+# label = "Mac (Xcode)"

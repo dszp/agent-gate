@@ -1,0 +1,98 @@
+package daemon
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/user"
+	"strconv"
+	"strings"
+
+	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
+)
+
+// Test hooks: the daemon's own UID and the system user lookup.
+var (
+	daemonUID  = os.Getuid
+	lookupUser = user.LookupId
+)
+
+// remoteUserPrefix names the system user behind each remote. The daemon has
+// no record of which UID is the owner's; this naming rule is what keeps the
+// owner's own account out of the remote map.
+const remoteUserPrefix = "opgate-r-"
+
+// remoteMap indexes remotes by UID.
+func remoteMap(rs []config.Remote) map[int]config.Remote {
+	m := make(map[int]config.Remote, len(rs))
+	for _, r := range rs {
+		m[r.UID] = r
+	}
+	return m
+}
+
+// remoteFor reports the remote a caller UID belongs to. The caller holds b.mu.
+func (b *broker) remoteFor(uid int) (config.Remote, bool) {
+	r, ok := b.remotes[uid]
+	return r, ok
+}
+
+// validateRemoteUsers refuses a remote map that could cover a real account:
+// root, the daemon's own UID, or any user not named opgate-r-<name>.
+func validateRemoteUsers(rs []config.Remote, self int, lookup func(uid string) (*user.User, error)) error {
+	for _, r := range rs {
+		if r.UID == 0 || r.UID == self {
+			return fmt.Errorf("remote %q: uid %d is root or the daemon's own", r.Name, r.UID)
+		}
+		u, err := lookup(strconv.Itoa(r.UID))
+		if err != nil {
+			return fmt.Errorf("remote %q: uid %d: %w", r.Name, r.UID, err)
+		}
+		if want := remoteUserPrefix + r.Name; u.Username != want {
+			return fmt.Errorf("remote %q: uid %d belongs to %q, not %q", r.Name, r.UID, u.Username, want)
+		}
+	}
+	return nil
+}
+
+// validateRemoteItems refuses an item that lists a remote the config lacks.
+func validateRemoteItems(cfg *config.Config, items *config.Items) error {
+	known := map[string]bool{}
+	for _, r := range cfg.Remotes {
+		known[r.Name] = true
+	}
+	for name, it := range items.Items {
+		for _, p := range it.Projects {
+			if rn := config.RemoteOfProject(p); rn != "" && !known[rn] {
+				return fmt.Errorf("item %q: projects entry %q names remote %q, which opgate.toml does not define", name, p, rn)
+			}
+		}
+	}
+	return nil
+}
+
+// validateRemotes runs both load-time remote checks.
+func validateRemotes(cfg *config.Config, items *config.Items) error {
+	if err := validateRemoteUsers(cfg.Remotes, daemonUID(), lookupUser); err != nil {
+		return err
+	}
+	return validateRemoteItems(cfg, items)
+}
+
+var errRelativeLabel = errors.New("project label must be an absolute path")
+
+// projectKey is the identity a project carries through approvals, items and
+// pending rows. A remote's labels are paths on another machine, so its key
+// is prefixed with the remote's name and cannot collide with a local path or
+// another remote's. It applies after the wire's 64-rune cap on the label, so
+// the key may be longer than that.
+func projectKey(caller audit.Caller, label string) (string, error) {
+	if !strings.HasPrefix(label, "/") {
+		return "", errRelativeLabel
+	}
+	if caller.Remote != "" {
+		return "remote:" + caller.Remote + ":" + label, nil
+	}
+	return label, nil
+}

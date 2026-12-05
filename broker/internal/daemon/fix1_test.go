@@ -35,7 +35,7 @@ func (f *fixture) handleRead(ref, account string) (rpc.Resp, func(bool)) {
 	}
 	defer file.Close()
 	return f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{
-		Op: "read", Args: []string{ref}, ProjectLabel: "example", Account: account, Reason: "example reason",
+		Op: "read", Args: []string{ref}, ProjectLabel: "/example", Account: account, Reason: "example reason",
 	}, file)
 }
 
@@ -76,7 +76,7 @@ esac
 	f.approve(key, map[string]any{"arm": "1h"}, nil)
 	res, _ := f.handleRead(named, "")
 	wantWord(t, res, "ambiguous")
-	if err := f.b.store.Approve(store.Approval{Project: "example", Ref: named}); err != nil {
+	if err := f.b.store.Approve(store.Approval{Project: "/example", Ref: named}); err != nil {
 		t.Fatal(err)
 	}
 	res, _ = f.handleRead(named, "example")
@@ -122,7 +122,7 @@ mode = %q
 %s
 default = "1h"
 max = "1h"
-projects = ["example"]
+projects = ["/example"]
 `, onceRef, mode, uses), 0600)
 			if err := f.b.reloadChecked(f.cfg, f.items, f.b.checkBin); err != nil {
 				t.Fatal(err)
@@ -163,7 +163,7 @@ vault:sensitive-token) printf '[{"id":"%s","name":"Sensitive"}]';;
 item:*) : > %q; /usr/bin/sleep 10;;
 esac
 `, testVault, testSensitive, marker), 0700)
-	if _, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Account: "example", Project: "example", Ref: testRef}); err != nil {
+	if _, err := f.b.store.AddPending(store.Pending{Kind: store.KindRef, Account: "example", Project: "/example", Ref: testRef}); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()

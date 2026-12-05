@@ -65,7 +65,7 @@ func TestUnverifiedRefBatchReportsAllFailuresAndKeepsSelectedUnlock(t *testing.T
 			}
 		}
 		for _, ref := range refs {
-			if f.b.store.IsApprovedAccount("example", ref, "example") {
+			if f.b.store.IsApprovedAccount("/example", ref, "example") {
 				t.Fatalf("refused batch recorded an approval for %s", ref)
 			}
 		}

@@ -48,6 +48,9 @@ type Caller struct {
 	PID     int    `json:"pid"`
 	Cwd     string `json:"cwd,omitempty"`
 	Cmdline string `json:"cmdline,omitempty"`
+	// Remote names the remote machine when the request arrived through its
+	// SSH relay; empty for a local caller.
+	Remote string `json:"remote,omitempty"`
 }
 
 // Event is one audit record. Time is set to now (UTC) by Write when zero.
