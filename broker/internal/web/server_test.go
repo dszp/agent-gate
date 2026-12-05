@@ -1626,6 +1626,7 @@ func TestStateOrigins(t *testing.T) {
 		Pending []struct {
 			Project string `json:"project"`
 			Origin  string `json:"origin"`
+			Path    string `json:"path"`
 		} `json:"pending"`
 		Status struct {
 			RemoteOpen map[string]struct {
@@ -1640,8 +1641,13 @@ func TestStateOrigins(t *testing.T) {
 		t.Errorf("origins = %+v", s.Origins)
 	}
 	got := map[string]string{}
+	paths := map[string]string{}
 	for _, p := range s.Pending {
 		got[p.Project] = p.Origin
+		paths[p.Project] = p.Path
+	}
+	if paths["/home/u/proj"] != "" || paths["remote:mac:/Users/x/proj"] != "/Users/x/proj" {
+		t.Errorf("row paths = %v", paths)
 	}
 	if got["/home/u/proj"] != "" || got["remote:mac:/Users/x/proj"] != "mac" || len(got) != 2 {
 		t.Errorf("row origins = %v", got)
@@ -1709,5 +1715,21 @@ func TestSummaryNamesRemoteOrigin(t *testing.T) {
 	b := e.begin(map[string]any{"approve": []string{p.ID}})
 	if len(b.Summary) != 1 || b.Summary[0].Origin != "Dev Mac" {
 		t.Fatalf("summary = %+v", b.Summary)
+	}
+}
+
+// A row from a remote that is no longer configured is still listed, with its
+// origin, so the page can show it rather than hide a ticked row.
+func TestStateRowOfUnconfiguredRemote(t *testing.T) {
+	e := newEnvWith(t, withRemotes)
+	rp := refPending("remote:gone:/p/x", ref(itemID, "username"), "remote")
+	rp.Origin = "gone"
+	e.addPending(rp)
+	var s struct {
+		Pending []struct{ Project, Origin, Path string } `json:"pending"`
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &s)
+	if len(s.Pending) != 1 || s.Pending[0].Origin != "gone" || s.Pending[0].Path != "/p/x" {
+		t.Fatalf("pending = %+v", s.Pending)
 	}
 }

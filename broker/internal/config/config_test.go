@@ -290,6 +290,16 @@ func TestRemoteParse(t *testing.T) {
 	}
 }
 
+func TestRemoteLabelTrimmed(t *testing.T) {
+	cfg, _, err := Load(write(t, "opgate.toml", "[remote.a]\nuid=981\nlabel=\"  Mac  \"\n"), write(t, "items.toml", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Remotes[0].Label != "Mac" {
+		t.Errorf("label = %q", cfg.Remotes[0].Label)
+	}
+}
+
 func TestRemoteRejects(t *testing.T) {
 	cases := []struct{ name, body, wantIn string }{
 		{"bad name", "[remote.Mac_1]\nuid=981\nlabel=\"M\"", "name"},

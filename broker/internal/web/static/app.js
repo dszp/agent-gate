@@ -127,10 +127,32 @@ const ORIGIN_KEY = 'opgate-origin';
 let activeOrigin = '';
 try { activeOrigin = localStorage.getItem(ORIGIN_KEY) || ''; } catch { /* not remembered */ }
 const origins = () => (S && S.origins) || [];
+const configured = (name) => origins().some((o) => o.name === name);
 const originLabel = (name) => (origins().find((o) => o.name === name) || { label: name }).label;
-const rowsOf = (name) => (S ? S.pending.filter((p) => (p.origin || '') === name) : []);
+// A row whose remote is no longer configured shows on This host, so no row
+// is ever hidden; its origin line says so.
+const tabOf = (p) => (p.origin && configured(p.origin) ? p.origin : '');
+const rowsOf = (name) => (S ? S.pending.filter((p) => tabOf(p) === name) : []);
+const originLine = (p) => (configured(p.origin) ? `from ${originLabel(p.origin)} (remote)` : `from ${p.origin} (remote, not configured)`);
+// The bar acts on what the active tab shows and nothing else: ticks on other
+// tabs are kept but inert until their tab is active.
+const activeRows = () => rowsOf(activeOrigin).filter((p) => !p.truncated);
+const activeTicked = () => activeRows().filter((p) => sel.approve.has(p.id));
+function otherTicks() {
+  const own = new Set(activeRows().map((p) => p.id));
+  let n = approvable().filter((p) => sel.approve.has(p.id) && !own.has(p.id)).length;
+  const on = (o) => o && o.on;
+  if (activeOrigin) {
+    n += [sel.arm, sel.open[''], ...Object.values(sel.items), ...Object.values(sel.presets)].filter(on).length;
+  } else {
+    n += Object.keys(sel.open).filter((k) => k !== '' && on(sel.open[k])).length;
+  }
+  if (activeOrigin) n += Object.keys(sel.open).filter((k) => k !== '' && k !== activeOrigin && on(sel.open[k])).length;
+  return n;
+}
 const openSel = (name) => (sel.open[name] ||= { on: false, dur: null, sets: ['shared', 'project'] });
 function chooseOrigin(name) {
+  if (passkeyOperations) return; // the prompt is for the selection shown
   activeOrigin = name;
   try { localStorage.setItem(ORIGIN_KEY, name); } catch { /* not remembered */ }
   render();
@@ -199,6 +221,7 @@ function chipRow(chips, cur, onPick) {
 function render() {
   $('enroll').hidden = !S.enroll;
   if (activeOrigin && !origins().some((o) => o.name === activeOrigin)) activeOrigin = ''; // the remote was removed
+  for (const name of Object.keys(sel.open)) if (name && !configured(name)) delete sel.open[name];
   renderTabs();
   renderStatus();
   renderPending();
@@ -211,14 +234,18 @@ function render() {
 
 function renderTabs() {
   const nav = $('tabs');
+  const hadFocus = nav.contains(document.activeElement);
+  const panel = $('origin-panel');
   nav.replaceChildren();
   nav.hidden = !origins().length;
-  if (nav.hidden) return;
+  if (nav.hidden) { panel.removeAttribute('role'); panel.removeAttribute('aria-labelledby'); return; }
+  panel.setAttribute('role', 'tabpanel');
+  panel.setAttribute('aria-labelledby', 'tab-' + (activeOrigin || 'this-host'));
   const tabs = [{ name: '', label: 'This host' }, ...origins()];
   const buttons = tabs.map((o) => {
     const n = rowsOf(o.name).length;
     const b = el('button', {
-      type: 'button', role: 'tab', class: 'tab' + (n ? ' has-pending' : ''),
+      type: 'button', role: 'tab', id: 'tab-' + (o.name || 'this-host'), 'aria-controls': 'origin-panel', class: 'tab' + (n ? ' has-pending' : ''),
       'aria-selected': String(o.name === activeOrigin), tabindex: o.name === activeOrigin ? '0' : '-1',
       onclick: () => chooseOrigin(o.name),
     }, o.label + (n ? ` (${n})` : ''));
@@ -230,10 +257,10 @@ function renderTabs() {
     const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
     if (!d) return;
     e.preventDefault();
-    chooseOrigin(tabs[(i + d + tabs.length) % tabs.length].name);
-    $('tabs').querySelector('[aria-selected=true]').focus();
+    chooseOrigin(tabs[(i + d + tabs.length) % tabs.length].name); // render() keeps the focus on the active tab
   };
   nav.append(...buttons);
+  if (hadFocus) buttons.find((b) => b.getAttribute('aria-selected') === 'true').focus();
 }
 
 function section(id) {
@@ -268,7 +295,7 @@ function renderStatus() {
   if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
 }
 
-const rowName = (p) => p.title || p.project || 'an unnamed request';
+const rowName = (p) => (p.title || p.path || p.project || 'an unnamed request') + (p.origin ? ` (${originLabel(p.origin)})` : '');
 
 function renderPending() {
   const b = section('pending');
@@ -300,7 +327,7 @@ function renderPending() {
   for (const [project, rows] of byProject) {
     if (rows.length < 2) continue;
     controls.append(el('button', { type: 'button', class: 'danger', onclick: () => deny(rows) },
-      `Deny all ${rows.length} from `, field('span', null, project)));
+      `Deny all ${rows.length} from `, field('span', null, rows[0].path || project), rows[0].origin ? ` (${originLabel(rows[0].origin)})` : ''));
   }
   if (controls.childElementCount) b.append(controls);
   for (const p of mine) {
@@ -319,8 +346,8 @@ function renderPending() {
     b.append(el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
       el('label', { class: 'pick' }, box,
         el('div', { class: 'grow' },
-          el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, field('span', null, p.title || p.project)),
-          p.origin && el('div', { class: 'meta origin' }, `from ${originLabel(p.origin)} (remote)`),
+          el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, field('span', null, p.title || p.path || p.project)),
+          p.origin && el('div', { class: 'meta origin' }, originLine(p)),
           field('div', 'display', p.display),
           field('code', 'ref', p.ref),
           facts(p.facts),
@@ -455,15 +482,16 @@ function renderPasskeys() {
 // --- selection to request ---
 function selection() {
   const out = {};
-  if (sel.approve.size) out.approve = [...sel.approve].sort();
-  if (sel.arm.on) out.arm = sel.arm.dur;
-  const remoteOpen = {};
-  for (const [name, o] of Object.entries(sel.open)) {
-    if (!o.on) continue;
-    if (name === '') out.open = { duration: o.dur, sets: o.sets };
-    else remoteOpen[name] = { duration: o.dur, sets: o.sets };
+  const ids = activeTicked().map((p) => p.id);
+  if (ids.length) out.approve = ids.sort();
+  const o = sel.open[activeOrigin];
+  if (activeOrigin) {
+    // A remote tab holds only that machine's open window.
+    if (o?.on) out.remote_open = { [activeOrigin]: { duration: o.dur, sets: o.sets } };
+    return out;
   }
-  if (Object.keys(remoteOpen).length) out.remote_open = remoteOpen;
+  if (sel.arm.on) out.arm = sel.arm.dur;
+  if (o?.on) out.open = { duration: o.dur, sets: o.sets };
   const items = {};
   for (const [n, v] of Object.entries(sel.items)) if (v.on) items[n] = v.dur;
   if (Object.keys(items).length) out.items = items;
@@ -477,9 +505,11 @@ function selectionKey() {
   try { return JSON.stringify(selection()); } catch (e) { return 'error: ' + e.message; }
 }
 
+// clearUnlocks clears the active tab's unlock selections, the ones that were sent.
 function clearUnlocks() {
+  if (activeOrigin) { if (sel.open[activeOrigin]) sel.open[activeOrigin].on = false; return; }
   sel.arm.on = false;
-  for (const o of Object.values(sel.open)) o.on = false;
+  if (sel.open['']) sel.open[''].on = false;
   for (const v of Object.values(sel.items)) v.on = false;
   for (const v of Object.values(sel.presets)) v.on = false;
 }
@@ -582,7 +612,7 @@ function noteShown(lines, isAction) {
   // Displayed fields only: a re-request bumping count or time must not hold
   // Approve off indefinitely.
   const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts]);
-  const rows = new Map(approvable().filter((p) => sel.approve.has(p.id)).map((p) => [p.id, rowKey(p)]));
+  const rows = new Map(activeTicked().map((p) => [p.id, rowKey(p)]));
   const keys = lines.map(lineKey);
   const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
   const added = addedKeys(shownLineKeys, keys);
@@ -730,7 +760,7 @@ function renderBar() {
   const bar = $('bar');
   if (historyView || !S) { bar.hidden = true; return; }
   const shown = shownApproval();
-  const ticked = approvable().filter((p) => sel.approve.has(p.id)).length;
+  const ticked = activeTicked().length;
   const selected = selectionKey() !== '{}';
   bar.hidden = !barAction && !selected;
   if (bar.hidden) { barShownKey = ''; shownLineKeys = []; shownRows = new Map(); forgetSelection(); return; }
@@ -765,6 +795,9 @@ function renderBar() {
   denyBtn.hidden = !!barAction || ticked === 0;
   denyBtn.textContent = `Deny selected (${ticked})`;
   $('bar-cancel').hidden = !barAction;
+  const other = barAction ? 0 : otherTicks();
+  $('bar-other').hidden = !other;
+  $('bar-other').textContent = `${other} ticked on other tabs`;
 }
 
 function passkeyOptions(b) {
@@ -804,7 +837,7 @@ async function finishApproval(get, okText, fromSelection) {
     if (fromSelection) {
       // Everything ticked was in the approval; new requests are ticked again
       // when the refresh lists them, as a new selection.
-      sel.approve.clear();
+      for (const p of activeTicked()) sel.approve.delete(p.id); // other tabs' ticks were not in it
       clearUnlocks();
       forgetSelection();
     }
@@ -821,7 +854,7 @@ async function finishApproval(get, okText, fromSelection) {
 
 $('approve').addEventListener('click', approveNow);
 $('bar-cancel').addEventListener('click', () => { barAction = null; resumeWait(); renderBar(); });
-$('bar-deny').addEventListener('click', () => deny(approvable().filter((p) => sel.approve.has(p.id))));
+$('bar-deny').addEventListener('click', () => deny(activeTicked()));
 
 const typingFocus = () => document.activeElement?.matches('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable=true]');
 const controlFocus = () => document.activeElement?.matches('button, a[href], summary');
@@ -1091,7 +1124,7 @@ function closeStaleNotes(pending) {
 function showNotification(p) {
   try {
     const n = new Notification(show('opgate: ' + rowName(p)), {
-      body: show([p.origin ? `from ${originLabel(p.origin)} (remote)` : '', p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
+      body: show([p.origin ? originLine(p) : '', p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
       tag: p.id,
       requireInteraction: true,
     });

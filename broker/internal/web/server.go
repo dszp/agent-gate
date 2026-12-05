@@ -704,6 +704,16 @@ func refText(project, ref, display string) (refFields, string) {
 	}
 }
 
+// remotePath is a project key without its remote:<name>: prefix, "" for a
+// key that is not a remote one.
+func remotePath(project string) string {
+	if config.RemoteOfProject(project) == "" {
+		return ""
+	}
+	_, rest, _ := strings.Cut(strings.TrimPrefix(project, "remote:"), ":")
+	return rest
+}
+
 // originLabel is the label of a configured remote machine, or its name when
 // it is no longer configured; "" stays "" (this host).
 func (s *server) originLabel(name string) string {
@@ -798,8 +808,11 @@ type pendingView struct {
 	Selected   bool   `json:"selected"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Unverified bool   `json:"unverified,omitempty"`
-	// Origin names the remote machine that asked ("" for this host).
+	// Origin names the remote machine that asked ("" for this host). Path is
+	// the project without its remote:<name>: prefix, for remote rows only; the
+	// raw key stays in Project, as signed.
 	Origin string `json:"origin,omitempty"`
+	Path   string `json:"path,omitempty"`
 	// Facts are the broker's labelled description of an action, such as a
 	// git tag to sign. Each renders on its own, apart from the reason.
 	Facts []factView `json:"facts,omitempty"`
@@ -1055,7 +1068,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
-			Origin: p.Origin,
+			Origin: p.Origin, Path: remotePath(fields.Project),
 		})
 	}
 
@@ -1088,8 +1101,8 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		refs := byProject[p]
 		sort.Slice(refs, func(i, j int) bool { return refs[i].Ref < refs[j].Ref })
 		origin, path := "", p
-		if name, rest, ok := strings.Cut(strings.TrimPrefix(p, "remote:"), ":"); ok && strings.HasPrefix(p, "remote:") {
-			origin, path = name, rest
+		if name := config.RemoteOfProject(p); name != "" {
+			origin, path = name, remotePath(p)
 		}
 		v.Approved = append(v.Approved, projectView{visible(p), origin, visible(path), refs})
 	}

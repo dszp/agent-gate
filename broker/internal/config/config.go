@@ -340,6 +340,7 @@ func loadRemotes(raw map[string]rawRemote) ([]Remote, error) {
 			return nil, fmt.Errorf("remote %q: uid %d already belongs to %q", name, *rr.UID, other)
 		}
 		uids[*rr.UID] = name
+		rr.Label = strings.TrimSpace(rr.Label)
 		if rr.Label == "" || utf8.RuneCountInString(rr.Label) > remoteLabelMax {
 			return nil, fmt.Errorf("remote %q: label is required and at most %d characters", name, remoteLabelMax)
 		}

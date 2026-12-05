@@ -37,9 +37,11 @@
     <button type="button" id="enroll-go" class="primary">Register passkey</button>
   </section>
   <nav id="tabs" class="tabs" role="tablist" aria-label="Machine" hidden></nav>
+  <div id="origin-panel">
   <section id="status"><h2>Status</h2><div class="body"></div></section>
   <section id="pending"><h2>Pending</h2><div class="body"></div></section>
   <section id="unlock"><h2>Unlock</h2><div class="body"></div></section>
+  </div>
   <section id="approved"><h2>Approved refs</h2><div class="body"></div></section>
   <section id="activity">
     <details id="activity-details">
@@ -62,6 +64,7 @@
       <summary id="bar-count"></summary>
       <div id="bar-list"></div>
     </details>
+    <p id="bar-other" class="hint" hidden></p>
     <p id="bar-msg" class="hint" role="status" hidden></p>
     <div class="row">
       <button type="button" id="bar-deny" class="danger">Deny selected</button>
