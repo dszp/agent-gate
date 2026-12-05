@@ -746,6 +746,8 @@ func TestProjectListedRemote(t *testing.T) {
 		{"remote:m:/a", "remote:m:/b", false},
 		{"/a", "/a", true},
 		{"/a", "remote:m:/a", false},
+		{"remote:m:/a:*", "remote:m:/a:x", false},
+		{"remote:m:/a:*", "remote:m:/a:*", true},
 	} {
 		if got := projectListed(config.Item{Projects: []string{c.entry}}, c.root); got != c.want {
 			t.Errorf("projectListed(%q, %q) = %v, want %v", c.entry, c.root, got, c.want)

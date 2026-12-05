@@ -69,6 +69,7 @@ type broker struct {
 	cfg                *config.Config
 	items              *config.Items
 	remotes            map[int]config.Remote // by UID, guarded by mu
+	userNames          map[int]string        // UID -> system user name, guarded by mu; cleared on reload
 	store              *store.Store
 	seal               *seal.Store
 	grants             *grants.State
@@ -636,6 +637,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	b.clearOnce()
 	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
+	b.userNames = nil
 	// Open streams were admitted by the old page; pages reconnect and are
 	// checked against the new allowed_nodes.
 	b.events.Reset()

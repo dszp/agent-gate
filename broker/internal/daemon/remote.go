@@ -96,3 +96,31 @@ func projectKey(caller audit.Caller, label string) (string, error) {
 	}
 	return label, nil
 }
+
+// unmappedRemote reports whether uid belongs to an opgate-r-* relay user that
+// opgate.toml no longer maps. Socket access is by group, not by an allowlist,
+// so deleting a [remote.*] entry would otherwise turn that machine into a
+// local caller. It fails closed: a lookup error counts as unmapped. The
+// daemon's own UID is exempt. The caller must not hold b.mu.
+func (b *broker) unmappedRemote(uid int) bool {
+	if uid == daemonUID() {
+		return false
+	}
+	b.mu.Lock()
+	name, ok := b.userNames[uid]
+	b.mu.Unlock()
+	if !ok {
+		u, err := lookupUser(strconv.Itoa(uid))
+		if err != nil {
+			return true
+		}
+		name = u.Username
+		b.mu.Lock()
+		if b.userNames == nil {
+			b.userNames = map[int]string{}
+		}
+		b.userNames[uid] = name
+		b.mu.Unlock()
+	}
+	return strings.HasPrefix(name, remoteUserPrefix)
+}

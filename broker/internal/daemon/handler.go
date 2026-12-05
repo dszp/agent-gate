@@ -179,14 +179,22 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	defer b.crashOnPanic()
 	// Before anything logs or queues: every audit event carries caller.
 	b.mu.Lock()
-	if r, ok := b.remoteFor(caller.UID); ok {
+	r, mapped := b.remoteFor(caller.UID)
+	if mapped {
 		caller.Remote = r.Name
 	}
 	b.mu.Unlock()
 	var p *manifest.Project
 	var res rpc.Resp
+	if !mapped && b.unmappedRemote(caller.UID) {
+		// Refused below, after the audit defer is in place.
+		res = failure("unsupported", "remote machine not configured")
+	}
 	switch req.Op {
 	case "read", "inject", "run", "check", "vault-pass":
+		if res.Word != "" {
+			break
+		}
 		p, res = b.loadManifest(ctx, mf, req.ProjectLabel, caller)
 	}
 	project := ""

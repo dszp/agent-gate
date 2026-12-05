@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -662,6 +663,9 @@ func TestLockFloodKeepsDecisions(t *testing.T) {
 	f.b.audit, f.b.writeAudit = small, small.Write
 	f.b.mu.Unlock()
 	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	old := lookupUser
+	lookupUser = func(uid string) (*user.User, error) { return &user.User{Uid: uid, Username: "example"}, nil }
+	t.Cleanup(func() { lookupUser = old })
 	caller := audit.Caller{UID: 4242}
 	for range 500 {
 		if r, _ := f.b.Handle(context.Background(), caller, rpc.Req{Op: "lock", Args: []string{"arm"}}, nil); !r.OK {

@@ -2,14 +2,17 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/user"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
 func TestValidateRemoteUsers(t *testing.T) {
@@ -142,5 +145,95 @@ func TestRemoteCallerAuditNamesRemote(t *testing.T) {
 	}
 	if len(got) == 0 {
 		t.Error("no audit events seen")
+	}
+}
+
+// Revoking a machine by deleting its [remote.*] entry must not turn its
+// relay user into a local caller.
+func TestRevokedRemoteIsRefused(t *testing.T) {
+	f := remoteFixture(t)
+	cfg, err := os.ReadFile(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, f.cfg, string(cfg[:strings.Index(string(cfg), "\n[remote.mac-dev]")]), 0600)
+	if err := f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := f.handleRead(testRef, "")
+	wantWord(t, res, "unsupported")
+	if res.Detail != "remote machine not configured" {
+		t.Errorf("detail = %q", res.Detail)
+	}
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Errorf("%d pending rows added", n)
+	}
+	// Ops without a manifest are refused too.
+	if r, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{Op: "status"}, nil); r.Word != "unsupported" {
+		t.Errorf("status word = %q", r.Word)
+	}
+}
+
+func TestUnmappedRemoteLookupFailsClosed(t *testing.T) {
+	f := newFixture(t)
+	daemonUID = func() int { return os.Getuid() + 1 }
+	t.Cleanup(func() { daemonUID = os.Getuid })
+	lookupUser = func(string) (*user.User, error) { return nil, errors.New("no such user") }
+	t.Cleanup(func() { lookupUser = user.LookupId })
+	res, _ := f.handleRead(testRef, "")
+	wantWord(t, res, "unsupported")
+}
+
+// An item listing only "*" is local-only: a remote caller is refused even
+// while the item is unlocked, where a local caller is served.
+func TestWildcardItemRefusesRemoteCaller(t *testing.T) {
+	read := func(f *fixture) rpc.Resp {
+		f.addUnlockItems()
+		f.approve(f.key(), map[string]any{"items": map[string]string{"vault": "1h"}, "arm": "1h"}, nil)
+		if f.remaining("vault") == 0 {
+			t.Fatal("vault not unlocked")
+		}
+		// Approve the ref under both keys so only the "*" listing decides.
+		for _, project := range []string{"/example", "remote:mac-dev:/example"} {
+			if err := f.b.store.Approve(store.Approval{Project: project, Ref: onceRef, Account: "example"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, _ := f.handleRead(onceRef, "example")
+		return res
+	}
+	if res := read(newFixture(t)); !res.OK {
+		t.Fatalf("control: local caller not served: %+v", res)
+	}
+	res := read(remoteFixture(t))
+	if res.OK || len(res.Out) != 0 {
+		t.Fatalf("remote caller served by a \"*\" item: %+v", res)
+	}
+}
+
+// A local approval for /example says nothing about a remote's /example.
+func TestLocalApprovalDoesNotServeRemote(t *testing.T) {
+	f := remoteFixture(t)
+	if err := f.b.store.Approve(store.Approval{Project: "/example", Account: "example", Ref: testRef}); err != nil {
+		t.Fatal(err)
+	}
+	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
+	res, _ := f.handleRead(testRef, "")
+	wantWord(t, res, "not_approved")
+	rows := f.b.store.Pending()
+	if len(rows) != 1 || rows[0].Project != "remote:mac-dev:/example" {
+		t.Fatalf("pending rows = %+v", rows)
+	}
+}
+
+func TestReloadRefusesItemNamingUndefinedRemote(t *testing.T) {
+	f := newFixture(t)
+	putFile(t, f.items, "[item.vault]\nkind = \"op-ref\"\nref = \""+onceRef+"\"\nprojects = [\"remote:ghost:*\"]\ndefault = \"1h\"\nmax = \"2h\"\n", 0600)
+	err := f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "ghost") {
+		t.Fatalf("reload err = %v", err)
+	}
+	if _, ok := f.b.items.Items["vault"]; ok {
+		t.Error("refused items file was applied")
 	}
 }

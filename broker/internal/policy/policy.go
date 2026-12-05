@@ -375,7 +375,7 @@ func projectListed(item config.Item, root string) bool {
 			if strings.HasPrefix(root, "/") {
 				return true
 			}
-		case strings.HasPrefix(p, "remote:") && strings.HasSuffix(p, ":*"):
+		case isRemoteWildcard(p):
 			if strings.HasPrefix(root, strings.TrimSuffix(p, "*")) {
 				return true
 			}
@@ -426,4 +426,15 @@ func resolve(v Vaults, ref manifest.Ref, account string) (resolved, *Decision) {
 		vaultID: vaultID, tok: tok,
 		key: ref.String(), denyKey: vaultID + "/" + ref.Item,
 	}, nil
+}
+
+// isRemoteWildcard matches remote:<name>:* exactly, as config validation does;
+// a path that merely ends in ":*" is not a wildcard.
+func isRemoteWildcard(p string) bool {
+	after, ok := strings.CutPrefix(p, "remote:")
+	if !ok {
+		return false
+	}
+	name, rest, ok := strings.Cut(after, ":")
+	return ok && name != "" && rest == "*"
 }
