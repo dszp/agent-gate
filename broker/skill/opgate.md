@@ -15,7 +15,7 @@ When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environ
 
 If `OPGATE_REMOTE` is set in your environment, you are on a remote machine, such as a Mac, and `opgate` reaches the owner's opgate over SSH. The commands, reasons, failure words and waiting rules on this page are the same. Your projects are separate from the host's: the owner approves refs for this machine's project paths on the same page, which labels them with this machine's name.
 
-- `vault-pass` and SSH groups don't work here. They return `unsupported` with "not available to remote callers". Don't work around it; tell the owner.
+- `vault-pass` doesn't work here. It returns `unsupported` with "not available to remote callers". SSH groups don't work here either: `ssh` reports no agent, because the group's socket is on the host. Don't work around either; tell the owner. `opgate request-unlock <group>` still works, but it unlocks the group on the host, not here.
 - Open access is per machine. If a command says `locked` and needs open access, ask the owner to open it for this machine, not for the host. `opgate status` shows this machine's window.
 - `opgate lock all` and `opgate lock arm` also lock the host's grants. Lock only when the owner asks.
 - If the SSH connection fails, `opgate` exits `unavailable`. Tell the owner; don't loop.

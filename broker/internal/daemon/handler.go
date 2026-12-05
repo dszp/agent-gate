@@ -186,9 +186,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	b.mu.Unlock()
 	var p *manifest.Project
 	var res rpc.Resp
-	if !mapped && b.unmappedRemote(caller.UID) {
-		// Refused below, after the audit defer is in place.
-		res = failure("unsupported", "remote machine not configured")
+	if !mapped {
+		if why := b.unmappedRemote(caller.UID); why != "" {
+			// Refused below, after the audit defer is in place.
+			res = failure("unsupported", why)
+		}
 	}
 	if mapped && req.Op == "vault-pass" {
 		// The vault password unlocks a whole ansible vault; a remote client

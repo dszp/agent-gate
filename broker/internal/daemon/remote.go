@@ -119,14 +119,16 @@ func projectKey(caller audit.Caller, label string) (string, error) {
 	return label, nil
 }
 
-// unmappedRemote reports whether uid belongs to an opgate-r-* relay user that
-// opgate.toml no longer maps. Socket access is by group, not by an allowlist,
-// so deleting a [remote.*] entry would otherwise turn that machine into a
-// local caller. It fails closed: a lookup error counts as unmapped. The
-// daemon's own UID is exempt. The caller must not hold b.mu.
-func (b *broker) unmappedRemote(uid int) bool {
+// unmappedRemote returns why uid is refused, or "" when it may proceed as a
+// local caller. An opgate-r-* relay user that opgate.toml no longer maps is
+// refused: socket access is by group, not by an allowlist, so deleting a
+// [remote.*] entry would otherwise turn that machine into a local caller. It
+// fails closed: a UID with no passwd entry is refused too, since it cannot be
+// shown not to be a relay user. The daemon's own UID is exempt. The caller
+// must not hold b.mu.
+func (b *broker) unmappedRemote(uid int) string {
 	if uid == daemonUID() {
-		return false
+		return ""
 	}
 	b.mu.Lock()
 	name, ok := b.userNames[uid]
@@ -134,7 +136,7 @@ func (b *broker) unmappedRemote(uid int) bool {
 	if !ok {
 		u, err := lookupUser(strconv.Itoa(uid))
 		if err != nil {
-			return true
+			return "caller account unknown"
 		}
 		name = u.Username
 		b.mu.Lock()
@@ -144,5 +146,37 @@ func (b *broker) unmappedRemote(uid int) bool {
 		b.userNames[uid] = name
 		b.mu.Unlock()
 	}
-	return strings.HasPrefix(name, remoteUserPrefix)
+	if strings.HasPrefix(name, remoteUserPrefix) {
+		return "remote machine not configured"
+	}
+	return ""
+}
+
+// withdrawRemoteRequests answers not_approved to every connection waiting on
+// a row whose origin is gone or changed, and removes those rows. Otherwise an
+// approval after the [remote.*] entry is removed would still serve the old
+// connection, and its rows would sit on the page with nothing to serve. An
+// origin that no configured remote names (a row left from an earlier config)
+// is withdrawn too. Needs b.mu.
+func (b *broker) withdrawRemoteRequests(remotes []config.Remote, changed map[string]bool) {
+	names := map[string]bool{}
+	for _, r := range remotes {
+		names[r.Name] = true
+	}
+	removed := false
+	for _, row := range b.store.Pending() {
+		if row.Origin == "" || (names[row.Origin] && !changed[row.Origin]) {
+			continue
+		}
+		b.answer(row.ID, "not_approved", false)
+		if err := b.store.RemovePending(row.ID); err != nil {
+			b.log(audit.Event{Type: "config-reload", Result: "error", Detail: "withdraw request " + row.ID + ": " + err.Error()})
+			continue
+		}
+		b.settle(row.ID, outcomeExpired)
+		removed = true
+	}
+	if removed {
+		b.scheduleDisplay(false)
+	}
 }

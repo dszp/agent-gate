@@ -186,6 +186,9 @@ func TestUnmappedRemoteLookupFailsClosed(t *testing.T) {
 	t.Cleanup(func() { lookupUser = user.LookupId })
 	res, _ := f.handleRead(testRef, "")
 	wantWord(t, res, "unsupported")
+	if res.Detail != "caller account unknown" {
+		t.Errorf("detail = %q, want caller account unknown", res.Detail)
+	}
 }
 
 // An item listing only "*" is local-only: a remote caller is refused even

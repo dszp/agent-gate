@@ -635,8 +635,12 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	// A remote window ends when the open tier changes, as this host's does,
 	// and when its [remote.*] entry is removed or changed, so a machine
 	// later configured under the same name does not inherit the window.
+	withdrawn := map[string]bool{}
 	for _, r := range b.cfg.Remotes {
-		if b.cfg.Tiers["open"] != cfg.Tiers["open"] || !slices.Contains(cfg.Remotes, r) {
+		if !slices.Contains(cfg.Remotes, r) {
+			withdrawn[r.Name] = true
+		}
+		if b.cfg.Tiers["open"] != cfg.Tiers["open"] || withdrawn[r.Name] {
 			b.grants.Lock(grants.OpenTier(r.Name))
 		}
 	}
@@ -646,6 +650,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	b.clearOnce()
 	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
 	b.userNames = nil
+	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are
 	// checked against the new allowed_nodes.
 	b.events.Reset()

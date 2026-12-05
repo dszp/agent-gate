@@ -142,7 +142,7 @@ What differs for a remote caller:
 - **Projects are namespaced.** A Mac project is `remote:<name>:<path>`. An approval for it serves no local project and no other machine. In an item's `projects` list, `"*"` means local projects only, `remote:<name>:*` means every project on that machine, and `remote:<name>:/<path>` names one.
 - **The page shows the origin.** With remote machines configured, the page has one tab per origin, "This host" first. Each tab holds that origin's pending requests and its open-access window, and the tab label counts what is pending. The approve and deny bar acts only on the active tab. A row whose machine is no longer configured shows on "This host" as `(remote, not configured)`.
 - **Open access is per origin.** The Unlock section opens a window for this host and one for each machine, each with its own sets and duration. `opgate status` on the Mac shows its own window.
-- **Some commands are refused.** `vault-pass` and SSH groups return `unsupported`, "not available to remote callers".
+- **Some things are not available.** `vault-pass` returns `unsupported`, "not available to remote callers". SSH groups can't be reached at all: their agent sockets are on this host, and the machine's key is `restrict`ed, so it can't forward one. `ssh` on the Mac reports that it has no agent. A remote `opgate request-unlock <group>` is allowed, and an approval unlocks the group for this host.
 
 [`broker/deploy/README.md`](../broker/deploy/README.md#10-add-a-remote-machine-optional) has the setup and the revocation steps. [Remote clients](security-model.md#remote-clients) covers the trust model.
 

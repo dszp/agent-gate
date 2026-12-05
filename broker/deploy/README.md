@@ -305,12 +305,18 @@ The page's Unlock section opens open access for this host and for each remote ma
 
 ### Revoke a remote machine
 
-1. Remove the machine's line from its `authorized_keys` file. Optionally remove its `[remote.<name>]` entry too; with the entry gone, opgate refuses the user even if the key still works.
+1. Remove the machine's line from its `authorized_keys` file. Optionally remove its `[remote.<name>]` entry too; with the entry gone, opgate refuses the user even if the key still works. When the reload removes or changes the entry, opgate withdraws that machine's pending requests and answers its waiting commands `not_approved`.
 2. If the Mac shares its SSH connection, kill the sessions that are still open:
 
    ```bash
    pkill -u opgate-r-mac-dev
    ```
+
+3. Revoke the machine's approved refs on the page, under Approved refs, where they are listed as "<label>: …". Approvals are keyed by `remote:<name>:<path>`, so they outlive the entry: a machine later added under the same name gets them. If you leave them, never reuse the name.
+
+### Upgrading: callers with no passwd entry
+
+opgate is built with CGO disabled, so it looks up a caller's UID in `/etc/passwd` only. A caller whose UID is not there is refused with `unsupported`, "caller account unknown", because opgate can't tell it is not an `opgate-r-*` relay user. This refuses callers in the `opgate-clients` group whose accounts come from LDAP, SSSD or systemd-homed, and containers running as a subordinate UID. Give such a caller a local `/etc/passwd` entry, or run it as a local user.
 
 ## Day-to-day changes
 

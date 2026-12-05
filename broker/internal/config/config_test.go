@@ -304,6 +304,7 @@ func TestRemoteRejects(t *testing.T) {
 	cases := []struct{ name, body, wantIn string }{
 		{"bad name", "[remote.Mac_1]\nuid=981\nlabel=\"M\"", "name"},
 		{"colon in name", "[remote.\"a:b\"]\nuid=981\nlabel=\"M\"", "name"},
+		{"reserved name", "[remote.this-host]\nuid=981\nlabel=\"M\"", "reserved"},
 		{"duplicate uid", "[remote.a]\nuid=981\nlabel=\"A\"\n[remote.b]\nuid=981\nlabel=\"B\"", "uid 981"},
 		{"missing uid", "[remote.a]\nlabel=\"A\"", "uid"},
 		{"missing label", "[remote.a]\nuid=981", "label"},

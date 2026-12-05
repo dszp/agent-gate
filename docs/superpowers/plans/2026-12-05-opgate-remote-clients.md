@@ -93,7 +93,7 @@
 - [ ] **Step 1: Failing tests:**
   - config: `TestRemoteParse` (two remotes, sorted); `TestRemoteRejects` (bad name `Mac_1`, duplicate UID, missing label, unknown key).
   - daemon:
-    - `TestValidateRemoteUsers` refuses UID 0, the daemon's own UID, and a user named `david` with a matching UID. It accepts `opgate-r-mac-dev`.
+    - `TestValidateRemoteUsers` refuses UID 0, the daemon's own UID, and a user named `alice` with a matching UID. It accepts `opgate-r-mac-dev`.
     - `TestRemoteProjectKey`: a remote caller with label `/Users/x/proj` gets `remote:mac-dev:/Users/x/proj`; label `proj` is refused.
     - `TestLocalRelativeLabelRefused`: an `rpc.Req` with `ProjectLabel: "proj"` from a local caller fails `bad_request`, and no pending row is added.
   - policy: `TestProjectListedRemote` covers the table `("*", "/a") true`, `("*", "remote:m:/a") false`, `("remote:m:*", "remote:m:/a") true`, `("remote:m:*", "remote:n:/a") false`, `("remote:m:/a", "remote:m:/a") true`.

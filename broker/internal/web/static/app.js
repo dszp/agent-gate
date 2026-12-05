@@ -241,6 +241,7 @@ function renderTabs() {
   if (nav.hidden) { panel.removeAttribute('role'); panel.removeAttribute('aria-labelledby'); return; }
   panel.setAttribute('role', 'tabpanel');
   panel.setAttribute('aria-labelledby', 'tab-' + (activeOrigin || 'this-host'));
+  // 'this-host' is a reserved remote name (config.reservedRemoteName), so tab ids cannot collide.
   const tabs = [{ name: '', label: 'This host' }, ...origins()];
   const buttons = tabs.map((o) => {
     const n = rowsOf(o.name).length;

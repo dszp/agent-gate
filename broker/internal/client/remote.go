@@ -195,6 +195,12 @@ func (s *session) callRemote(alias string, line []byte, mf *os.File) (rpc.Resp, 
 	// Stderr is an unlinked file, not a pipe: with *os.File Go starts no copy
 	// goroutine, so Wait cannot linger on a ProxyCommand child holding it.
 	// The file is private (O_EXCL, 0600) and holds only ssh's error text.
+	// It is not size-capped: a capping writer is not an *os.File, so Go would
+	// copy through a pipe and Wait would again hang on such a child (up to
+	// sshWaitDelay on every call), and Go cannot set RLIMIT_FSIZE on the
+	// child alone. Its size is bounded by the session instead: ssh is killed
+	// at deadlineFor(req.Wait), and the file is unlinked, so it is freed when
+	// this function closes it. Only maxSSHStderr bytes are ever read back.
 	var stderr *os.File
 	if f, err := os.CreateTemp("", "opgate-ssh-"); err == nil {
 		os.Remove(f.Name())

@@ -326,12 +326,19 @@ var RemoteName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 const remoteLabelMax = 64
 
+// reservedRemoteName is the page's tab id for this host (tab-this-host in
+// app.js); a remote by that name would share the id.
+const reservedRemoteName = "this-host"
+
 func loadRemotes(raw map[string]rawRemote) ([]Remote, error) {
 	var out []Remote
 	uids := map[int]string{}
 	for name, rr := range raw {
 		if !RemoteName.MatchString(name) {
 			return nil, fmt.Errorf("remote %q: name must be 1 to 32 characters of a-z, 0-9 and -", name)
+		}
+		if name == reservedRemoteName {
+			return nil, fmt.Errorf("remote %q: name is reserved for this host", name)
 		}
 		if rr.UID == nil || *rr.UID < 0 {
 			return nil, fmt.Errorf("remote %q: uid is required and must not be negative", name)
