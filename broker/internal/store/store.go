@@ -88,7 +88,17 @@ type Pending struct {
 	Account                                string         `json:",omitempty"`
 	DenyKey                                string         `json:",omitempty"`
 	VerifiedRef                            bool           `json:",omitempty"`
+	// Facts are broker-built, labelled values describing what an action
+	// does (a git tag's name, object, tagger and message), shown apart
+	// from the agent's Reason.
+	Facts []Fact `json:",omitempty"`
+	// Digest identifies the exact data an action acts on. Rows merge only
+	// when it matches, so two different payloads never share one row.
+	Digest string `json:",omitempty"`
 }
+
+// Fact is one labelled value on a pending row.
+type Fact struct{ Label, Value string }
 
 // AdminApproval retains an immutable payload and token digest until
 // redemption, cancellation or expiry. Decided rows are hidden from Pending.
@@ -108,6 +118,7 @@ const (
 )
 
 func copyPending(p Pending) Pending {
+	p.Facts = slices.Clone(p.Facts)
 	if p.Admin != nil {
 		copy := *p.Admin
 		copy.Payload = slices.Clone(copy.Payload)
@@ -576,7 +587,7 @@ func (s *Store) AdminRequests() []Pending {
 }
 
 func samePending(a, b Pending) bool {
-	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account {
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest {
 		return false
 	}
 	if a.Kind == KindAction || a.Kind == KindUnlock {
@@ -618,7 +629,7 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 			if err != nil {
 				return Pending{}, err
 			}
-			next[i].ID, next[i].Reason = id, p.Reason
+			next[i].ID, next[i].Reason, next[i].Facts = id, p.Reason, slices.Clone(p.Facts)
 		}
 		next[i].Count++
 		next[i].Sensitive = next[i].Sensitive || p.Sensitive
@@ -629,7 +640,7 @@ func (s *Store) AddPending(p Pending) (Pending, error) {
 		if !p.Last.Before(next[i].Last) {
 			next[i].Last = p.Last
 			if p.Kind != KindAction || next[i].Waiting == 0 {
-				next[i].Reason = p.Reason
+				next[i].Reason, next[i].Facts = p.Reason, slices.Clone(p.Facts)
 			}
 		}
 		next[i].Waiting += p.Waiting

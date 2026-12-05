@@ -49,11 +49,14 @@ func TestLoadExamples(t *testing.T) {
 	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Sets["sensitive"] != "example-sensitive-token" {
 		t.Errorf("Accounts = %+v", cfg.Accounts)
 	}
-	if len(items.Items) != 1 || len(items.Presets) != 0 {
+	if len(items.Items) != 2 || len(items.Presets) != 0 {
 		t.Fatalf("items=%d presets=%d", len(items.Items), len(items.Presets))
 	}
 	if it := items.Items["ssh-example"]; it.Mode != "window" || it.Default != 4*h || it.Max != 12*h {
 		t.Errorf("window item = %+v", it)
+	}
+	if it := items.Items["git-sign"]; it.Kind != "git-sign" || it.Mode != "per-use" || it.Storage != "sealed" {
+		t.Errorf("git-sign item = %+v", it)
 	}
 
 }
@@ -167,6 +170,13 @@ func TestItemValidation(t *testing.T) {
 		{"op-ref item name", "[item.f2]\nkind=\"op-ref\"\nlabel=\"F\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/Item/password\"\ndefault=\"1h\"\nmax=\"2h\"", "ID"},
 		{"op-ref unparseable", "[item.g]\nkind=\"op-ref\"\nlabel=\"G\"\nref=\"nonsense\"\ndefault=\"1h\"\nmax=\"2h\"", "ref"},
 		{"op-ref duplicate identity", "[item.h]\nkind=\"op-ref\"\nlabel=\"H\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/password\"\ndefault=\"1h\"\nmax=\"2h\"\n[item.i]\nkind=\"op-ref\"\nlabel=\"I\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/username\"\ndefault=\"1h\"\nmax=\"2h\"", "same vault and item"},
+		{"git-sign window", "[item.g]\nkind=\"git-sign\"\nstorage=\"sealed\"\nmode=\"window\"", "per-use"},
+		{"git-sign budget", "[item.g]\nkind=\"git-sign\"\nstorage=\"sealed\"\nmode=\"budget\"\nuses=2", "per-use"},
+		{"git-sign uses", "[item.g]\nkind=\"git-sign\"\nstorage=\"sealed\"\nuses=2", "uses"},
+		{"git-sign vault", "[item.g]\nkind=\"git-sign\"\nstorage=\"vault\"\nref=\"op://aaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbb/key\"", "sealed"},
+		{"git-sign no storage", "[item.g]\nkind=\"git-sign\"", "sealed"},
+		{"git-sign window times", "[item.g]\nkind=\"git-sign\"\nstorage=\"sealed\"\ndefault=\"1h\"\nmax=\"2h\"", "default or max"},
+		{"git-sign projects", "[item.g]\nkind=\"git-sign\"\nstorage=\"sealed\"\nprojects=[\"*\"]", "projects"},
 		{"preset missing item", "[preset.p]\nlabel=\"P\"\nitems=[\"ghost\"]", "ghost"},
 	}
 	for _, c := range cases {

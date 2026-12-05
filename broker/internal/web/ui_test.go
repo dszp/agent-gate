@@ -13,6 +13,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -42,18 +43,22 @@ func (e *env) adminRow(p approve.Payload) store.Pending {
 // Admin requests and ref-less agent actions are titled from their
 // operation; no "name not resolved" display and no reason for admin rows.
 func TestPendingTitlesFromOperation(t *testing.T) {
-	e := newEnv(t)
+	e := newEnvWith(t, func(d *Deps) {
+		d.Items.Items["tags"] = config.Item{Name: "tags", Kind: "git-sign", Storage: "sealed", Mode: "per-use"}
+	})
 	want := map[string]string{}
 	for p, title := range map[*approve.Payload]string{
-		{Action: "admin", Admin: "enroll-token example project"}:                                                                            "Enrol token · example / project",
-		{Action: "admin", Admin: "enroll-token example project", Via: approve.ViaDeploySSH}:                                                 "Enrol token · example / project · via deploy SSH",
-		{Action: "admin", Admin: "enroll-pushover"}:                                                                                         "Enrol Pushover token",
-		{Action: "admin", Admin: "ssh-import deploy"}:                                                                                       "Import SSH key · deploy",
-		{Action: "admin", Admin: "ssh-new deploy"}:                                                                                          "New SSH key · deploy",
-		{Action: "admin", Admin: "restart"}:                                                                                                 "Restart opgate",
-		{Action: "admin", Admin: "reload"}:                                                                                                  "Reload configuration",
-		{Action: "config", Config: &approve.ConfigChange{File: "opgate", NewSHA256: strings.Repeat("a", 64)}}:                               "Config change · opgate.toml",
-		{Action: "config", Config: &approve.ConfigChange{File: "items", NewSHA256: strings.Repeat("a", 64)}}:                                "Config change · items.toml",
+		{Action: "admin", Admin: "enroll-token example project"}:                                              "Enrol token · example / project",
+		{Action: "admin", Admin: "enroll-token example project", Via: approve.ViaDeploySSH}:                   "Enrol token · example / project · via deploy SSH",
+		{Action: "admin", Admin: "enroll-pushover"}:                                                           "Enrol Pushover token",
+		{Action: "admin", Admin: "ssh-import deploy"}:                                                         "Import SSH key · deploy",
+		{Action: "admin", Admin: "ssh-new deploy"}:                                                            "New SSH key · deploy",
+		{Action: "admin", Admin: "ssh-new tags"}:                                                              "New git signing key · tags",
+		{Action: "admin", Admin: "ssh-import tags"}:                                                           "Import git signing key · tags",
+		{Action: "admin", Admin: "restart"}:                                                                   "Restart opgate",
+		{Action: "admin", Admin: "reload"}:                                                                    "Reload configuration",
+		{Action: "config", Config: &approve.ConfigChange{File: "opgate", NewSHA256: strings.Repeat("a", 64)}}: "Config change · opgate.toml",
+		{Action: "config", Config: &approve.ConfigChange{File: "items", NewSHA256: strings.Repeat("a", 64)}}:  "Config change · items.toml",
 		{Action: "install", Install: &approve.Install{Commit: "0123456789abcdef0123456789abcdef01234567", SHA256: strings.Repeat("b", 64)}}: "Install · 0123456",
 	} {
 		want[e.adminRow(*p).ID] = title
@@ -226,4 +231,32 @@ func TestOwnerActionsHaveTheirOwnBeginBudget(t *testing.T) {
 	if b.TTL < 100 || b.TTL > 120 {
 		t.Fatalf("ttl %d", b.TTL)
 	}
+}
+
+// A git signature's facts reach the page as labelled values, apart from the
+// reason, with hidden characters marked.
+func TestPendingFactsShownApartFromReason(t *testing.T) {
+	e := newEnv(t)
+	row := e.addPending(store.Pending{Kind: store.KindAction, Action: "git-sign tags", Reason: "client claim", Sensitive: true,
+		Facts: []store.Fact{{Label: "Tag", Value: "v1.2.3"}, {Label: "Message", Value: "a‮b"}}})
+	var s struct {
+		Pending []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			Reason string `json:"reason"`
+			Facts  []struct{ Label, Value string }
+		}
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &s)
+	for _, p := range s.Pending {
+		if p.ID != row.ID {
+			continue
+		}
+		if p.Title != "Git tag signature · tags" || p.Reason != "client claim" || len(p.Facts) != 2 ||
+			p.Facts[0].Label != "Tag" || p.Facts[0].Value != "v1.2.3" || strings.Contains(p.Facts[1].Value, "‮") {
+			t.Fatalf("row %+v", p)
+		}
+		return
+	}
+	t.Fatal("row missing")
 }

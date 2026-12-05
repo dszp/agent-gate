@@ -783,6 +783,22 @@ type pendingView struct {
 	Selected   bool   `json:"selected"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Unverified bool   `json:"unverified,omitempty"`
+	// Facts are the broker's labelled description of an action, such as a
+	// git tag to sign. Each renders on its own, apart from the reason.
+	Facts []factView `json:"facts,omitempty"`
+}
+
+type factView struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+func factViews(fs []store.Fact) []factView {
+	var out []factView
+	for _, f := range fs {
+		out = append(out, factView{visible(f.Label), visible(f.Value)})
+	}
+	return out
 }
 
 type itemView struct {
@@ -988,10 +1004,10 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			display = accountDisplay(p.Account, displayName(p.Account, p.Ref, names))
 		}
 		fields, cut := refText(p.Project, p.Ref, display)
-		title, admin := pendingTitle(p)
+		title, admin := pendingTitle(p, s.d.Items)
 		v.Pending = append(v.Pending, pendingView{
 			refFields: fields, Title: title, Admin: admin,
-			ID: p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive,
+			ID: p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive, Facts: factViews(p.Facts),
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
@@ -1103,17 +1119,22 @@ func (s *server) activity(w http.ResponseWriter, r *http.Request) {
 }
 
 // pendingTitle names rows that have no project and ref to show: admin
-// requests from their signed payload, SSH signatures from the group.
-func pendingTitle(p store.Pending) (string, bool) {
+// requests from their signed payload, SSH and git signatures from the item.
+func pendingTitle(p store.Pending, items *config.Items) (string, bool) {
 	if p.Admin != nil {
 		var a approve.Payload
 		if err := json.Unmarshal(p.Admin.Payload, &a); err != nil {
 			return "Admin request", true
 		}
-		return visible(adminTitle(a)), true
+		return visible(adminTitle(a, items)), true
 	}
 	if group, ok := strings.CutPrefix(p.Action, "ssh-sign "); ok && p.Project == "" && p.Ref == "" {
 		return visible("SSH sign · " + group), false
+	}
+	if item, ok := strings.CutPrefix(p.Action, "git-sign "); ok && p.Project == "" && p.Ref == "" {
+		// The tag itself is in the row's facts, built by the broker from
+		// the data to be signed; the reason is only the client's claim.
+		return visible("Git tag signature · " + item), false
 	}
 	if name, ok := strings.CutPrefix(p.Action, "unlock "); ok && p.Kind == store.KindUnlock {
 		if name == "arm" {
@@ -1124,14 +1145,17 @@ func pendingTitle(p store.Pending) (string, bool) {
 	return "", false
 }
 
-func adminTitle(a approve.Payload) string {
+func adminTitle(a approve.Payload, items *config.Items) string {
 	if a.Via == approve.ViaDeploySSH {
-		return adminTitleOf(a) + " · via deploy SSH"
+		return adminTitleOf(a, items) + " · via deploy SSH"
 	}
-	return adminTitleOf(a)
+	return adminTitleOf(a, items)
 }
 
-func adminTitleOf(a approve.Payload) string {
+// adminTitleOf names an admin request. Key enrolment is titled by the kind of
+// the item it targets, since ssh-new and ssh-import serve both SSH groups and
+// git-sign items.
+func adminTitleOf(a approve.Payload, items *config.Items) string {
 	switch {
 	case a.Install != nil:
 		return "Install · " + a.Install.Commit[:min(7, len(a.Install.Commit))]
@@ -1145,10 +1169,15 @@ func adminTitleOf(a approve.Payload) string {
 		return "Enrol token · " + args[0] + " / " + args[1]
 	case op == "enroll-pushover":
 		return "Enrol Pushover token"
-	case op == "ssh-import" && len(args) == 1:
-		return "Import SSH key · " + args[0]
-	case op == "ssh-new" && len(args) == 1:
-		return "New SSH key · " + args[0]
+	case (op == "ssh-import" || op == "ssh-new") && len(args) == 1:
+		what := "SSH key"
+		if items != nil && items.Items[args[0]].Kind == "git-sign" {
+			what = "git signing key"
+		}
+		if op == "ssh-new" {
+			return "New " + what + " · " + args[0]
+		}
+		return "Import " + what + " · " + args[0]
 	case op == "enroll-code":
 		return "Enrolment code"
 	case op == "restart":
@@ -1219,6 +1248,7 @@ type line struct {
 	SPKI       string     `json:"spki,omitempty"`
 	Admin      *adminView `json:"admin,omitempty"`
 	Unverified bool       `json:"unverified,omitempty"`
+	Facts      []factView `json:"facts,omitempty"`
 }
 
 // adminView is a signed admin payload, field by field, every value passed
@@ -1657,6 +1687,9 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			if cut {
 				return nil, bad("cannot display operation")
 			}
+			// A one-time signature names what it signs here too, not only
+			// on the row: the owner confirms the tag, not just the item.
+			row.Facts = factViews(pe.Facts)
 		}
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {

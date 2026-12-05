@@ -8,6 +8,13 @@ default = "4h"
 max = "12h"
 storage = "sealed"
 
+# Git release tags signed through opgate. Every tag waits for its own approval on the page.
+# Create the key with: opgate-admin ssh-new git-sign
+[item.git-sign]
+kind = "git-sign"
+label = "Git release tags"
+storage = "sealed"
+
 # Vault-backed SSH groups use storage = "vault", a ref with vault and item IDs in the sensitive
 # set and public_key set to the corresponding OpenSSH public key.
 

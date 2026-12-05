@@ -8,13 +8,26 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/dszp/agent-gate/broker/internal/client"
 	"github.com/dszp/agent-gate/broker/internal/daemon"
 )
 
-func main() { os.Exit(run(os.Args[1:])) }
+func main() { os.Exit(run(argsFor(os.Args[0], os.Args[1:]))) }
+
+// gitSignName is the link name git can run directly as gpg.ssh.program: git
+// takes that setting as one program path, so a symlink named this way stands
+// for "opgate git-sign".
+const gitSignName = "opgate-git-sign"
+
+func argsFor(argv0 string, args []string) []string {
+	if filepath.Base(argv0) == gitSignName {
+		return append([]string{"git-sign"}, args...)
+	}
+	return args
+}
 
 func run(args []string) int {
 	if len(args) == 0 {

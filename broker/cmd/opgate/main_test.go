@@ -30,6 +30,15 @@ func TestRunExitCodes(t *testing.T) {
 	}
 }
 
+func TestGitSignLinkName(t *testing.T) {
+	if got := argsFor("/home/user/.local/bin/opgate-git-sign", []string{"-Y", "sign"}); !slices.Equal(got, []string{"git-sign", "-Y", "sign"}) {
+		t.Errorf("link name: %v", got)
+	}
+	if got := argsFor("/usr/local/bin/opgate", []string{"status"}); !slices.Equal(got, []string{"status"}) {
+		t.Errorf("plain name: %v", got)
+	}
+}
+
 func TestAdminCLIReadsFilesAndPreservesCodes(t *testing.T) {
 	dir := t.TempDir()
 	subject, diff, token := filepath.Join(dir, "subject"), filepath.Join(dir, "diff"), filepath.Join(dir, "token")

@@ -9,7 +9,7 @@
 #   opgate-admin restart | reload
 #   opgate-admin enroll-code | enroll-token <account> <set> | enroll-pushover
 #                                         (enroll-token also over --ssh, token on stdin)
-#   opgate-admin ssh-import <group> | ssh-new <group>        (owner as root on a terminal only)
+#   opgate-admin ssh-new|ssh-import <SSH group or git-sign item>   (owner as root on a terminal only)
 #
 # Once opgate runs, every verb except status needs a one-time approval on the
 # opgate page. Before it runs (bootstrap), the owner types "yes" on the terminal.
@@ -795,7 +795,7 @@ cmd_enroll_pushover() {
 
 cmd_ssh_import() {
     if [[ $# -ne 1 ]] || ! valid_name "$1"; then
-        deny "usage: ssh-import <group> (private key on stdin; no path argument)"
+        deny "usage: ssh-import <SSH group or git-sign item> (private key on stdin; no path argument)"
     fi
     local group="$1" pem pass=""
     need_terminal_owner
@@ -811,7 +811,7 @@ cmd_ssh_import() {
 }
 
 cmd_ssh_new() {
-    if [[ $# -ne 1 ]] || ! valid_name "$1"; then deny "usage: ssh-new <group>"; fi
+    if [[ $# -ne 1 ]] || ! valid_name "$1"; then deny "usage: ssh-new <SSH group or git-sign item>"; fi
     enrol_prepare ssh-new "$1"
     admin ssh-new "$1" "${ENROL_CREDENTIAL[@]}" </dev/null
 }

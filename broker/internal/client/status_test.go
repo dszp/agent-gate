@@ -29,12 +29,12 @@ func TestFormatStatusPlainLines(t *testing.T) {
 func TestFormatStatusListsLockedAndPerUseItems(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.Local)
 	st := grants.Status{Items: map[string]time.Time{"open-item": now.Add(time.Hour)}}
-	kinds := map[string]string{"open-item": "op-ref", "vault": "op-ref", "agents": "ssh-group", "prod": "ssh-group"}
-	modes := map[string]string{"open-item": "window", "vault": "budget", "agents": "window", "prod": "per-use"}
+	kinds := map[string]string{"open-item": "op-ref", "vault": "op-ref", "agents": "ssh-group", "prod": "ssh-group", "tags": "git-sign"}
+	modes := map[string]string{"open-item": "window", "vault": "budget", "agents": "window", "prod": "per-use", "tags": "per-use"}
 	want := "Daily arm: off\nOpen access: off\n" +
 		"Items: open-item until 13:00\nSSH groups: off\n" +
 		"Locked, request with opgate request-unlock <name>: agents (SSH group), vault\n" +
-		"Per-use, queued for approval on each use: prod (SSH group)\n"
+		"Per-use, queued for approval on each use: prod (SSH group), tags (git signing)\n"
 	if got := FormatStatus(st, kinds, modes, now); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}

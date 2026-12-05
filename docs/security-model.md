@@ -110,6 +110,16 @@ An agent can ask for the daily arm or an unlock with `opgate request-unlock arm`
 
 Approve and unlock only what you would let every agent on the host use for that time. For an item or SSH group you won't trust to every agent for a whole unlock, set its `mode` in `items.toml` to `per-use`, which needs an approval for every use, or to `budget` with a number of `uses`.
 
+### Git tag signatures
+
+A `git-sign` item signs annotated git tags with a key that stays in opgate. Each signature needs its own approval; there is no window in which a tag is signed without you. Any caller that can reach the socket may ask, because your approval of the specific tag is the gate, not the caller's project.
+
+An approval vouches for the tag you saw: its name, the full object ID it points to, the tagger's name and email, and the first non-empty line of the message, with a line count when there are more. The signature covers more than the page shows: the tagger's timestamp and the rest of the message. opgate reads the shown values from the bytes it signs and shows each on its own line, apart from the reason. It refuses tag names git would refuse, taggers that are not a plain `name <email> time zone` ident, and invalid UTF-8, so a value can't contain text posing as another line. Each different tag object gets its own request, so a second tag can't wait behind the first one's summary. A request is withdrawn as soon as no connection waits on it, and at restart, because only the connection that asked can receive the signature; the same now holds for per-use SSH signatures. Denying one tag denies the item's other pending tags and starts the cooldown for the whole item. An approval does not vouch for the contents of the tagged commit: check that the object ID is the commit you meant to release. The reason, by default the repository's `origin` URL with any credentials removed, is a claim the client makes.
+
+opgate accepts only data shaped like a git tag object: `object`, `type`, `tag` and `tagger` header lines, a blank line, then the message, with no signature already in it. It signs only in the `git` namespace, so a signature made for a tag can't be presented as one for a file, an email or an SSH login. Commits are refused. Signing them would mean an approval per commit, or a window in which any agent signs any commit as you; neither is acceptable for a key that GitHub shows as "Verified". A separate key and item for commits may come later.
+
+The SSH group sockets still refuse SSHSIG requests. An SSH agent signs whatever data it is handed. If a group socket signed SSHSIG, any agent with the socket could sign any data in any namespace with that group's key, and the page would show only "SSH sign". Git signing goes through its own request, where opgate reads and shows what it signs.
+
 ### What notifications reveal
 
 Notifications carry the names of what was asked for. A Pushover notification includes the project, the request and the reason the agent gave, and passes through Pushover's servers and the phone's push service. The page's own desktop notifications show the project and the request on the device's screen, and stay there until dismissed. Neither carries a secret value. The reason is text the agent wrote, so treat any instruction or link in it as untrusted, and approve only on the opgate page at the hostname you registered.

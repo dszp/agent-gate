@@ -313,6 +313,9 @@ func loadItems(path string, snapshot ...[]byte) (*Items, error) {
 		}
 		if it.Mode == "" {
 			it.Mode = "window"
+			if it.Kind == "git-sign" {
+				it.Mode = "per-use"
+			}
 		}
 		var err error
 		if it.Default, err = durOr("default", ri.Default, 0); err != nil {
@@ -367,6 +370,8 @@ func validateItem(it Item) error {
 		return fmt.Errorf("reserved item name")
 	}
 	switch it.Kind {
+	case "git-sign":
+		return validateGitSign(it)
 	case "ssh-group":
 		if !sshGroupName.MatchString(it.Name) {
 			return fmt.Errorf("invalid SSH group name")
@@ -396,7 +401,7 @@ func validateItem(it Item) error {
 			return fmt.Errorf("ref must name the vault and item by ID, not by name")
 		}
 	default:
-		return fmt.Errorf("unknown kind %q (want ssh-group or op-ref)", it.Kind)
+		return fmt.Errorf("unknown kind %q (want ssh-group, op-ref or git-sign)", it.Kind)
 	}
 	switch it.Mode {
 	case "window", "per-use":
@@ -415,6 +420,34 @@ func validateItem(it Item) error {
 	}
 	if it.Default > it.Max {
 		return fmt.Errorf("default %v exceeds max %v", it.Default, it.Max)
+	}
+	return nil
+}
+
+// validateGitSign checks a git-sign item. Its key is sealed locally like a
+// sealed SSH group's, and every signature is approved on its own: there is no
+// window or budget, so default, max and uses have nothing to set and are
+// refused rather than silently ignored. It has no projects list because the
+// owner's approval of each tag, not the caller's project, is the gate.
+func validateGitSign(it Item) error {
+	if !sshGroupName.MatchString(it.Name) {
+		return fmt.Errorf("invalid git-sign item name")
+	}
+	if it.Storage != "sealed" {
+		return fmt.Errorf("git-sign needs storage = \"sealed\"")
+	}
+	if it.Mode != "per-use" {
+		return fmt.Errorf("git-sign is always per-use; remove mode %q", it.Mode)
+	}
+	switch {
+	case it.Uses != 0:
+		return fmt.Errorf("git-sign takes no uses")
+	case it.Default != 0 || it.Max != 0:
+		return fmt.Errorf("git-sign takes no default or max: each signature is approved on its own")
+	case it.Ref != "" || it.PublicKey != "":
+		return fmt.Errorf("git-sign takes no ref or public_key: the key is sealed by opgate-admin ssh-new or ssh-import")
+	case len(it.Projects) != 0:
+		return fmt.Errorf("git-sign takes no projects: the owner approves each signature")
 	}
 	return nil
 }

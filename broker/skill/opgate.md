@@ -93,6 +93,10 @@ Connect through a group's socket: `ssh -o IdentityAgent=/run/opgate/ssh-<group>.
 - **Window group** (the default): while the owner has the group unlocked, every login is signed. While it is locked, the login fails at once and nothing reaches the owner. Request the unlock with `opgate request-unlock <group>`.
 - **Per-use group**: each login queues its own request on the opgate page and waits up to 5 minutes for the owner. You never request an unlock for it.
 
+### Git tags
+
+If the repository signs tags through opgate (`gpg.ssh.program` is `opgate-git-sign`), `git tag -s` and `git tag -a` send each tag to the owner for approval and block until they decide, up to 5 minutes. git shows you nothing while it waits. So before you run it, tell the owner in one line which tag needs approval, with the page address from `opgate status` on a line of its own. Don't run `git tag` again while it waits, and don't loop on a refusal: if the tag was denied or the wait ran out, the tag was not created, so ask the owner before you try again. When the command ends without an approval, its request is withdrawn from the page, and `opgate wait <id>` reports it `expired`. Denying one tag denies the item's other pending tags too. Only tags are signed; opgate refuses commits.
+
 ## Give a reason
 
 Set `OPGATE_REASON` on every request that reads a secret in a project or reads a sensitive item. Without it, opgate refuses with `no_reason`. The owner reads the reason before approving, so say what the secret is for in one line. The limit is 300 characters unless the owner configured another:
@@ -151,6 +155,7 @@ Some refusals queue a request on the opgate page; others queue nothing, and the 
 |---|---|---|
 | A project ref the owner has not approved yet | `not_approved: queued as request <id>` | Already queued. Give the owner the request's link. |
 | A per-use item or SSH group | Each use queues a request | Read with `--once`; an SSH login waits on its own. |
+| A signed git tag | Each tag queues a request | `git tag -s` waits on its own; tell the owner first, with the page address. |
 | The daily arm | `locked`; nothing is queued | `OPGATE_REASON="<why>" opgate request-unlock arm`, then give the owner the request's link. |
 | A window or budget item, or SSH group | `locked`; nothing is queued | `OPGATE_REASON="<why>" opgate request-unlock <name>`, then give the owner the request's link. |
 | Open access | `locked`; nothing is queued | Can't be requested. Ask the owner in chat, with the page address. |

@@ -42,6 +42,7 @@ An agent never gets a token or a key. Through the `opgate` command (or `1p` and 
 
 - one secret value, such as `op://<vault-id>/<item-id>/password`
 - one SSH signature, to log in to a host with a key that stays inside opgate
+- one signature on a git release tag, approved tag by tag
 - one allowed 1Password operation, such as listing or creating an item
 
 opgate answers only within what you have approved. You approve on a page that opgate serves on its own tailnet name, for example `https://opgate.example.ts.net`, and only to the devices you list. Each approval is one passkey assertion that covers exactly what the page showed you. Locking never needs a passkey, and restarting opgate locks everything.
@@ -68,6 +69,12 @@ Each 1Password account that opgate serves has up to three sets of vaults. Each s
 An item can also be limited to a number of uses, or need an approval for every use.
 
 Every unlock happens on the page, with your passkey. An agent that finds the daily arm, a sensitive item or an SSH group locked can ask you with `opgate request-unlock arm` or `opgate request-unlock <name>`: the request shows on the page, ticked like the others, and approving it unlocks for the default time, unless you pick another duration under Unlock or tick a preset that covers the item. Agents can't request open access; they ask you in chat and give you the page address. An agent that queued a request can run `opgate wait` in the background and resume as soon as you approve or deny it.
+
+### Signing git tags
+
+A `git-sign` item holds an SSH key that signs annotated git tags. git runs opgate as its signing program (`gpg.ssh.program`), so `git tag -s` sends the tag to opgate and waits. opgate checks that the data is a tag object, queues a request, and shows you the tag name, the full ID of the commit it points to, the tagger and the first line of the message. Each tag gets its own request and needs its own approval; nothing unlocks git signing for a while. When you approve, opgate signs that one tag and git writes it. If you deny it, or the wait passes 5 minutes, the tag isn't created.
+
+opgate signs only tags, and only in git's namespace. It refuses commits, so leave `commit.gpgsign` off. The setup is in the [README](../README.md#git-tag-signing).
 
 ### Projects
 
@@ -254,7 +261,7 @@ You set opgate up once per host, as root, from a login that does not come from y
 2. Install opgate, which creates the `opgate` user, its systemd units and the admin tools.
 3. Start opgate so it joins your tailnet, restrict the page to your approval devices, and register the first passkey.
 4. Enrol the service-account tokens. opgate keeps them in its sealed store, and each enrolment needs a page approval.
-5. Add sensitive items, SSH groups and presets.
+5. Add sensitive items, SSH groups, git-sign items and presets.
 6. Optionally, enrol a Pushover application for notifications.
 7. Turn on `require_prf`, so the sealed store opens only with a passkey.
 8. Connect your own account: log in again so you're in the `opgate-clients` group, and point SSH at any SSH groups you use.

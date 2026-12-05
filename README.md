@@ -109,7 +109,38 @@ The owner unlocks on the opgate page. Each unlock is one passkey approval that n
 
 An item can also be set to a number of uses (`budget`) or to need an approval for every use (`per-use`). Restarting opgate locks everything.
 
-Only some refusals reach the owner on their own. A project ref that isn't approved yet, and each use of a `per-use` item or SSH group, queue a request on the page. A locked window or budget item or SSH group answers `locked` and queues nothing, so the agent asks for it with `OPGATE_REASON="<why>" opgate request-unlock <name>`. That queues an unlock request, with a notification; the owner approves it on the page and chooses the duration, and the agent runs its command again. An agent can run `opgate wait <request-id>...` in the background to learn the decision as soon as it is made, instead of polling. `opgate request-unlock arm` asks for the daily arm the same way. Open access can't be requested; an agent asks for it in chat. `opgate status` lists which items and SSH groups are locked and which are per-use, and prints the page address. Every queued request prints its own link on the page, and a `locked` answer prints the page address, so the agent can pass on a link the owner can open with one tap.
+Only some refusals reach the owner on their own. A project ref that isn't approved yet, and each use of a `per-use` item or SSH group, queue a request on the page. A locked window or budget item or SSH group answers `locked` and queues nothing, so the agent asks for it with `OPGATE_REASON="<why>" opgate request-unlock <name>`. That queues an unlock request, with a notification; the owner approves it on the page and chooses the duration, and the agent runs its command again. An agent can run `opgate wait <request-id>...` in the background to learn the decision as soon as it is made, instead of polling. `opgate request-unlock arm` asks for the daily arm the same way. Open access can't be requested; an agent asks for it in chat. `opgate status` lists which items and SSH groups are locked and which are per-use (git-sign items always are), and prints the page address. Every queued request prints its own link on the page, and a `locked` answer prints the page address, so the agent can pass on a link the owner can open with one tap.
+
+#### Git tag signing
+
+A `git-sign` item holds an SSH key that signs annotated git tags, in the `git` namespace only. Every tag needs its own approval on the page: there is no window or budget. The page shows the tag name, the full ID of the object it points to, the tagger and the first line of the message, each on its own line and all read from the data being signed. Each different tag gets its own request. opgate refuses commits and any other data.
+
+Set it up once:
+
+1. Add the item to `items.toml`:
+
+   ```toml
+   [item.git-sign]
+   kind = "git-sign"
+   label = "Git release tags"
+   storage = "sealed"
+   ```
+
+2. As root on a terminal, create the key with `opgate-admin ssh-new git-sign` (or import one with `opgate-admin ssh-import git-sign`). It needs a page approval and prints the public key. Save that line.
+3. Link the client under the name git runs: `ln -s /usr/local/bin/opgate ~/.local/bin/opgate-git-sign`. Called by that name, `opgate` acts as `opgate git-sign`. git takes `gpg.ssh.program` as one path, so it can't pass the `git-sign` verb itself.
+4. Configure git (2.35 or later, for `key::`):
+
+   ```bash
+   git config --global gpg.format ssh
+   git config --global user.signingkey "key::<public key line>"
+   git config --global gpg.ssh.program opgate-git-sign
+   git config --global tag.gpgsign true
+   ```
+
+   Leave `commit.gpgsign` off: git sends commits to the same program, and opgate refuses them.
+5. Add the public key to GitHub as a **signing key**, and list it in a `gpg.ssh.allowedSignersFile` (`<email> namespaces="git" <public key line>`) so `git tag -v` can check it locally.
+
+`git tag -s` (or `git tag -a` with `tag.gpgsign`) then blocks until you approve the tag on the page, up to 5 minutes. git hides the signing program's output unless signing fails, so opgate prints the waiting line and page address on the terminal, when there is one; Pushover, if enrolled, links to the request. An item named other than `git-sign` is chosen with `OPGATE_GIT_SIGN_ITEM`. The reason on the page is `OPGATE_REASON`, or by default the repository's `origin` URL. Verification (`git tag -v`, `git log --show-signature`) runs `ssh-keygen` directly.
 
 #### Projects
 

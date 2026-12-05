@@ -160,6 +160,9 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
 	b.writeRoutes = b.names.Routes
+	if err := b.dropSignatureRows(); err != nil {
+		return nil, err
+	}
 	b.missing = map[string]time.Time{}
 	b.events = web.NewEvents()
 	st.SetOnChange(b.events.Notify)
@@ -608,7 +611,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		if next, ok := items.Items[name]; !ok || !reflect.DeepEqual(item, next) {
 			b.grants.Lock(grants.Item(name))
 			for _, p := range b.store.Pending() {
-				if p.Action == "ssh-sign "+name || (item.Ref != "" && sameItem(item.Ref, p.Ref)) {
+				if signsFor(p.Action, name) || (item.Ref != "" && sameItem(item.Ref, p.Ref)) {
 					b.answer(p.ID, "locked", false)
 				}
 			}

@@ -36,7 +36,7 @@ var decisionTypes = map[string]bool{
 	"admin-request": true, "admin-consume": true, "admin-operation": true,
 	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
 	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true, "seal": true,
-	"config-reload": true, "ssh-sign": true, "startup": true, "shutdown": true,
+	"config-reload": true, "ssh-sign": true, "git-sign": true, "startup": true, "shutdown": true,
 }
 
 // IsDecision reports whether e is copied to the decisions file.

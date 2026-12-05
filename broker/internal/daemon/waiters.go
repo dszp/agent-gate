@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
@@ -65,8 +66,52 @@ func (b *broker) releaseWaiter(id string, w *waiter) {
 		b.store.AdjustWaiting(id, -1)
 		break
 	}
+	b.dropUnheldSignature(id)
 	b.discardOnce(w.key)
 	b.lockIdle()
+}
+
+// dropUnheldSignature removes a one-time signature row once no connection
+// waits on it. A signature is delivered only to the connection that asked,
+// so such a row could never be used; kept, it would sit in the store and,
+// one row per git tag, fill the shared queue. The request reads as expired
+// to opgate wait. Needs b.mu.
+func (b *broker) dropUnheldSignature(id string) {
+	if len(b.waiters[id]) != 0 {
+		return
+	}
+	for _, row := range b.store.Pending() {
+		if row.ID != id || !isSignAction(row.Action) {
+			continue
+		}
+		if err := b.store.RemovePending(id); err == nil {
+			b.settle(id, outcomeExpired)
+		}
+		return
+	}
+}
+
+// isSignAction reports whether action is a one-time signature of any kind.
+func isSignAction(action string) bool {
+	for prefix := range signActions {
+		if strings.HasPrefix(action, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropSignatureRows removes every persisted one-time signature row at
+// startup: no connection that asked for one survives a restart.
+func (b *broker) dropSignatureRows() error {
+	for _, row := range b.store.Pending() {
+		if isSignAction(row.Action) {
+			if err := b.store.RemovePending(row.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (b *broker) discardOnce(key string) {
@@ -122,13 +167,13 @@ func (b *broker) onceAvailable(w *waiter) bool {
 }
 
 // clearOnceFor discards the one-time grants for one configured item: its
-// SSH signatures, or refs in its 1Password item. Other grants stay.
+// SSH or git signatures, or refs in its 1Password item. Other grants stay.
 func (b *broker) clearOnceFor(name string) int {
 	item := b.items.Items[name]
 	n := 0
 	for key, grant := range b.onceKeys {
 		t := grant.target
-		if t.Item == "ssh-sign "+name || (item.Ref != "" && t.Ref != "" && sameItem(item.Ref, t.Ref)) {
+		if signsFor(t.Item, name) || (item.Ref != "" && t.Ref != "" && sameItem(item.Ref, t.Ref)) {
 			b.discardOnce(key)
 			n++
 		}
@@ -172,4 +217,29 @@ func (b *broker) waitFor(ctx context.Context, timeout time.Duration, row store.P
 	case <-ctx.Done():
 		return failure("unavailable", "connection closed")
 	}
+}
+
+// signActions maps the action prefix of a one-time signature to the item kind
+// that signs it.
+var signActions = map[string]string{"ssh-sign ": "ssh-group", "git-sign ": "git-sign"}
+
+// signsFor reports whether action is a one-time signature with item name.
+func signsFor(action, name string) bool {
+	for prefix := range signActions {
+		if action == prefix+name {
+			return true
+		}
+	}
+	return false
+}
+
+// signItemGone reports whether action is a one-time signature whose item no
+// longer exists as the kind that signs it. Needs b.mu.
+func (b *broker) signItemGone(action string) bool {
+	for prefix, kind := range signActions {
+		if name, ok := strings.CutPrefix(action, prefix); ok {
+			return b.items.Items[name].Kind != kind
+		}
+	}
+	return false
 }

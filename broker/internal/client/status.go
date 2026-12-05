@@ -63,8 +63,11 @@ func FormatStatus(st grants.Status, kinds, modes map[string]string, now time.Tim
 	var locked, perUse []string
 	for _, name := range slices.Sorted(maps.Keys(modes)) {
 		label := name
-		if kinds[name] == "ssh-group" {
+		switch kinds[name] {
+		case "ssh-group":
 			label += " (SSH group)"
+		case "git-sign":
+			label += " (git signing)"
 		}
 		switch {
 		case modes[name] == "per-use":

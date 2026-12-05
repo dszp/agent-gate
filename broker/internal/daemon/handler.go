@@ -191,7 +191,13 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		if !resp.OK {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			event.Type, event.Result, event.Word = "refused", "refused", resp.Word
+			// An op may name its own event type (git-sign); the result
+			// still says refused, so it stays out of decisions.jsonl and
+			// under the same per-caller limit.
+			if event.Type == "" {
+				event.Type = "refused"
+			}
+			event.Result, event.Word = "refused", resp.Word
 			b.logLimited(event)
 			if resp.PageURL == "" && (resp.Word == "locked" || resp.Word == "expired") && len(b.cfg.Origins) > 0 {
 				// The client prints the page so the owner can open it.
@@ -228,6 +234,9 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	case "wait":
 		b.mu.Unlock()
 		return b.watchOp(ctx, caller, req), nil
+	case "git-sign":
+		b.mu.Unlock()
+		return b.gitSignOp(ctx, caller, req, &event), nil
 	case "lock":
 		if len(req.Args) > 1 {
 			b.mu.Unlock()
@@ -676,6 +685,9 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	what := row.Ref
 	if row.Action != "" {
 		what = row.Action
+	}
+	for _, f := range row.Facts {
+		what += " · " + f.Label + " " + f.Value
 	}
 	if row.Account != "" {
 		what = "Account " + row.Account + " · " + what

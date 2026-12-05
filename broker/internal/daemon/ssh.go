@@ -357,7 +357,7 @@ func (b *broker) publicKey(name string) ssh.PublicKey {
 	p := []byte(item.PublicKey)
 	if item.Storage != "vault" {
 		var err error
-		p, err = os.ReadFile(filepath.Join(b.stateDir, "ssh-"+name+".pub"))
+		p, err = os.ReadFile(filepath.Join(b.stateDir, pubFileName(item)))
 		if err != nil {
 			return nil
 		}
@@ -403,8 +403,9 @@ func (b *broker) sshSigner(ctx context.Context, item config.Item) (ssh.Signer, e
 func (b *broker) enrollSSH(req AdminRequest, redeem func() error) (string, error) {
 	name := req.Args[0]
 	item, ok := b.items.Items[name]
-	if !ok || item.Kind != "ssh-group" || item.Storage == "vault" {
-		return "", errors.New("no such sealed SSH group")
+	// A git-sign item keeps its key exactly as a sealed SSH group does.
+	if !ok || (item.Kind != "ssh-group" && item.Kind != "git-sign") || item.Storage == "vault" {
+		return "", errors.New("no such sealed SSH group or git-sign item")
 	}
 	var key any
 	if req.Op == "ssh-new" {
@@ -439,16 +440,16 @@ func (b *broker) enrollSSH(req AdminRequest, redeem func() error) (string, error
 	if err = redeem(); err != nil {
 		return "", err
 	}
-	if err = b.seal.Put(sealedSSHName(name), data); err != nil {
+	if err = b.seal.Put(sealedKeyName(item), data); err != nil {
 		return "", err
 	}
 	pub := ssh.MarshalAuthorizedKey(signer.PublicKey())
-	if err = b.writeSSHKey(name, pub); err != nil {
+	if err = b.writeKeyFile(pubFileName(item), pub); err != nil {
 		return "", err
 	}
 	b.grants.Lock(grants.Item(name))
 	for _, row := range b.store.Pending() {
-		if row.Action == "ssh-sign "+name {
+		if signsFor(row.Action, name) {
 			b.answer(row.ID, "locked", false)
 		}
 	}
@@ -459,7 +460,9 @@ func (b *broker) enrollSSH(req AdminRequest, redeem func() error) (string, error
 	return "", nil
 }
 
-func (b *broker) writeSSHKey(name string, pub []byte) error {
+// writeKeyFile atomically replaces one public key file in the state
+// directory.
+func (b *broker) writeKeyFile(file string, pub []byte) error {
 	f, err := os.CreateTemp(b.stateDir, ".ssh-*")
 	if err != nil {
 		return err
@@ -475,7 +478,26 @@ func (b *broker) writeSSHKey(name string, pub []byte) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(b.stateDir, "ssh-"+name+".pub"))
+	return os.Rename(f.Name(), filepath.Join(b.stateDir, file))
+}
+
+// sealedKeyName and pubFileName are where a sealed key and its public key
+// live. Each kind has its own names, so an item whose kind changes between
+// ssh-group and git-sign finds no key and must be enrolled again: a key the
+// owner enrolled to sign logins never starts signing tags, or the reverse.
+func sealedKeyName(item config.Item) string {
+	if item.Kind == "git-sign" {
+		id := sha256.Sum256([]byte(item.Name))
+		return fmt.Sprintf("git-%x", id[:24])
+	}
+	return sealedSSHName(item.Name)
+}
+
+func pubFileName(item config.Item) string {
+	if item.Kind == "git-sign" {
+		return "git-" + item.Name + ".pub"
+	}
+	return "ssh-" + item.Name + ".pub"
 }
 
 func sealedSSHName(name string) string {

@@ -101,6 +101,7 @@ func (b *broker) deny(ids []string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.expireAdmin()
+	ids = b.withSiblingTags(ids)
 	if err := b.store.ResolvePending(ids, nil, b.cfg.DenyCooldown); err != nil {
 		return err
 	}
@@ -112,6 +113,26 @@ func (b *broker) deny(ids []string) error {
 		b.log(audit.Event{Type: "deny", Result: "denied", Detail: id})
 	}
 	return nil
+}
+
+// withSiblingTags adds to a deny every other pending git tag for an item
+// whose tag is denied. The deny starts a cooldown for the whole item; a
+// sibling row left pending could still be approved during it. Needs b.mu.
+func (b *broker) withSiblingTags(ids []string) []string {
+	rows := b.store.Pending()
+	keys := map[string]bool{}
+	for _, r := range rows {
+		if strings.HasPrefix(r.Action, "git-sign ") && slices.Contains(ids, r.ID) {
+			keys[r.DenyKey] = true
+		}
+	}
+	out := slices.Clone(ids)
+	for _, r := range rows {
+		if strings.HasPrefix(r.Action, "git-sign ") && keys[r.DenyKey] && !slices.Contains(out, r.ID) {
+			out = append(out, r.ID)
+		}
+	}
+	return out
 }
 
 // Deferred-reference verification budget. The whole approval, including
@@ -158,8 +179,13 @@ type applyPlan struct {
 	committed bool
 }
 
-func pendingIdentity(p store.Pending) store.Pending {
-	return store.Pending{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Sensitive: p.Sensitive}
+type rowIdentity struct {
+	ID, Kind, Project, Ref, Action, Account, Digest string
+	Sensitive                                       bool
+}
+
+func pendingIdentity(p store.Pending) rowIdentity {
+	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Sensitive: p.Sensitive}
 }
 
 // apply holds b.mu for the whole decision (Ruling AS): lookups, routing,
@@ -307,8 +333,8 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if row.Account != "" && p.OnceTargets[id] != (store.Approval{Project: row.Project, Ref: row.Ref, Account: row.Account}) {
 			return nil, errors.New("one-time target changed")
 		}
-		if strings.HasPrefix(row.Action, "ssh-sign ") && b.items.Items[strings.TrimPrefix(row.Action, "ssh-sign ")].Kind != "ssh-group" {
-			return nil, errors.New("SSH group was removed")
+		if b.signItemGone(row.Action) {
+			return nil, errors.New("signing item was removed")
 		}
 		if b.waitOwners[id] != nil {
 			needKey = true

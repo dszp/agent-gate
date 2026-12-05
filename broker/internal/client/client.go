@@ -37,7 +37,7 @@ const (
 	defaultSocket  = "/run/opgate/opgate.sock"
 	connectTimeout = 2 * time.Second
 	maxResponse    = 64 << 20
-	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass ..."
+	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass|git-sign ..."
 )
 
 // baseDeadline is the overall budget for one exchange; --wait adds to it.
@@ -174,6 +174,10 @@ func (s *session) dispatch(args []string) error {
 		return fail("unsupported", "%s", usage)
 	}
 	verb, rest := args[0], args[1:]
+	if verb == "git-sign" {
+		// ssh-keygen's argument syntax, not opgate's flags.
+		return s.gitSign(rest)
+	}
 	var o opts
 	fs := s.flagSet(verb, &o)
 	req := rpc.Req{Op: verb}

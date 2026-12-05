@@ -22,6 +22,12 @@ import (
 // WaitServerMax in Req.Wait asks the server to wait up to its own cap.
 const WaitServerMax time.Duration = -1
 
+// GitSignPayloadMax bounds the tag object a git-sign request carries in
+// Stdin. The request line is capped at MaxRequest (64 KiB) and carries Stdin
+// base64-encoded, so 32 KiB leaves room for the key and reason. Real tag
+// objects are far smaller.
+const GitSignPayloadMax = 32 << 10
+
 // WordBadRequest reports an intake limit violation using the not_found exit status.
 const WordBadRequest = "bad_request"
 

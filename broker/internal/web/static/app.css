@@ -44,6 +44,9 @@ code, .title, .display, #bar-list li { white-space: pre-wrap; overflow-wrap: any
 .pick .grow { flex: 1; min-width: 0; }
 .reason { white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; padding: .4rem .55rem; border-left: 3px solid var(--line); }
 .sensitive .reason { border-left-color: var(--warn-line); }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .6rem; margin: .35rem 0; }
+.facts dt { color: var(--muted, inherit); }
+.facts dd { margin: 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
 .sensitive .title { color: var(--warn-text); }
 .title { font-weight: 600; }
 .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin-top: .5rem; }

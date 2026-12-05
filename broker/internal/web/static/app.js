@@ -44,6 +44,13 @@ function field(tag, className, text) {
   return n;
 }
 
+// facts renders the broker's labelled values for an action, one element
+// each, so no value can run into another or into the reason.
+function facts(list) {
+  if (!list || !list.length) return null;
+  return el('dl', { class: 'facts' }, ...list.flatMap((f) => [field('dt', null, f.label), field('dd', 'fact', f.value)]));
+}
+
 async function api(path, body, signal) {
   const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin', signal });
@@ -264,6 +271,7 @@ function renderPending() {
           el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, field('span', null, p.title || p.project)),
           field('div', 'display', p.display),
           field('code', 'ref', p.ref),
+          facts(p.facts),
           p.admin ? null : el('div', { class: 'reason' }, p.reason || '(no reason given)'),
           el('div', { class: 'meta' }, meta.join(' · '))))));
   }
@@ -505,7 +513,7 @@ function noteShown(lines, isAction) {
   if (isAction) return false;
   // Displayed fields only: a re-request bumping count or time must not hold
   // Approve off indefinitely.
-  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin]);
+  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts]);
   const rows = new Map(approvable().filter((p) => sel.approve.has(p.id)).map((p) => [p.id, rowKey(p)]));
   const keys = lines.map(lineKey);
   const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
@@ -638,6 +646,7 @@ function renderSummary(list, summary, isNew = () => false) {
       field('div', 'title', l.project),
       l.account && el('div', {}, 'Account ', field('code', 'account', l.account)),
       l.operation && el('div', {}, 'Operation ', field('code', 'operation', l.operation)),
+      facts(l.facts),
       field('div', 'display', l.display),
       field('code', 'ref', l.ref),
       l.unverified && el('div', { class: 'meta' }, 'not yet verified'),
