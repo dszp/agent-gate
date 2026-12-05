@@ -29,6 +29,7 @@ The setup below runs in this order. Each step depends on the ones before it.
 7. [Turn on require_prf](#7-turn-on-require_prf)
 8. [Connect the owner's account](#8-connect-the-owners-account)
 9. [Set up projects](#9-set-up-projects)
+10. [Add a remote machine (optional)](#10-add-a-remote-machine-optional)
 
 ## 1. Create the vaults and service accounts
 
@@ -190,6 +191,126 @@ To turn it on, set `require_prf = true` in a copy of `opgate.toml` and install i
 ## 9. Set up projects
 
 A project that should read secrets under the daily arm, without open access, needs a manifest, `.agents/vault.json`, listing ID-only refs. The agent writes it and runs the project once; each new ref queues on the page. Approve each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on. Keep the project's secrets in the account's `project` vault. The [README](../../README.md#projects) and the agent skill describe the details.
+
+## 10. Add a remote machine (optional)
+
+A remote machine, such as a Mac you develop on, uses this opgate over SSH. Each remote machine gets its own system user and key on the opgate host. The key runs `opgate relay` and nothing else, so the machine can ask opgate for things but can't get a shell, a port forward or an agent forward. [Remote clients](../../docs/security-model.md#remote-clients) explains what this does and doesn't protect against.
+
+The examples use the machine name `mac-dev`, the user `opgate-r-mac-dev` and UID 981. Pick your own name: lowercase letters, digits and hyphens only.
+
+### On the opgate host
+
+Run these as root, from the same kind of login as the rest of this page.
+
+1. Create the user. Its name must be exactly `opgate-r-<name>`:
+
+   ```bash
+   useradd --system --user-group --home-dir /var/lib/opgate-r-mac-dev --no-create-home \
+       --shell /bin/sh --password '*' --groups opgate-clients opgate-r-mac-dev
+   id -u opgate-r-mac-dev      # the UID for opgate.toml, for example 981
+   ```
+
+   The shell is `/bin/sh` because sshd runs the forced command through it. Nothing else runs.
+2. Create a root-owned key file the user can read but not write:
+
+   ```bash
+   install -d -m 0750 -o root -g opgate-r-mac-dev /var/lib/opgate-r-mac-dev
+   install -m 0640 -o root -g opgate-r-mac-dev /dev/null /var/lib/opgate-r-mac-dev/authorized_keys
+   ```
+
+   Add one line, with the public key from [On the Mac](#on-the-mac):
+
+   ```text
+   restrict,command="/usr/local/libexec/opgate/opgate relay" ssh-ed25519 AAAA... mac-dev
+   ```
+
+   `restrict` turns off port, agent and X11 forwarding, the terminal and user rc files. `opgate relay` takes no arguments and ignores `SSH_ORIGINAL_COMMAND`.
+3. Add an sshd block that mirrors the one for `deploy`, and reload sshd:
+
+   ```text
+   Match User opgate-r-mac-dev
+       AuthenticationMethods publickey
+       AuthorizedKeysFile /var/lib/opgate-r-mac-dev/authorized_keys
+       AuthorizedKeysCommand none
+       TrustedUserCAKeys none
+       PasswordAuthentication no
+       KbdInteractiveAuthentication no
+       MaxSessions 10
+   ```
+
+   If sshd uses `AllowUsers` or `AllowGroups`, include the new user. `MaxSessions` caps how many requests share one SSH connection at once, and a held `opgate wait` counts as one. Raise it if the Mac runs many agents.
+4. Add the machine to `opgate.toml` and install the complete file ([Change the configuration](#change-the-configuration)):
+
+   ```toml
+   [remote.mac-dev]
+   uid = 981
+   label = "Mac (Xcode)"
+   ```
+
+   `uid` is the user's UID. The label is what the page shows for this machine. It must be unique, at most 64 characters and not empty. opgate refuses the config if the UID is root, the daemon's own UID, or a user not named `opgate-r-<name>`, and it refuses two entries with the same UID, name or label. A caller from an `opgate-r-*` user with no entry gets "remote machine not configured", so removing the entry revokes the machine.
+5. Add the machine's projects to the items that should serve it, in `items.toml`:
+
+   ```toml
+   projects = ["remote:mac-dev:*", "remote:mac-dev:/Users/<user>/<repo>"]
+   ```
+
+   `*` matches local projects only. `remote:<name>:*` matches every project on that machine, and `remote:<name>:/<path>` matches one. Every `projects` entry must be `*`, an absolute path or one of these forms. opgate does not load an `items.toml` with any other entry, so check yours before you upgrade to a build with remote support.
+
+### On the Mac
+
+1. Build the client on the opgate host or any machine with Go, and copy it to the Mac. `serve`, `admin` and `relay` run only on Linux; the Mac binary is the client.
+
+   ```bash
+   cd broker && GOOS=darwin GOARCH=arm64 go build ./cmd/opgate
+   ```
+
+   Use `GOARCH=amd64` for an Intel Mac.
+2. Create a key used only for this. Don't use the 1Password SSH agent for it: a TouchID prompt on every request defeats the purpose.
+
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/opgate-host -C mac-dev
+   ```
+
+   Put the `.pub` line in the `authorized_keys` file from step 2.
+3. Add a host entry to `~/.ssh/config`:
+
+   ```text
+   Host opgate-host
+       HostName <opgate host address>
+       User opgate-r-mac-dev
+       IdentityFile ~/.ssh/opgate-host
+       IdentitiesOnly yes
+       HostKeyAlias opgate-host
+       StrictHostKeyChecking yes
+   ```
+
+   Add the host key to `~/.ssh/known_hosts` under `opgate-host` first, from a source you trust, since `StrictHostKeyChecking yes` refuses an unknown key.
+4. Set `OPGATE_REMOTE=opgate-host` in the shell profile of every account that runs agents. The commands and the skill are the same as on the host.
+5. For git tag signing, link the client as `opgate-git-sign` and set `gpg.ssh.program` as in the [README](../../README.md#git-tag-signing). `OPGATE_REMOTE` must reach git.
+
+These environment variables change the client's SSH use:
+
+| Variable | Effect |
+|---|---|
+| `OPGATE_REMOTE=<ssh host alias>` | Sends each request to opgate over `ssh <alias>`. |
+| `OPGATE_REMOTE_SHARE=0` | Turns off connection sharing. By default the client shares one SSH connection (`ControlMaster=auto`) for 10 minutes of idle time, with its control socket in `opgate/ssh/` under the user's cache directory (mode 0700, ownership checked). Without a cache directory, sharing is off. If the socket path is too long, the client stops with an error that tells you to set this. |
+| `OPGATE_REMOTE_PERSIST=<duration>` | Changes the idle time, for example `30m`. It must not be zero. |
+| `OPGATE_SSH=<path>` | Runs this binary instead of `ssh`. For tests. |
+
+The first request from each Mac project queues its ref approvals on the page, marked with the machine's label.
+
+### Open access for a remote machine
+
+The page's Unlock section opens open access for this host and for each remote machine separately, each with its own sets and duration. A window for this host never serves a remote machine, and the reverse. `opgate status` on the Mac shows the Mac's own window, and the audit log records it as tier `open:<name>`. Editing the machine's `[remote.<name>]` entry in any way, including its label, ends its window.
+
+### Revoke a remote machine
+
+1. Remove the machine's line from its `authorized_keys` file. Optionally remove its `[remote.<name>]` entry too; with the entry gone, opgate refuses the user even if the key still works.
+2. If the Mac shares its SSH connection, kill the sessions that are still open:
+
+   ```bash
+   pkill -u opgate-r-mac-dev
+   ```
 
 ## Day-to-day changes
 

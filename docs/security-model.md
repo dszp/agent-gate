@@ -120,6 +120,20 @@ opgate accepts only data shaped like a git tag object: `object`, `type`, `tag` a
 
 The SSH group sockets still refuse SSHSIG requests. An SSH agent signs whatever data it is handed. If a group socket signed SSHSIG, any agent with the socket could sign any data in any namespace with that group's key, and the page would show only "SSH sign". Git signing goes through its own request, where opgate reads and shows what it signs.
 
+### Remote clients
+
+A remote machine, such as a Mac, reaches this opgate through `opgate relay` over SSH. The machine's key can run that command and nothing else: no shell, no forwarding. See [`broker/deploy/README.md`](../broker/deploy/README.md#10-add-a-remote-machine-optional) for the setup.
+
+- **The key is the machine's credential.** Anything that can use the key can claim any project on that machine, as local agents can claim any local project. A stolen key gives the thief what the machine's agents have: the right to ask, not to approve.
+- **The machine can't name itself.** opgate takes the remote name from its own `[remote.<name>]` entry for the caller's kernel-checked UID. The relay sends no name. The UID's user must be named `opgate-r-<name>`, which keeps the owner's own account out of the remote map.
+- **Projects are namespaced.** A remote project's key is `remote:<name>:<path>`. An approval for it never serves a local project or another machine with the same path, and the reverse. `"*"` in an item's `projects` list matches local projects only.
+- **Values cross SSH.** What opgate serves to a remote machine travels over SSH and then lives in that machine's processes. Treat the machine as a place the values can leak from.
+- **Open access is per origin.** The owner opens a window for one origin at a time, on the page. A window for this host never covers a remote machine, and a window for one machine covers neither this host nor another machine. Open access never reaches the sensitive set. Writes under a remote window run on this host with its tokens; only the command's output crosses SSH.
+- **A remote caller gets less than a local one.** `vault-pass` and SSH groups are refused (`unsupported`, "not available to remote callers"), since SSH groups need a socket forwarded to the Mac.
+- **Locking reaches further than opening.** A remote caller can run `opgate lock arm` or `opgate lock all`, which lock this host's grants too. Locking only removes access. `opgate lock open` from a remote ends only that machine's window, and clears one-time grants on this host as well.
+- **The relay bounds what it carries.** It handles one request per SSH session, has 10 seconds to receive the request, and cancels the request when SSH closes. It copies the manifest to a private file it removes before sending.
+- **Revoking a machine.** Remove its key from the root-owned `authorized_keys`, or its `[remote.<name>]` entry, or both. With SSH connection sharing, also run `pkill -u opgate-r-<name>`.
+
 ### What notifications reveal
 
 Notifications carry the names of what was asked for. A Pushover notification includes the project, the request and the reason the agent gave, and passes through Pushover's servers and the phone's push service. The page's own desktop notifications show the project and the request on the device's screen, and stay there until dismissed. Neither carries a secret value. The reason is text the agent wrote, so treat any instruction or link in it as untrusted, and approve only on the opgate page at the hostname you registered.

@@ -170,9 +170,15 @@ The page shows what is unlocked, the pending requests, the unlocks, the approved
 - With a Pushover application enrolled, opgate also sends a push notification for new requests, linking to that request on the page.
 - Requests from `opgate-admin` (installs, config changes, token enrolment) show their operation instead of a reason. Those started through the `deploy` SSH account are labelled "via deploy SSH".
 
+#### Remote machines
+
+A Mac, or another machine you develop on, can use this opgate over SSH. On the opgate host, give each machine a system user named `opgate-r-<name>` with one key restricted to `opgate relay`, and add a `[remote.<name>]` entry (`uid`, `label`) to `opgate.toml`. On the Mac, build the client with `GOOS=darwin GOARCH=arm64 go build ./cmd/opgate` and set `OPGATE_REMOTE=<ssh host alias>`. The commands are the same. Approvals stay on this page, which gets a tab per machine; a machine's projects are `remote:<name>:<path>`, kept apart from local ones; and open access is per machine. `vault-pass` and SSH groups are refused for remote callers. See [`broker/deploy/README.md`](broker/deploy/README.md#10-add-a-remote-machine-optional) for the steps and [Remote clients](docs/security-model.md#remote-clients) for the trust model.
+
 #### Logs
 
 opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change. Approvals, unlocks, revokes, locks, admin actions and served secrets are also copied to `decisions.jsonl` in the same directory.
+
+On the Mac, `opgate serve`, `opgate admin` and `opgate relay` print that they run only on Linux.
 
 ### How `1p` and `gate-ssh` reach opgate
 

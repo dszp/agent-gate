@@ -11,6 +11,15 @@ opgate holds the 1Password service-account tokens and SSH keys for this host. Yo
 
 When opgate runs, `1p read`, `inject`, `whoami`, `item`, `document` and `environment` pass their arguments to `opgate` unchanged, and `1p -p <profile>` becomes `--account <profile>`. opgate supports a smaller set of commands than the old `1p` gate, as listed below. `item template` and every `environment` command return `unsupported`. `1p status` and `1p lock` still act on the old `1p` profiles, not on opgate. Use `opgate status` and `opgate lock` for opgate. Only the owner unlocks opgate, on the opgate page.
 
+## On a remote machine
+
+If `OPGATE_REMOTE` is set in your environment, you are on a remote machine, such as a Mac, and `opgate` reaches the owner's opgate over SSH. The commands, reasons, failure words and waiting rules on this page are the same. Your projects are separate from the host's: the owner approves refs for this machine's project paths on the same page, which labels them with this machine's name.
+
+- `vault-pass` and SSH groups don't work here. They return `unsupported` with "not available to remote callers". Don't work around it; tell the owner.
+- Open access is per machine. If a command says `locked` and needs open access, ask the owner to open it for this machine, not for the host. `opgate status` shows this machine's window.
+- `opgate lock all` and `opgate lock arm` also lock the host's grants. Lock only when the owner asks.
+- If the SSH connection fails, `opgate` exits `unavailable`. Tell the owner; don't loop.
+
 ## Commands
 
 | Command | Does |

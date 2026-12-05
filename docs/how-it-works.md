@@ -131,6 +131,21 @@ flowchart LR
 
 Two layers decide which devices can open the page: your tailnet policy, and the `allowed_nodes` list in opgate's configuration. Set the tailnet policy so the agents' host can't reach the page at all. Even a device that can open the page needs a registered passkey to approve anything.
 
+## Remote machines
+
+A second machine, such as a Mac you develop on, can use this opgate without running its own. Approvals stay on one page, with the same passkeys and audit log.
+
+The Mac runs the same `opgate` commands with `OPGATE_REMOTE=<ssh host alias>` set. Each command runs `ssh` to a system user on the opgate host named `opgate-r-<name>`. That user's only key is restricted to `opgate relay`, which passes one request to the local socket and the answer back. The daemon sees an ordinary local caller. It names the machine from its own `[remote.<name>]` entry for that user's UID, never from anything the Mac sends.
+
+What differs for a remote caller:
+
+- **Projects are namespaced.** A Mac project is `remote:<name>:<path>`. An approval for it serves no local project and no other machine. In an item's `projects` list, `"*"` means local projects only, `remote:<name>:*` means every project on that machine, and `remote:<name>:/<path>` names one.
+- **The page shows the origin.** With remote machines configured, the page has one tab per origin, "This host" first. Each tab holds that origin's pending requests and its open-access window, and the tab label counts what is pending. The approve and deny bar acts only on the active tab. A row whose machine is no longer configured shows on "This host" as `(remote, not configured)`.
+- **Open access is per origin.** The Unlock section opens a window for this host and one for each machine, each with its own sets and duration. `opgate status` on the Mac shows its own window.
+- **Some commands are refused.** `vault-pass` and SSH groups return `unsupported`, "not available to remote callers".
+
+[`broker/deploy/README.md`](../broker/deploy/README.md#10-add-a-remote-machine-optional) has the setup and the revocation steps. [Remote clients](security-model.md#remote-clients) covers the trust model.
+
 ## One request, start to finish
 
 This is the path of a project ref the first time an agent asks for it.
@@ -267,5 +282,6 @@ You set opgate up once per host, as root, from a login that does not come from y
 8. Connect your own account: log in again so you're in the `opgate-clients` group, and point SSH at any SSH groups you use.
 9. Set up projects: the agent writes each project's `.agents/vault.json` manifest, and you approve its refs once.
 10. Give your agents the opgate skill, [`broker/skill/opgate.md`](../broker/skill/opgate.md), as described in [The agent skill](#the-agent-skill).
+11. Optionally, [add a remote machine](#remote-machines).
 
 Before you point opgate at an agent you don't fully trust, read [`docs/security-model.md`](security-model.md). It covers what opgate protects, what it needs from the host, and what it can't stop.
