@@ -30,7 +30,6 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -557,30 +556,14 @@ var expectedServerUID = func() (int, error) {
 	return uid, nil
 }
 
-// verifyServer checks the SO_PEERCRED UID of the listening process.
+// verifyServer checks the kernel-attested UID of the listening process
+// against the opgate account.
 func verifyServer(c *net.UnixConn) error {
 	want, err := expectedServerUID()
 	if err != nil {
 		return err
 	}
-	rc, err := c.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var cred *unix.Ucred
-	var serr error
-	if err := rc.Control(func(fd uintptr) {
-		cred, serr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		return err
-	}
-	if serr != nil {
-		return fmt.Errorf("SO_PEERCRED: %v", serr)
-	}
-	if int(cred.Uid) != want {
-		return fmt.Errorf("listener runs as uid %d, not %s (uid %d)", cred.Uid, brokerUser, want)
-	}
-	return nil
+	return peer.VerifyServer(c, want)
 }
 
 func (s *session) printOut(r rpc.Resp) error {

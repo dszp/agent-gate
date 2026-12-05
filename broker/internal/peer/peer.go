@@ -20,50 +20,13 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/dszp/agent-gate/broker/internal/audit"
 )
 
 const maxCmdline = 512
-
-// FromConn returns the peer's kernel-attested UID and PID (SO_PEERCRED).
-// cwdLabel is client-supplied and recorded as-is; opgate cannot read another
-// UID's /proc/<pid>/cwd, so the cwd is never taken from /proc.
-func FromConn(c *net.UnixConn, cwdLabel string) (audit.Caller, error) {
-	rc, err := c.SyscallConn()
-	if err != nil {
-		return audit.Caller{}, err
-	}
-	var cred *unix.Ucred
-	var serr error
-	if err := rc.Control(func(fd uintptr) {
-		cred, serr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		return audit.Caller{}, err
-	}
-	if serr != nil {
-		return audit.Caller{}, fmt.Errorf("SO_PEERCRED: %w", serr)
-	}
-	return audit.Caller{
-		UID:     int(cred.Uid),
-		PID:     int(cred.Pid),
-		Cwd:     cwdLabel,
-		Cmdline: readCmdline(int(cred.Pid)),
-	}, nil
-}
-
-func readCmdline(pid int) string {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
-	if err != nil {
-		return "?"
-	}
-	return truncateCmdline(cleanCmdline(b))
-}
 
 func cleanCmdline(b []byte) string {
 	s := strings.ReplaceAll(string(b), "\x00", " ")

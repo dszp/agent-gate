@@ -123,10 +123,8 @@ var openTTY = func() (io.WriteCloser, error) { return os.OpenFile("/dev/tty", os
 // terminal the line also goes to the controlling terminal, when there is one.
 func (s *session) waitNotice(line string) {
 	fmt.Fprint(s.Stderr, line)
-	if f, ok := s.Stderr.(*os.File); ok {
-		if _, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS); err == nil {
-			return
-		}
+	if f, ok := s.Stderr.(*os.File); ok && isTerminal(int(f.Fd())) {
+		return
 	}
 	if tty, err := openTTY(); err == nil {
 		fmt.Fprint(tty, line)
