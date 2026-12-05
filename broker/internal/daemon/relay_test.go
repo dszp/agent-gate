@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -96,6 +99,8 @@ func TestRelayManifestArrivesAsPrivateFile(t *testing.T) {
 func TestRelayManifestFileProperties(t *testing.T) {
 	f := newFixture(t)
 	body, _ := os.ReadFile(f.manifest)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
 	got := make(chan error, 1)
 	l, err := net.Listen("unix", f.dir+"/spy.sock")
 	if err != nil {
@@ -115,6 +120,13 @@ func TestRelayManifestFileProperties(t *testing.T) {
 			return
 		}
 		defer mf.Close()
+		// Already on the wire, so the directory must be gone: nothing may
+		// sit on disk during an approval wait.
+		if left, _ := filepath.Glob(filepath.Join(tmp, "opgate-relay-*")); len(left) != 0 {
+			got <- fmt.Errorf("temp dir left behind: %v", left)
+			c.Write([]byte("{\"ok\":true}\n"))
+			return
+		}
 		st, _ := mf.Stat()
 		sys := st.Sys().(*syscall.Stat_t)
 		switch {
@@ -137,11 +149,21 @@ func TestRelayManifestFileProperties(t *testing.T) {
 	go func() { done <- relay.Run(context.Background(), pr, &out, f.dir+"/spy.sock", verifySelf) }()
 	relay.WriteHeader(pw, body, true)
 	pw.Write([]byte("{\"op\":\"status\"}\n"))
-	if err := <-got; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("spy never received the descriptor")
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not finish")
 	}
 }
 
@@ -176,32 +198,104 @@ func TestRelayExtraBytesRefused(t *testing.T) {
 	f.noGitSignRows()
 }
 
-func TestRelayIgnoresOriginalCommand(t *testing.T) {
-	t.Setenv("SSH_ORIGINAL_COMMAND", "rm -rf /")
-	t.Setenv("OPGATE_SOCKET", "/nonexistent/opgate.sock")
-	f := newFixture(t)
-	r := f.startRelay(noManifest, rpc.Req{Op: "status"})
-	if err := r.wait(t); err != nil {
+// spyServer accepts connections on a fresh socket and reports every byte it
+// receives (a descriptor message counts as bytes too).
+func spyServer(t *testing.T) (sock string, received func() int) {
+	t.Helper()
+	sock = filepath.Join(t.TempDir(), "spy.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var resp rpc.Resp
-	if err := json.Unmarshal(r.out.Bytes(), &resp); err != nil || !resp.OK {
-		t.Fatalf("out %q, %v", r.out.String(), err)
+	t.Cleanup(func() { l.Close() })
+	var mu sync.Mutex
+	total := 0
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				for {
+					n, _, _, _, err := c.(*net.UnixConn).ReadMsgUnix(buf, make([]byte, 64))
+					mu.Lock()
+					total += n
+					mu.Unlock()
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return sock, func() int { mu.Lock(); defer mu.Unlock(); return total }
+}
+
+func runWithInput(t *testing.T, sock string, verify func(*net.UnixConn) error, write func(io.Writer)) (string, error) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { pw.Close() })
+	done := make(chan error, 1)
+	var out bytes.Buffer
+	go func() { done <- relay.Run(context.Background(), pr, &out, sock, verify) }()
+	go write(pw)
+	select {
+	case err := <-done:
+		return out.String(), err
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not finish")
+		return "", nil
 	}
 }
 
 func TestRelayRefusesUnverifiedServer(t *testing.T) {
-	f := newFixture(t)
-	pr, pw := io.Pipe()
-	defer pw.Close()
-	done := make(chan error, 1)
-	var out bytes.Buffer
-	go func() {
-		done <- relay.Run(context.Background(), pr, &out, f.sock, func(*net.UnixConn) error { return errors.New("wrong uid") })
-	}()
-	noManifest(pw)
-	pw.Write([]byte("{\"op\":\"status\"}\n"))
-	if err := <-done; err == nil || out.Len() != 0 {
-		t.Fatalf("err %v, out %q", err, out.String())
+	sock, received := spyServer(t)
+	out, err := runWithInput(t, sock, func(*net.UnixConn) error { return errors.New("wrong uid") }, func(w io.Writer) {
+		noManifest(w)
+		w.Write([]byte("{\"op\":\"status\"}\n"))
+	})
+	time.Sleep(50 * time.Millisecond)
+	if err == nil || out != "" {
+		t.Fatalf("err %v, out %q", err, out)
+	}
+	if n := received(); n != 0 {
+		t.Fatalf("unverified server received %d bytes", n)
+	}
+}
+
+func TestRelayRefusesOversizeRequestLine(t *testing.T) {
+	sock, received := spyServer(t)
+	_, err := runWithInput(t, sock, func(*net.UnixConn) error { return nil }, func(w io.Writer) {
+		noManifest(w)
+		w.Write(bytes.Repeat([]byte("a"), rpc.MaxRequest+1))
+	})
+	time.Sleep(50 * time.Millisecond)
+	if err == nil {
+		t.Fatal("oversize request line accepted")
+	}
+	if n := received(); n != 0 {
+		t.Fatalf("daemon received %d bytes", n)
+	}
+}
+
+// Bytes already buffered behind the request line are refused before the
+// daemon is dialled.
+func TestRelayRefusesBytesBehindRequestLine(t *testing.T) {
+	sock, received := spyServer(t)
+	_, err := runWithInput(t, sock, func(*net.UnixConn) error { return nil }, func(w io.Writer) {
+		var b bytes.Buffer
+		relay.WriteHeader(&b, nil, false)
+		b.WriteString("{\"op\":\"status\"}\nx")
+		w.Write(b.Bytes())
+	})
+	time.Sleep(50 * time.Millisecond)
+	if !errors.Is(err, relay.ErrExtraInput) {
+		t.Fatalf("err %v", err)
+	}
+	if n := received(); n != 0 {
+		t.Fatalf("daemon received %d bytes", n)
 	}
 }

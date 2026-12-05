@@ -43,6 +43,10 @@ const (
 	connectTimeout = 2 * time.Second
 )
 
+// requestTimeout bounds the time from start to a complete request line. A
+// variable so tests can shorten it.
+var requestTimeout = 10 * time.Second
+
 // ErrCancelled is returned when stdin reached EOF before the response
 // arrived: the remote client went away, so the daemon connection is closed
 // and the daemon withdraws the request.
@@ -109,23 +113,54 @@ func ReadHeader(r *bufio.Reader) (manifest []byte, hasManifest bool, err error) 
 // Run relays one request. verify authenticates the daemon on the dialled
 // socket before anything is sent. Cancelling ctx closes the daemon
 // connection, which withdraws the request just as stdin EOF does.
-func Run(ctx context.Context, stdin io.Reader, stdout io.Writer, socket string, verify func(*net.UnixConn) error) error {
+func Run(ctx context.Context, stdin io.Reader, stdout io.Writer, socket string, verify func(*net.UnixConn) error) (err error) {
 	in := bufio.NewReader(stdin)
-	manifest, has, err := ReadHeader(in)
-	if err != nil {
-		return err
+
+	// Header and request line must arrive within requestTimeout. stdin has
+	// no deadline, so the read runs in a goroutine; on expiry it may stay
+	// blocked in Read, which is harmless because the process exits.
+	type framed struct {
+		manifest []byte
+		has      bool
+		line     []byte
+		err      error
 	}
+	got := make(chan framed, 1)
+	go func() {
+		var f framed
+		if f.manifest, f.has, f.err = ReadHeader(in); f.err == nil {
+			if f.line, f.err = readLine(in, rpc.MaxRequest); f.err != nil {
+				f.err = fmt.Errorf("request line: %w", f.err)
+			}
+		}
+		got <- f
+	}()
+	timer := time.NewTimer(requestTimeout)
+	defer timer.Stop()
+	var fr framed
+	select {
+	case fr = <-got:
+	case <-timer.C:
+		return fmt.Errorf("no complete request within %s", requestTimeout)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if fr.err != nil {
+		return fr.err
+	}
+	// The protocol allows nothing after the request line, so bytes already
+	// buffered mean a violation; refuse before the daemon sees the request.
+	if in.Buffered() > 0 {
+		return ErrExtraInput
+	}
+	line := fr.line
 	var mf *os.File
-	if has {
+	if fr.has {
 		var cleanup func()
-		if mf, cleanup, err = manifestFile(manifest); err != nil {
+		if mf, cleanup, err = manifestFile(fr.manifest); err != nil {
 			return err
 		}
 		defer cleanup()
-	}
-	line, err := readLine(in, rpc.MaxRequest)
-	if err != nil {
-		return fmt.Errorf("request line: %w", err)
 	}
 
 	nc, err := (&net.Dialer{Timeout: connectTimeout}).Dial("unix", socket)
@@ -164,6 +199,8 @@ func Run(ctx context.Context, stdin io.Reader, stdout io.Writer, socket string, 
 		mu.Unlock()
 		c.Close()
 	}()
+	// The watcher may still be blocked in Read when Run returns; harmless,
+	// the process exits.
 	go func() {
 		var b [1]byte
 		n, rerr := in.Read(b[:])
@@ -216,17 +253,29 @@ func manifestFile(data []byte) (*os.File, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("manifest temp dir: %w", err)
 	}
-	cleanup := func() { os.RemoveAll(dir) }
 	path := filepath.Join(dir, "vault.json")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		cleanup()
+	fail := func(f *os.File, err error) (*os.File, func(), error) {
+		if f != nil {
+			f.Close()
+		}
+		os.RemoveAll(dir)
 		return nil, nil, fmt.Errorf("manifest temp file: %w", err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return fail(nil, err)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		cleanup()
-		return nil, nil, fmt.Errorf("manifest temp file: %w", err)
+		return fail(nil, err)
 	}
-	os.Remove(path)
-	return f, func() { f.Close(); cleanup() }, nil
+	// Unlink the file and remove the directory now, not at exit: nothing may
+	// stay on disk during an approval wait, or after a SIGKILL. A failed
+	// unlink would send a still-linked file, so fail closed.
+	if err := os.Remove(path); err != nil {
+		return fail(f, err)
+	}
+	if err := os.Remove(dir); err != nil {
+		return fail(f, err)
+	}
+	return f, func() { f.Close() }, nil
 }

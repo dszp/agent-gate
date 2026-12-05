@@ -61,6 +61,9 @@ func serve(args []string) int {
 	return 0
 }
 
+// relayRun is a seam so a test can see which socket the relay is given.
+var relayRun = relay.Run
+
 // runRelay is the SSH forced command for remote clients. It takes no
 // arguments and ignores SSH_ORIGINAL_COMMAND: what the remote user typed
 // must never choose what runs here.
@@ -71,7 +74,7 @@ func runRelay(args []string) int {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := relay.Run(ctx, os.Stdin, os.Stdout, relay.DefaultSocket, peer.VerifyBroker); err != nil {
+	if err := relayRun(ctx, os.Stdin, os.Stdout, relay.DefaultSocket, peer.VerifyBroker); err != nil {
 		fmt.Fprintln(os.Stderr, "opgate: relay:", err)
 		return 70
 	}
