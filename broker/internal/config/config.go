@@ -346,6 +346,16 @@ func loadRemotes(raw map[string]rawRemote) ([]Remote, error) {
 		out = append(out, Remote{Name: name, UID: *rr.UID, Label: rr.Label})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	// The passkey confirmation names a machine by label, so two machines
+	// must not read the same.
+	labels := map[string]string{}
+	for _, r := range out {
+		key := strings.ToLower(strings.TrimSpace(r.Label))
+		if other, dup := labels[key]; dup {
+			return nil, fmt.Errorf("remote %q: label %q is already used by %q", r.Name, r.Label, other)
+		}
+		labels[key] = r.Name
+	}
 	return out, nil
 }
 

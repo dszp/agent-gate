@@ -704,6 +704,20 @@ func refText(project, ref, display string) (refFields, string) {
 	}
 }
 
+// originLabel is the label of a configured remote machine, or its name when
+// it is no longer configured; "" stays "" (this host).
+func (s *server) originLabel(name string) string {
+	if name == "" {
+		return ""
+	}
+	for _, r := range s.d.Config.Remotes {
+		if r.Name == name {
+			return visible(r.Label)
+		}
+	}
+	return visible(name)
+}
+
 func fmtDur(d time.Duration) string {
 	switch {
 	case d%time.Hour == 0:
@@ -784,6 +798,8 @@ type pendingView struct {
 	Selected   bool   `json:"selected"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Unverified bool   `json:"unverified,omitempty"`
+	// Origin names the remote machine that asked ("" for this host).
+	Origin string `json:"origin,omitempty"`
 	// Facts are the broker's labelled description of an action, such as a
 	// git tag to sign. Each renders on its own, apart from the reason.
 	Facts []factView `json:"facts,omitempty"`
@@ -838,6 +854,19 @@ type statusView struct {
 	Open     string     `json:"open,omitempty"`
 	OpenSets []string   `json:"openSets"`
 	Items    []itemView `json:"items"`
+	// RemoteOpen holds each remote machine's open window, by remote name.
+	RemoteOpen map[string]remoteOpenView `json:"remote_open,omitempty"`
+}
+
+type remoteOpenView struct {
+	Until string   `json:"until"`
+	Sets  []string `json:"sets"`
+}
+
+// originView is one configured remote machine; the page shows a tab for it.
+type originView struct {
+	Name  string `json:"name"`
+	Label string `json:"label"`
 }
 
 type refView struct {
@@ -904,8 +933,12 @@ func serveState(a store.Approval, items config.Items, names store.NameCache, sna
 }
 
 type projectView struct {
-	Project string    `json:"project"`
-	Refs    []refView `json:"refs"`
+	Project string `json:"project"`
+	// Origin and Path split a remote project key (remote:<name>:<path>);
+	// Origin is "" for this host, where Path is the project itself.
+	Origin string    `json:"origin,omitempty"`
+	Path   string    `json:"path"`
+	Refs   []refView `json:"refs"`
 }
 
 type eventView struct {
@@ -943,6 +976,7 @@ type stateView struct {
 	PRF             map[string]bool `json:"prfEvidence"`
 	Status          statusView      `json:"status"`
 	Pending         []pendingView   `json:"pending"`
+	Origins         []originView    `json:"origins"`
 	Unlock          unlockView      `json:"unlock"`
 	Approved        []projectView   `json:"approved"`
 	Activity        []eventView     `json:"activity"`
@@ -985,12 +1019,21 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	v := stateView{
 		RPID: s.d.Verifier.RPID, RequirePRF: s.d.Config.RequirePRF,
 		Status:  statusView{Arm: stamp(snap.Arm), Open: stamp(snap.Open), OpenSets: snap.OpenSets, Items: []itemView{}},
-		Pending: []pendingView{}, Approved: []projectView{}, Activity: []eventView{}, Passkeys: []passkeyView{},
+		Pending: []pendingView{}, Origins: []originView{}, Approved: []projectView{}, Activity: []eventView{}, Passkeys: []passkeyView{},
 		Unlock: unlockView{
 			Arm:   tierView{fmtDur(tiers["arm"].Max), chips(tiers["arm"].Default, tiers["arm"].Max)},
 			Open:  tierView{fmtDur(tiers["open"].Max), chips(tiers["open"].Default, tiers["open"].Max)},
 			Items: []itemView{}, Presets: []presetView{},
 		},
+	}
+	for _, r := range s.d.Config.Remotes {
+		v.Origins = append(v.Origins, originView{r.Name, visible(r.Label)})
+	}
+	if len(snap.RemoteOpen) > 0 {
+		v.Status.RemoteOpen = map[string]remoteOpenView{}
+		for name, o := range snap.RemoteOpen {
+			v.Status.RemoteOpen[name] = remoteOpenView{stamp(o.Until), append([]string{}, o.Sets...)}
+		}
 	}
 	v.ApproveSettleMs = (2 * time.Second).Milliseconds()
 	if d := s.d.Config.ApproveSettle; d > 0 {
@@ -1012,6 +1055,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
+			Origin: p.Origin,
 		})
 	}
 
@@ -1043,7 +1087,11 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	for _, p := range sortedKeys(byProject) {
 		refs := byProject[p]
 		sort.Slice(refs, func(i, j int) bool { return refs[i].Ref < refs[j].Ref })
-		v.Approved = append(v.Approved, projectView{visible(p), refs})
+		origin, path := "", p
+		if name, rest, ok := strings.Cut(strings.TrimPrefix(p, "remote:"), ":"); ok && strings.HasPrefix(p, "remote:") {
+			origin, path = name, rest
+		}
+		v.Approved = append(v.Approved, projectView{visible(p), origin, visible(path), refs})
 	}
 
 	// Decisions only: refusals any local agent can cause would otherwise
@@ -1253,6 +1301,8 @@ type line struct {
 	Admin      *adminView `json:"admin,omitempty"`
 	Unverified bool       `json:"unverified,omitempty"`
 	Facts      []factView `json:"facts,omitempty"`
+	// Origin is the label of the remote machine that asked, "" for this host.
+	Origin string `json:"origin,omitempty"`
 }
 
 // adminView is a signed admin payload, field by field, every value passed
@@ -1699,6 +1749,7 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		pe := pendingRefs[store.Approval{Project: a.Project, Ref: a.Ref, Account: a.Account}]
 		if row := add(kind, pe.Sensitive, a.Project, a.Ref, displayName(a.Account, a.Ref, names)); row != nil {
 			row.Unverified = pe.Ref != "" && !pe.VerifiedRef
+			row.Origin = s.originLabel(config.RemoteOfProject(a.Project))
 			var cut bool
 			row.Account, cut = renderVisible(a.Account, 0, 64, true)
 			if cut {
@@ -1714,6 +1765,7 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		}
 		if row := add("Allow once", pe.Sensitive, pe.Project, pe.Ref, name); row != nil {
 			row.Unverified = pe.Ref != "" && !pe.VerifiedRef
+			row.Origin = s.originLabel(pe.Origin)
 			var cut bool
 			row.Account, cut = renderVisible(pe.Account, 0, 64, true)
 			if cut {

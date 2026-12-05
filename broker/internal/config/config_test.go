@@ -298,6 +298,8 @@ func TestRemoteRejects(t *testing.T) {
 		{"missing uid", "[remote.a]\nlabel=\"A\"", "uid"},
 		{"missing label", "[remote.a]\nuid=981", "label"},
 		{"long label", "[remote.a]\nuid=981\nlabel=\"" + strings.Repeat("x", 65) + "\"", "label"},
+		{"duplicate label", "[remote.a]\nuid=981\nlabel=\"Mac\"\n[remote.b]\nuid=982\nlabel=\"Mac\"", "label"},
+		{"duplicate label, case and space", "[remote.a]\nuid=981\nlabel=\"Mac\"\n[remote.b]\nuid=982\nlabel=\"  mAC \"", "label"},
 		{"unknown key", "[remote.a]\nuid=981\nlabel=\"A\"\nhost=\"h\"", "host"},
 	}
 	for _, c := range cases {

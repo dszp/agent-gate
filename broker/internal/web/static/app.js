@@ -115,10 +115,26 @@ const autoTicked = new Set(); // pending IDs the page ticked (not the owner)
 const sel = {
   approve: new Set(),
   arm: { on: false, dur: null },
-  open: { on: false, dur: null, sets: ['shared', 'project'] },
+  open: {},    // origin ('' = this host, else remote name) -> { on, dur, sets }
   items: {},   // name -> { on, dur }
   presets: {}, // name -> { on, dur }
 };
+
+// --- origins: a tab per machine ---
+// '' is this host; each configured remote machine is a tab of its own. With no
+// remote configured there are no tabs and the page is unchanged.
+const ORIGIN_KEY = 'opgate-origin';
+let activeOrigin = '';
+try { activeOrigin = localStorage.getItem(ORIGIN_KEY) || ''; } catch { /* not remembered */ }
+const origins = () => (S && S.origins) || [];
+const originLabel = (name) => (origins().find((o) => o.name === name) || { label: name }).label;
+const rowsOf = (name) => (S ? S.pending.filter((p) => (p.origin || '') === name) : []);
+const openSel = (name) => (sel.open[name] ||= { on: false, dur: null, sets: ['shared', 'project'] });
+function chooseOrigin(name) {
+  activeOrigin = name;
+  try { localStorage.setItem(ORIGIN_KEY, name); } catch { /* not remembered */ }
+  render();
+}
 
 const approvable = () => (S ? S.pending.filter((p) => !p.truncated) : []);
 
@@ -182,6 +198,8 @@ function chipRow(chips, cur, onPick) {
 // --- rendering ---
 function render() {
   $('enroll').hidden = !S.enroll;
+  if (activeOrigin && !origins().some((o) => o.name === activeOrigin)) activeOrigin = ''; // the remote was removed
+  renderTabs();
   renderStatus();
   renderPending();
   renderUnlock();
@@ -189,6 +207,33 @@ function render() {
   renderActivity();
   renderPasskeys();
   selectionChanged();
+}
+
+function renderTabs() {
+  const nav = $('tabs');
+  nav.replaceChildren();
+  nav.hidden = !origins().length;
+  if (nav.hidden) return;
+  const tabs = [{ name: '', label: 'This host' }, ...origins()];
+  const buttons = tabs.map((o) => {
+    const n = rowsOf(o.name).length;
+    const b = el('button', {
+      type: 'button', role: 'tab', class: 'tab' + (n ? ' has-pending' : ''),
+      'aria-selected': String(o.name === activeOrigin), tabindex: o.name === activeOrigin ? '0' : '-1',
+      onclick: () => chooseOrigin(o.name),
+    }, o.label + (n ? ` (${n})` : ''));
+    return b;
+  });
+  // Arrow keys move between tabs, as a tablist does.
+  nav.onkeydown = (e) => {
+    const i = tabs.findIndex((o) => o.name === activeOrigin);
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    chooseOrigin(tabs[(i + d + tabs.length) % tabs.length].name);
+    $('tabs').querySelector('[aria-selected=true]').focus();
+  };
+  nav.append(...buttons);
 }
 
 function section(id) {
@@ -201,13 +246,18 @@ function renderStatus() {
   const b = section('status');
   const st = S.status;
   const rows = [];
-  if (st.arm) rows.push(['Daily arm', until(st.arm), 'tier', 'arm']);
-  if (st.open) rows.push([`Open access (${(st.openSets || []).join(' and ')})`, until(st.open), 'tier', 'open']);
-  for (const it of st.items) {
-    rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), 'item', it.name]);
+  if (activeOrigin) {
+    const w = (st.remote_open || {})[activeOrigin];
+    if (w) rows.push([`Open access (${(w.sets || []).join(' and ')})`, until(w.until), 'tier', 'open:' + activeOrigin]);
+  } else {
+    if (st.arm) rows.push(['Daily arm', until(st.arm), 'tier', 'arm']);
+    if (st.open) rows.push([`Open access (${(st.openSets || []).join(' and ')})`, until(st.open), 'tier', 'open']);
+    for (const it of st.items) {
+      rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), 'item', it.name]);
+    }
   }
   if (!rows.length) {
-    b.append(el('p', { class: 'empty' }, 'Everything is locked.'));
+    b.append(el('p', { class: 'empty' }, activeOrigin ? 'Open access is locked.' : 'Everything is locked.'));
     return;
   }
   for (const [name, text, kind, what] of rows) {
@@ -215,18 +265,19 @@ function renderStatus() {
       el('div', {}, el('div', { class: 'title' }, name), el('div', { class: 'meta' }, text)),
       el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
   }
-  b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
+  if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
 }
 
 const rowName = (p) => p.title || p.project || 'an unnamed request';
 
 function renderPending() {
   const b = section('pending');
-  if (!S.pending.length) {
+  const mine = rowsOf(activeOrigin);
+  if (!mine.length) {
     b.append(el('p', { class: 'empty' }, 'No pending requests.'));
     return;
   }
-  const ids = approvable().map((p) => p.id);
+  const ids = mine.filter((p) => !p.truncated).map((p) => p.id);
   const controls = el('div', { class: 'row' });
   if (ids.some((id) => sel.approve.has(id))) {
     controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) tick(id, false); render(); } }, 'Untick all'));
@@ -242,7 +293,7 @@ function renderPending() {
   }
   // One "Deny all" per project with more than one row.
   const byProject = new Map();
-  for (const p of S.pending) {
+  for (const p of mine) {
     if (!p.project) continue; // admin and SSH rows have no project
     byProject.set(p.project, [...(byProject.get(p.project) || []), p]);
   }
@@ -252,7 +303,7 @@ function renderPending() {
       `Deny all ${rows.length} from `, field('span', null, project)));
   }
   if (controls.childElementCount) b.append(controls);
-  for (const p of S.pending) {
+  for (const p of mine) {
     const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
     box.disabled = !!p.truncated;
     box.checked = sel.approve.has(p.id);
@@ -269,6 +320,7 @@ function renderPending() {
       el('label', { class: 'pick' }, box,
         el('div', { class: 'grow' },
           el('div', { class: 'title' }, p.sensitive ? el('span', { class: 'badge' }, 'Sensitive') : null, field('span', null, p.title || p.project)),
+          p.origin && el('div', { class: 'meta origin' }, `from ${originLabel(p.origin)} (remote)`),
           field('div', 'display', p.display),
           field('code', 'ref', p.ref),
           facts(p.facts),
@@ -296,20 +348,30 @@ function unlockRow(title, sub, state, chips, extra) {
     extra || null, holder);
 }
 
-function renderUnlock() {
-  const b = section('unlock');
-  const u = S.unlock;
-  b.append(unlockRow('Daily arm', `Project refs and shared vaults; up to ${u.arm.max}`, sel.arm, u.arm.chips));
+// openRow is one origin's open-access row: its own window and its own sets.
+function openRow(origin, sub) {
+  const o = openSel(origin);
   const sets = el('div', { class: 'sets', role: 'group', 'aria-label': 'Open access scope' });
   const drawSets = () => {
     sets.replaceChildren();
     for (const [label, val] of [['Shared', ['shared']], ['Project', ['project']], ['Both', ['shared', 'project']]]) {
-      const on = sel.open.sets.length === val.length && val.every((v) => sel.open.sets.includes(v));
-      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { sel.open.sets = val; drawSets(); selectionChanged(); } }, label));
+      const on = o.sets.length === val.length && val.every((v) => o.sets.includes(v));
+      sets.append(el('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { o.sets = val; drawSets(); selectionChanged(); } }, label));
     }
   };
   drawSets();
-  b.append(unlockRow('Open access', `Any agent, without a project; up to ${u.open.max}`, sel.open, u.open.chips, sets));
+  return unlockRow('Open access', sub, o, S.unlock.open.chips, sets);
+}
+
+function renderUnlock() {
+  const b = section('unlock');
+  const u = S.unlock;
+  if (activeOrigin) {
+    b.append(openRow(activeOrigin, `Any agent on ${originLabel(activeOrigin)}, without a project; up to ${u.open.max}`));
+    return;
+  }
+  b.append(unlockRow('Daily arm', `Project refs and shared vaults; up to ${u.arm.max}`, sel.arm, u.arm.chips));
+  b.append(openRow('', `Any agent, without a project; up to ${u.open.max}`));
   if (u.items.length) b.append(el('h3', {}, 'Sensitive items'));
   for (const it of u.items) {
     sel.items[it.name] ||= { on: false, dur: null };
@@ -338,7 +400,7 @@ function renderApproved() {
     return;
   }
   for (const proj of S.approved) {
-    const card = el('div', { class: 'card' }, el('div', { class: 'title' }, proj.project));
+    const card = el('div', { class: 'card' }, el('div', { class: 'title' }, proj.origin ? `${originLabel(proj.origin)}: ${proj.path}` : proj.project));
     for (const r of proj.refs) {
       card.append(el('div', { class: 'spread row' },
         el('div', {}, el('div', {}, r.display), el('code', {}, r.ref), el('div', { class: 'meta' }, `approved ${when(r.approvedAt)}`),
@@ -395,7 +457,13 @@ function selection() {
   const out = {};
   if (sel.approve.size) out.approve = [...sel.approve].sort();
   if (sel.arm.on) out.arm = sel.arm.dur;
-  if (sel.open.on) out.open = { duration: sel.open.dur, sets: sel.open.sets };
+  const remoteOpen = {};
+  for (const [name, o] of Object.entries(sel.open)) {
+    if (!o.on) continue;
+    if (name === '') out.open = { duration: o.dur, sets: o.sets };
+    else remoteOpen[name] = { duration: o.dur, sets: o.sets };
+  }
+  if (Object.keys(remoteOpen).length) out.remote_open = remoteOpen;
   const items = {};
   for (const [n, v] of Object.entries(sel.items)) if (v.on) items[n] = v.dur;
   if (Object.keys(items).length) out.items = items;
@@ -411,7 +479,7 @@ function selectionKey() {
 
 function clearUnlocks() {
   sel.arm.on = false;
-  sel.open.on = false;
+  for (const o of Object.values(sel.open)) o.on = false;
   for (const v of Object.values(sel.items)) v.on = false;
   for (const v of Object.values(sel.presets)) v.on = false;
 }
@@ -644,6 +712,7 @@ function renderSummary(list, summary, isNew = () => false) {
     ul.append(el('li', {},
       isNew(l) && el('span', { class: 'badge' }, 'New'),
       field('div', 'title', l.project),
+      l.origin && el('div', { class: 'meta origin' }, '— from ', field('span', null, l.origin)),
       l.account && el('div', {}, 'Account ', field('code', 'account', l.account)),
       l.operation && el('div', {}, 'Operation ', field('code', 'operation', l.operation)),
       facts(l.facts),
@@ -877,6 +946,8 @@ async function refresh() {
     render();
     if (linkID && !refresh.scrolled) {
       refresh.scrolled = true;
+      const target = S.pending.find((p) => p.id === linkID);
+      if (target && (target.origin || '') !== activeOrigin) { activeOrigin = target.origin || ''; render(); }
       const row = document.getElementById('p-' + linkID);
       if (row) row.scrollIntoView({ block: 'center' });
     }
@@ -1020,7 +1091,7 @@ function closeStaleNotes(pending) {
 function showNotification(p) {
   try {
     const n = new Notification(show('opgate: ' + rowName(p)), {
-      body: show([p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
+      body: show([p.origin ? `from ${originLabel(p.origin)} (remote)` : '', p.project && p.title ? p.project : '', p.display || p.ref || p.action || ''].filter(Boolean).join(' · ')),
       tag: p.id,
       requireInteraction: true,
     });

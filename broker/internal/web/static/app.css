@@ -87,3 +87,11 @@ button:disabled { opacity: .45; cursor: default; }
 
 .signed-details { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 45vh; overflow: auto; }
 #activity summary { font-size: 1.05rem; font-weight: 700; margin: 1.5rem 0 .5rem; cursor: pointer; }
+
+/* One tab per machine; a dot marks a tab with pending rows. */
+.tabs { display: flex; gap: .35rem; overflow-x: auto; margin-top: .75rem; padding-bottom: .1rem; border-bottom: 1px solid var(--line); }
+.tab { border-radius: .6rem .6rem 0 0; border-bottom-color: transparent; background: transparent; white-space: nowrap; flex: none; }
+.tab[aria-selected=true] { background: var(--card); border-color: var(--accent); border-bottom-color: var(--card); font-weight: 600; margin-bottom: -1px; }
+.tab.has-pending::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%;
+  background: var(--warn-line); margin-right: .4rem; vertical-align: .1rem; }
+.origin { color: var(--muted); }

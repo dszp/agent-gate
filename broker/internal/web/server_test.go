@@ -307,6 +307,7 @@ type beginResp struct {
 		Display    string `json:"display"`
 		Account    string `json:"account"`
 		Operation  string `json:"operation"`
+		Origin     string `json:"origin"`
 		Credential string `json:"credential"`
 		SPKI       string `json:"spki"`
 	} `json:"summary"`
@@ -1605,5 +1606,108 @@ func TestPendingSortIgnoresLast(t *testing.T) {
 	}
 	if got := sortedPending(rows); got[0].ID != "new" || got[1].ID != "old" {
 		t.Fatalf("order %s, %s", got[0].ID, got[1].ID)
+	}
+}
+
+func withRemotes(d *Deps) {
+	d.Config.Remotes = []config.Remote{{Name: "mac", UID: 981, Label: "Dev Mac"}, {Name: "nas", UID: 982, Label: "NAS"}}
+}
+
+func TestStateOrigins(t *testing.T) {
+	e := newEnvWith(t, withRemotes)
+	e.addPending(refPending("/home/u/proj", ref(itemID, "password"), "local"))
+	rp := refPending("remote:mac:/Users/x/proj", ref(itemID, "username"), "remote")
+	rp.Origin = "mac"
+	e.addPending(rp)
+	e.gr.Apply(grants.Unlock{RemoteOpen: map[string]grants.OpenSel{"mac": {Duration: time.Hour, Sets: []string{"shared"}}}},
+		map[string]config.Tier{"open": {Max: 12 * time.Hour}}, nil)
+	var s struct {
+		Origins []struct{ Name, Label string } `json:"origins"`
+		Pending []struct {
+			Project string `json:"project"`
+			Origin  string `json:"origin"`
+		} `json:"pending"`
+		Status struct {
+			RemoteOpen map[string]struct {
+				Until string   `json:"until"`
+				Sets  []string `json:"sets"`
+			} `json:"remote_open"`
+		} `json:"status"`
+	}
+	w := e.do(http.MethodGet, "/api/state", nil)
+	e.json(w, http.StatusOK, &s)
+	if len(s.Origins) != 2 || s.Origins[0].Name != "mac" || s.Origins[0].Label != "Dev Mac" || s.Origins[1].Name != "nas" {
+		t.Errorf("origins = %+v", s.Origins)
+	}
+	got := map[string]string{}
+	for _, p := range s.Pending {
+		got[p.Project] = p.Origin
+	}
+	if got["/home/u/proj"] != "" || got["remote:mac:/Users/x/proj"] != "mac" || len(got) != 2 {
+		t.Errorf("row origins = %v", got)
+	}
+	if o := s.Status.RemoteOpen["mac"]; o.Until == "" || len(o.Sets) != 1 || o.Sets[0] != "shared" || len(s.Status.RemoteOpen) != 1 {
+		t.Errorf("remote_open = %+v", s.Status.RemoteOpen)
+	}
+}
+
+func TestStateNoRemotesUnchanged(t *testing.T) {
+	e := newEnv(t)
+	e.addPending(refPending("/home/u/proj", ref(itemID, "password"), "local"))
+	w := e.do(http.MethodGet, "/api/state", nil)
+	var raw map[string]json.RawMessage
+	e.json(w, http.StatusOK, &raw)
+	if o, ok := raw["origins"]; ok && string(o) != "[]" && string(o) != "null" {
+		t.Errorf("origins = %s", o)
+	}
+	var st map[string]json.RawMessage
+	_ = json.Unmarshal(raw["status"], &st)
+	if _, ok := st["remote_open"]; ok {
+		t.Errorf("status has remote_open with no remotes")
+	}
+	if strings.Contains(w.Body.String(), `"origin"`) {
+		t.Errorf("a local row carries an origin: %s", w.Body.String())
+	}
+}
+
+func TestApprovedRemoteGrouping(t *testing.T) {
+	e := newEnvWith(t, withRemotes)
+	for _, a := range []store.Approval{
+		{Project: "/home/u/proj", Ref: ref(itemID, "password")},
+		{Project: "remote:mac:/Users/x/proj", Ref: ref(itemID, "username")},
+		{Project: "remote:gone:/p", Ref: ref(itemID, "token")},
+	} {
+		a.ApprovedAt = t0
+		if err := e.st.Approve(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var s struct {
+		Approved []struct {
+			Project string `json:"project"`
+			Origin  string `json:"origin"`
+			Path    string `json:"path"`
+		} `json:"approved"`
+	}
+	w := e.do(http.MethodGet, "/api/state", nil)
+	e.json(w, http.StatusOK, &s)
+	got := map[string]string{}
+	for _, p := range s.Approved {
+		got[p.Project] = p.Origin + "|" + p.Path
+	}
+	if got["/home/u/proj"] != "|/home/u/proj" || got["remote:mac:/Users/x/proj"] != "mac|/Users/x/proj" || got["remote:gone:/p"] != "gone|/p" {
+		t.Errorf("approved groups = %v", got)
+	}
+}
+
+func TestSummaryNamesRemoteOrigin(t *testing.T) {
+	e := newEnvWith(t, withRemotes)
+	e.withPasskey()
+	rp := refPending("remote:mac:/Users/x/proj", ref(itemID, "username"), "remote")
+	rp.Origin = "mac"
+	p := e.addPending(rp)
+	b := e.begin(map[string]any{"approve": []string{p.ID}})
+	if len(b.Summary) != 1 || b.Summary[0].Origin != "Dev Mac" {
+		t.Fatalf("summary = %+v", b.Summary)
 	}
 }
