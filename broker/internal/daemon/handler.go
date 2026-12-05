@@ -179,9 +179,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	defer b.crashOnPanic()
 	// Before anything logs or queues: every audit event carries caller.
 	b.mu.Lock()
-	r, mapped := b.remoteFor(caller.UID)
+	// entry stays zero for a local caller; queueing paths check it again
+	// with remoteRevoked.
+	entry, mapped := b.remoteFor(caller.UID)
 	if mapped {
-		caller.Remote = r.Name
+		caller.Remote = entry.Name
 	}
 	b.mu.Unlock()
 	var p *manifest.Project
@@ -256,13 +258,16 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}, nil
 	case "request-unlock":
 		defer b.mu.Unlock()
+		if b.remoteRevoked(entry) {
+			return errRemoteRevoked(), nil
+		}
 		return b.requestUnlock(req, caller.Remote, &event), nil
 	case "wait":
 		b.mu.Unlock()
 		return b.watchOp(ctx, caller, req), nil
 	case "git-sign":
 		b.mu.Unlock()
-		return b.gitSignOp(ctx, caller, req, &event), nil
+		return b.gitSignOp(ctx, caller, entry, req, &event), nil
 	case "lock":
 		if len(req.Args) > 1 {
 			b.mu.Unlock()
@@ -385,6 +390,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		}
 		if wait > 0 {
 			pending.Waiting = 1
+		}
+		if b.remoteRevoked(entry) {
+			b.mu.Unlock()
+			return errRemoteRevoked(), nil
 		}
 		row, err := b.store.AddPending(*pending)
 		if err != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
 // Test hooks: the daemon's own UID and the system user lookup.
@@ -37,6 +38,19 @@ func (b *broker) remoteFor(uid int) (config.Remote, bool) {
 	r, ok := b.remotes[uid]
 	return r, ok
 }
+
+// remoteRevoked reports whether the remote entry a request was mapped to at
+// entry is no longer configured exactly as it was. Handle maps the caller
+// once and then works without b.mu (manifest load, ref resolution); a reload
+// in that window withdraws the remote's rows before this request queues its
+// own, so every path re-checks here, under b.mu, right before it queues or
+// merges a row. A zero entry is a local caller and is never revoked.
+func (b *broker) remoteRevoked(entry config.Remote) bool {
+	return entry != (config.Remote{}) && b.remotes[entry.UID] != entry
+}
+
+// errRemoteRevoked is the refusal for remoteRevoked.
+func errRemoteRevoked() rpc.Resp { return failure("unsupported", "remote machine not configured") }
 
 // remoteDenyKey scopes a deny cooldown to the origin that asked, so denying a
 // remote's request does not cool down the same action for local callers (or

@@ -193,7 +193,8 @@ func sameGitItem(a, b config.Item) bool {
 //
 // event is Handle's refusal event: a refusal is logged as a git-sign event
 // naming the item and, once the payload has parsed, the tag.
-func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, req rpc.Req, event *audit.Event) rpc.Resp {
+// entry is the remote the caller was mapped to in Handle (zero for local).
+func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, entry config.Remote, req rpc.Req, event *audit.Event) rpc.Resp {
 	event.Type = "git-sign"
 	if len(req.Args) != 3 {
 		return failure("unsupported", "git-sign takes an item, a public key and a namespace")
@@ -235,6 +236,9 @@ func (b *broker) gitSignOp(ctx context.Context, caller audit.Caller, req rpc.Req
 	case !b.sshKeyMatches(name, pub):
 		b.mu.Unlock()
 		return failure("unsupported", "the signing key is not the key of git-sign item "+name)
+	case b.remoteRevoked(entry):
+		b.mu.Unlock()
+		return errRemoteRevoked()
 	case b.waitSlotsFull(caller.Remote):
 		b.mu.Unlock()
 		return failure("not_approved", "too many waiting clients")
