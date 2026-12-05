@@ -76,7 +76,9 @@ type resolveJob struct {
 	errs    []error
 }
 
-func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest.Project, refs []refRequest) rpc.Resp {
+// resolveRefs needs the caller's origin ("" for this host): outside a
+// project, only that origin's open window lets a name be looked up.
+func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, project *manifest.Project, refs []refRequest) rpc.Resp {
 	jobs := map[string]*resolveJob{}
 	var order []*resolveJob
 	defer func() {
@@ -103,7 +105,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 				covered = covered || declared.Covers(r.ref)
 			}
 			if !covered {
-				if !b.grants.OpenFor("shared") && !b.grants.OpenFor("project") {
+				if !b.grants.OpenFor(origin, "shared") && !b.grants.OpenFor(origin, "project") {
 					b.mu.Unlock()
 					return failure("not_approved", "reference is not in the project manifest")
 				}
@@ -119,7 +121,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 				b.mu.Unlock()
 				return failure("no_reason", "a reason within the configured limit is required")
 			}
-		} else if !req.Once && !b.grants.OpenFor("shared") && !b.grants.OpenFor("project") {
+		} else if !req.Once && !b.grants.OpenFor(origin, "shared") && !b.grants.OpenFor(origin, "project") {
 			b.mu.Unlock()
 			return failure("locked", "not unlocked")
 		}
@@ -143,7 +145,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 				b.mu.Unlock()
 				return failure("name_ref", "use IDs, not names")
 			}
-			if !b.mayResolveName(key, id, r.ref.Item, project, inProject) {
+			if !b.mayResolveName(origin, key, id, r.ref.Item, project, inProject) {
 				b.mu.Unlock()
 				return failure("locked", "unlock to verify the reference")
 			}
@@ -153,7 +155,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, project *manifest
 		r.account = key.Account
 		if idOnly {
 			r.target = r.ref
-			d := b.decide(req, project, *r, false)
+			d := b.decide(origin, req, project, *r, false)
 			if !d.Allow && !d.Pend {
 				b.mu.Unlock()
 				return failure(d.Word, d.Detail)
@@ -375,14 +377,14 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 
 // mayResolveName reports whether a ref with a name segment may be looked up
 // in 1Password. Outside a project (or for a ref the manifest does not list)
-// that needs open access to the ref's set. Inside a project it needs Daily
+// that needs the caller origin's open access to the ref's set. Inside a project it needs Daily
 // Arm, except in a sensitive vault, where only a field name is possible
 // (HasIDPath) and the lookup needs what serving would: a configured item at
 // that vault and item ID, listed for the project, unlocked unless per-use.
 // It needs b.mu.
-func (b *broker) mayResolveName(key opcli.TokenKey, vaultID, item string, project *manifest.Project, inProject bool) bool {
+func (b *broker) mayResolveName(origin string, key opcli.TokenKey, vaultID, item string, project *manifest.Project, inProject bool) bool {
 	if !inProject {
-		return b.grants.OpenFor(key.Set)
+		return b.grants.OpenFor(origin, key.Set)
 	}
 	if key.Set != "sensitive" && !b.names.SensitiveVaults[vaultID] {
 		return b.grants.Armed()

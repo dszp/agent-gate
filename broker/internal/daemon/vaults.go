@@ -340,7 +340,7 @@ func (b *broker) sensitiveUnknown(account string) bool {
 // reads 1Password: a tier, an op-ref item or a vault-backed SSH group. A
 // selection of locally sealed SSH groups only does not.
 func unlockNeedsDiscovery(u *grants.Unlock, items *config.Items) bool {
-	if u.Arm > 0 || u.Open > 0 {
+	if u.Arm > 0 || u.Open > 0 || len(u.RemoteOpen) > 0 {
 		return true
 	}
 	for name := range u.Items {

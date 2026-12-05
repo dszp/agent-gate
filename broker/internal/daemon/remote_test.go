@@ -14,6 +14,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -374,5 +375,269 @@ func TestRemoteNotifyNamesOrigin(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no notification")
+	}
+}
+
+// remoteCall runs req as the remote machine (the fixture maps the test UID
+// to mac-dev). A nil manifest makes a read a no-project read.
+func (f *fixture) remoteCall(req rpc.Req, mf *os.File) rpc.Resp {
+	f.t.Helper()
+	resp, commit := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, req, mf)
+	if commit != nil {
+		commit(resp.OK)
+	}
+	return resp
+}
+
+// localCall runs req as a caller on this host: daemonUID is stubbed to the
+// test UID + 1, which is exempt from the unmapped-remote check.
+func (f *fixture) localCall(req rpc.Req, mf *os.File) rpc.Resp {
+	f.t.Helper()
+	resp, commit := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid() + 1}, req, mf)
+	if commit != nil {
+		commit(resp.OK)
+	}
+	return resp
+}
+
+func remoteOpenSel(sets ...string) map[string]any {
+	return map[string]any{"remote_open": map[string]any{"mac-dev": map[string]any{"duration": "2h", "sets": sets}}}
+}
+
+var openWrite = rpc.Req{Op: "item.edit", Args: []string{testItem, "--vault", testVault, "--set", "project", "--reveal"}}
+
+// Review focus 4: a window for this host does not let a remote machine
+// write; the remote's own window does, and opening it leaves this host's
+// window as it was.
+func TestRemoteOpenWrites(t *testing.T) {
+	f := remoteFixture(t)
+	putFile(t, f.b.cfg.OpBin, `#!/bin/sh
+case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
+vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"}]';;
+vault:sensitive-token) printf '[{"id":"`+testSensitive+`","name":"Example sensitive"}]';;
+*) printf example-output;;
+esac
+`, 0700)
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	f.b.mu.Lock()
+	local := f.b.grants.Snapshot().Open
+	f.b.mu.Unlock()
+	if r := f.remoteCall(openWrite, nil); r.OK || r.Word != "locked" {
+		t.Fatalf("remote write under this host's window: %+v", r)
+	}
+	if r := f.localCall(openWrite, nil); !r.OK || string(r.Out) != "example-output" {
+		t.Fatalf("local write under its window: %+v", r)
+	}
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	if r := f.remoteCall(openWrite, nil); !r.OK || string(r.Out) != "example-output" {
+		t.Fatalf("remote write under its window: %+v", r)
+	}
+	f.b.mu.Lock()
+	st := f.b.grants.Snapshot()
+	f.b.mu.Unlock()
+	if !st.Open.Equal(local) || st.RemoteOpen["mac-dev"].Until.IsZero() {
+		t.Fatalf("local window changed or remote window missing: %+v", st)
+	}
+	assertAudit(t, f, func(e audit.Event) bool {
+		return e.Type == "unlock" && e.Tier == "open" && e.Duration == 2*time.Hour && e.Detail == "origin mac-dev sets project"
+	})
+}
+
+// The reverse: a remote machine's window serves neither this host's writes
+// nor its no-project reads.
+func TestRemoteOpenDoesNotServeLocal(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	if r := f.localCall(openWrite, nil); r.OK || r.Word != "locked" {
+		t.Fatalf("local write under a remote window: %+v", r)
+	}
+	if r := f.localCall(rpc.Req{Op: "read", Args: []string{testRef}}, nil); r.OK || r.Word != "locked" {
+		t.Fatalf("local no-project read under a remote window: %+v", r)
+	}
+	if r := f.remoteCall(rpc.Req{Op: "read", Args: []string{testRef}}, nil); !r.OK || string(r.Out) != "example-value" {
+		t.Fatalf("remote no-project read under its window: %+v", r)
+	}
+}
+
+// A no-project read, and a ref the manifest does not list, are refused to a
+// remote machine while only this host's window is open.
+func TestRemoteNoProjectReadNeedsOwnWindow(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	if r := f.localCall(rpc.Req{Op: "read", Args: []string{testRef}}, nil); !r.OK {
+		t.Fatalf("local no-project read under its window: %+v", r)
+	}
+	if r := f.remoteCall(rpc.Req{Op: "read", Args: []string{testRef}}, nil); r.OK || r.Word != "locked" {
+		t.Fatalf("remote no-project read under this host's window: %+v", r)
+	}
+	other := "op://" + testVault + "/dddddddddddddddddddddddddd/password"
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Close()
+	r := f.remoteCall(rpc.Req{Op: "read", Args: []string{other}, ProjectLabel: "/Users/x/proj", Reason: "example reason"}, mf)
+	if r.OK || r.Word != "not_approved" || len(f.b.store.Pending()) != 0 {
+		t.Fatalf("remote ref outside the manifest under this host's window: %+v", r)
+	}
+	if r := f.remoteCall(rpc.Req{Op: "whoami"}, nil); r.OK {
+		t.Fatalf("remote whoami under this host's window: %+v", r)
+	}
+}
+
+func TestRemoteStatusShowsOwnWindow(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	if r := f.remoteCall(rpc.Req{Op: "status"}, nil); !r.OK || !r.Status.Open.IsZero() || len(r.Status.OpenSets) != 0 || r.Status.RemoteOpen != nil {
+		t.Fatalf("remote status under this host's window: %+v", r.Status)
+	}
+	f.approve(f.key(), remoteOpenSel("shared", "project"), nil)
+	r := f.remoteCall(rpc.Req{Op: "status"}, nil)
+	if !r.OK || time.Until(r.Status.Open) < time.Hour+50*time.Minute || strings.Join(r.Status.OpenSets, ",") != "project,shared" || r.Status.RemoteOpen != nil {
+		t.Fatalf("remote status: %+v", r.Status)
+	}
+	l := f.localCall(rpc.Req{Op: "status"}, nil)
+	if !l.OK || time.Until(l.Status.Open) > time.Hour || strings.Join(l.Status.OpenSets, ",") != "project" || l.Status.RemoteOpen != nil {
+		t.Fatalf("local status: %+v", l.Status)
+	}
+}
+
+func TestRemoteOpenUnknownName(t *testing.T) {
+	f := remoteFixture(t)
+	w := f.page("/api/begin", map[string]any{"remote_open": map[string]any{"ghost": map[string]any{"duration": "1h", "sets": []string{"project"}}}})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown remote accepted: %d %s", w.Code, w.Body.String())
+	}
+	// The daemon checks the names again under its own lock, in case the
+	// config changed between the page's check and the apply.
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if err := f.b.checkRemoteOpen(&grants.Unlock{RemoteOpen: map[string]grants.OpenSel{"ghost": {Duration: time.Hour, Sets: []string{"project"}}}}); err == nil {
+		t.Fatal("daemon accepted an unknown remote")
+	}
+	if err := f.b.checkRemoteOpen(&grants.Unlock{RemoteOpen: map[string]grants.OpenSel{"mac-dev": {Duration: time.Hour, Sets: []string{"project"}}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The page's summary names the machine by its label.
+func TestRemoteOpenSummary(t *testing.T) {
+	f := remoteFixture(t)
+	w := f.page("/api/begin", remoteOpenSel("shared", "project"))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Open access for Mac (Xcode) (project and shared) for 2h") {
+		t.Fatalf("summary: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Ending one origin's window cancels only the work running under it.
+func TestCancelOpenPerOrigin(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	cancelled := map[string]bool{}
+	if f.b.openWork == nil {
+		f.b.openWork = map[*openInvocation]struct{}{}
+	}
+	for _, origin := range []string{"", "mac-dev"} {
+		target := grants.OpenTier(origin)
+		f.b.openWork[&openInvocation{target: target, lease: f.b.grants.Lease(target), cfg: f.b.cfg, cancel: func() { cancelled[origin] = true }}] = struct{}{}
+	}
+	if err := f.b.lock(grants.Tier("open"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelled[""] || cancelled["mac-dev"] {
+		t.Fatalf("locking this host's window cancelled %v", cancelled)
+	}
+	if err := f.b.lock(grants.OpenTier("mac-dev"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelled["mac-dev"] {
+		t.Fatal("locking the remote window left its work running")
+	}
+}
+
+// A remote caller's "opgate lock open" ends its own window, not this host's.
+func TestRemoteLockOpenIsOwnWindow(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	if r := f.remoteCall(rpc.Req{Op: "lock", Args: []string{"open"}}, nil); !r.OK {
+		t.Fatal(r)
+	}
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if f.b.grants.OpenFor("mac-dev", "project") || !f.b.grants.OpenFor("", "project") {
+		t.Fatal("remote lock open ended the wrong window")
+	}
+}
+
+// A remote window alone keeps the seal open, as this host's does.
+func TestRemoteOpenKeepsSealOpen(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	f.b.lockIdle()
+	if !f.b.seal.Unlocked() {
+		t.Fatal("seal locked under an open remote window")
+	}
+}
+
+// Removing a remote from the config ends its window, so a later entry with
+// the same name does not inherit it.
+func TestReloadDropsRemovedRemoteWindow(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	cfg, err := os.ReadFile(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, f.cfg, strings.Split(string(cfg), "\n[remote.mac-dev]")[0], 0600)
+	if err := f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if f.b.grants.OpenFor("mac-dev", "project") {
+		t.Fatal("removed remote kept its open window")
+	}
+}
+
+// Open access for a remote machine is refused while the sensitive vaults
+// are unclassified, as this host's is.
+func TestUnknownSensitiveInventoryRefusesRemoteOpen(t *testing.T) {
+	f := remoteFixture(t)
+	f.reclassifyOp()
+	f.b.mu.Lock()
+	f.b.names, f.b.writeRoutes = store.NameCache{}, nil
+	f.b.mu.Unlock()
+	w := f.page("/api/begin", remoteOpenSel("project"))
+	if w = f.finish(f.key(), w, nil); w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "cannot classify the sensitive vaults") {
+		t.Fatalf("remote open with unknown sensitive inventory: %d %s", w.Code, w.Body.String())
+	}
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if f.b.grants.OpenFor("mac-dev", "project") {
+		t.Fatal("remote window opened")
+	}
+}
+
+// The page can end one remote machine's window by its lease target name.
+func TestPageLocksRemoteWindow(t *testing.T) {
+	f := remoteFixture(t)
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	f.approve(f.key(), remoteOpenSel("project"), nil)
+	if w := f.page("/api/lock", map[string]string{"kind": "tier", "what": "open:ghost"}); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown remote window: %d", w.Code)
+	}
+	if w := f.page("/api/lock", map[string]string{"kind": "tier", "what": "open:mac-dev"}); w.Code != http.StatusOK {
+		t.Fatalf("lock remote window: %d %s", w.Code, w.Body.String())
+	}
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if f.b.grants.OpenFor("mac-dev", "project") || !f.b.grants.OpenFor("", "project") {
+		t.Fatal("page lock ended the wrong window")
 	}
 }

@@ -347,6 +347,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if err := grants.New(clock{}, nil).Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
 			return nil, err
 		}
+		if err := b.checkRemoteOpen(p.Unlock); err != nil {
+			return nil, err
+		}
 	}
 	if p.PRFRequested && !needKey && len(prf) > 0 {
 		if err := b.provePRFWithoutUnlock(pk, prf, platform); err != nil {
@@ -375,7 +378,7 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 			}
 			return nil, err
 		}
-		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0) && len(b.names.SensitiveUnknown) > 0 {
+		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0 || len(p.Unlock.RemoteOpen) > 0) && len(b.names.SensitiveUnknown) > 0 {
 			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds. To re-enrol the sensitive token, run opgate-admin enroll-token; its approval opens the seal for the enrolment", strings.Join(b.names.SensitiveUnknown, ", "))
 		}
 	}
@@ -577,6 +580,18 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	return nil
 }
 
+// checkRemoteOpen refuses an open window for a machine the current config
+// does not map. The page checks too, but against the config it was built
+// with; this runs under b.mu with the config the grants will apply under.
+func (b *broker) checkRemoteOpen(u *grants.Unlock) error {
+	for name := range u.RemoteOpen {
+		if !slices.ContainsFunc(b.cfg.Remotes, func(r config.Remote) bool { return r.Name == name }) {
+			return fmt.Errorf("open access: unknown remote machine %q", name)
+		}
+	}
+	return nil
+}
+
 // logUnlock writes one event per unlocked tier or item, with its duration.
 func (b *broker) logUnlock(u grants.Unlock, passkey string) {
 	if u.Arm > 0 {
@@ -585,6 +600,11 @@ func (b *broker) logUnlock(u grants.Unlock, passkey string) {
 	if u.Open > 0 {
 		sets := slices.Sorted(slices.Values(u.OpenSets))
 		b.log(audit.Event{Type: "unlock", Passkey: passkey, Tier: "open", Duration: u.Open, Detail: "sets " + strings.Join(sets, ","), Result: "ok"})
+	}
+	for _, name := range slices.Sorted(maps.Keys(u.RemoteOpen)) {
+		o := u.RemoteOpen[name]
+		sets := slices.Sorted(slices.Values(o.Sets))
+		b.log(audit.Event{Type: "unlock", Passkey: passkey, Tier: "open", Duration: o.Duration, Detail: "origin " + name + " sets " + strings.Join(sets, ","), Result: "ok"})
 	}
 	for _, name := range slices.Sorted(maps.Keys(u.Items)) {
 		b.log(audit.Event{Type: "unlock", Passkey: passkey, Item: name, Duration: u.Items[name], Result: "ok"})

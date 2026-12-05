@@ -197,16 +197,19 @@ func parseOpen(req rpc.Req) (openCommand, error) {
 }
 
 type openInvocation struct {
+	target grants.Target // the caller origin's open window
 	lease  grants.Lease
 	cfg    *config.Config
 	cancel context.CancelFunc
 }
 
 // cancelOpenIfChanged is called with the broker mutex held after any change
-// that may revoke or replace the open grant.
+// that may revoke or replace an open grant. Each invocation is checked
+// against its own origin's window, so a change to one origin's window
+// leaves work under another's running.
 func (b *broker) cancelOpenIfChanged() {
-	lease := b.grants.Lease(grants.Tier("open"))
 	for work := range b.openWork {
+		lease := b.grants.Lease(work.target)
 		if work.cfg != b.cfg || work.lease != lease || !time.Now().Before(lease.Expiry) {
 			work.cancel()
 		}
@@ -239,7 +242,7 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 				continue
 			}
 			for _, set := range []string{"project", "shared"} {
-				if a.Sets[set] == "" || !b.grants.OpenFor(set) {
+				if a.Sets[set] == "" || !b.grants.OpenFor(caller.Remote, set) {
 					continue
 				}
 				if token.Account != "" && token.Account != a.Name {
@@ -296,7 +299,8 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 		}
 		cmd.args = append(cmd.args, "--vault="+vaultID)
 	}
-	if (token.Set != "shared" && token.Set != "project") || !b.grants.OpenFor(token.Set) {
+	origin := caller.Remote
+	if (token.Set != "shared" && token.Set != "project") || !b.grants.OpenFor(origin, token.Set) {
 		return failure("locked", "open access is locked")
 	}
 	secret, err := b.seal.Get(tokenName(b.cfg, token))
@@ -315,13 +319,14 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	}
 	cfg := b.cfg
 	runner := b.runner(cfg)
-	lease := b.grants.Lease(grants.Tier("open"))
+	target := grants.OpenTier(origin)
+	lease := b.grants.Lease(target)
 	if !time.Now().Before(lease.Expiry) {
 		return failure("expired", "open access expired")
 	}
 	workCtx, cancel := context.WithDeadline(ctx, lease.Expiry)
 	defer cancel()
-	work := &openInvocation{lease: lease, cfg: cfg, cancel: cancel}
+	work := &openInvocation{target: target, lease: lease, cfg: cfg, cancel: cancel}
 	if b.openWork == nil {
 		b.openWork = make(map[*openInvocation]struct{})
 	}
@@ -351,11 +356,11 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 		if auditErr != nil {
 			return failure("unavailable", "1Password completed the write, but the completion audit failed")
 		}
-		if workCtx.Err() != nil || b.cfg != cfg || b.grants.Lease(grants.Tier("open")) != lease || !b.grants.OpenFor(token.Set) {
+		if workCtx.Err() != nil || b.cfg != cfg || b.grants.Lease(target) != lease || !b.grants.OpenFor(origin, token.Set) {
 			clear(out)
 			return rpc.Resp{OK: true}
 		}
-		b.markUse("open")
+		b.markUse(target.Name)
 		return rpc.Resp{OK: true, Out: out}
 	}
 	if err != nil {
@@ -364,13 +369,13 @@ func (b *broker) openOp(ctx context.Context, caller audit.Caller, req rpc.Req) r
 	if workCtx.Err() != nil {
 		return opFailure(workCtx.Err())
 	}
-	if b.cfg != cfg || b.grants.Lease(grants.Tier("open")) != lease || !b.grants.OpenFor(token.Set) {
+	if b.cfg != cfg || b.grants.Lease(target) != lease || !b.grants.OpenFor(origin, token.Set) {
 		return failure("expired", "open access expired")
 	}
 	if b.writeAudit(event) != nil {
 		return internal()
 	}
-	b.markUse("open")
+	b.markUse(target.Name)
 	return rpc.Resp{OK: true, Out: out}
 }
 

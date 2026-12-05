@@ -725,3 +725,43 @@ func issue(t *testing.T, ch *Challenges, p Payload) string {
 func b64(b []byte) string { return base64RawURL(b) }
 
 func base64RawURL(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+// The passkey signs remote windows: two unlocks that differ only in
+// RemoteOpen (machine, duration or sets) must not share canonical bytes, and
+// an unlock without remote windows keeps its earlier canonical form.
+func TestCanonRemoteOpenSigned(t *testing.T) {
+	mk := func(remote map[string]grants.OpenSel) Payload {
+		return Payload{Action: "unlock", Unlock: &grants.Unlock{Open: time.Hour, OpenSets: []string{"shared"}, RemoteOpen: remote, Items: map[string]time.Duration{}}}
+	}
+	base := Canonical(mk(nil))
+	if bytes.Contains(base, []byte("remote_open")) {
+		t.Fatalf("unlock without remote windows changed shape: %s", base)
+	}
+	seen := map[string]string{"none": string(base)}
+	for name, remote := range map[string]map[string]grants.OpenSel{
+		"mac-dev 1h shared":  {"mac-dev": {Duration: time.Hour, Sets: []string{"shared"}}},
+		"mac-dev 2h shared":  {"mac-dev": {Duration: 2 * time.Hour, Sets: []string{"shared"}}},
+		"mac-dev 1h project": {"mac-dev": {Duration: time.Hour, Sets: []string{"project"}}},
+		"mac-two 1h shared":  {"mac-two": {Duration: time.Hour, Sets: []string{"shared"}}},
+	} {
+		c := string(Canonical(mk(remote)))
+		for other, oc := range seen {
+			if c == oc {
+				t.Errorf("%s and %s canonicalize identically", name, other)
+			}
+		}
+		seen[name] = c
+	}
+	a := Canonical(mk(map[string]grants.OpenSel{"mac-dev": {Duration: time.Hour, Sets: []string{"shared", "project"}}}))
+	b := Canonical(mk(map[string]grants.OpenSel{"mac-dev": {Duration: time.Hour, Sets: []string{"project", "shared"}}}))
+	if !bytes.Equal(a, b) {
+		t.Errorf("set order changed the canonical bytes:\n%s\n%s", a, b)
+	}
+	if !bytes.Contains(a, []byte(`"remote_open":{"mac-dev":{"ns":3600000000000,"sets":["project","shared"]}}`)) {
+		t.Errorf("shape: %s", a)
+	}
+	bad := Payload{Action: "unlock", Unlock: &grants.Unlock{RemoteOpen: map[string]grants.OpenSel{"mac\x00dev": {Duration: time.Hour, Sets: []string{"shared"}}}}}
+	if !errors.Is(bad.Validate(), ErrInvalidPayload) {
+		t.Error("control character in a remote name accepted")
+	}
+}

@@ -872,7 +872,7 @@ func TestLockNeedsNoPasskey(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.json(e.do(http.MethodPost, "/api/lock", map[string]string{"kind": "tier", "what": "arm"}), http.StatusOK, nil)
-	if e.gr.Armed() || !e.gr.OpenFor("shared") {
+	if e.gr.Armed() || !e.gr.OpenFor("", "shared") {
 		t.Fatal("lock arm")
 	}
 	e.json(e.do(http.MethodPost, "/api/lock", map[string]string{"kind": "item", "what": "deploy-ssh"}), http.StatusOK, nil)
@@ -882,11 +882,11 @@ func TestLockNeedsNoPasskey(t *testing.T) {
 	if w := e.do(http.MethodPost, "/api/lock", map[string]string{"what": "no-such"}); w.Code != http.StatusBadRequest {
 		t.Fatalf("unknown lock target: %d", w.Code)
 	}
-	if w := e.do(http.MethodPost, "/api/lock", map[string]string{"kind": "item", "what": "all"}); w.Code != http.StatusBadRequest || !e.gr.OpenFor("shared") {
+	if w := e.do(http.MethodPost, "/api/lock", map[string]string{"kind": "item", "what": "all"}); w.Code != http.StatusBadRequest || !e.gr.OpenFor("", "shared") {
 		t.Fatal("item 'all' was treated as a global lock")
 	}
 	e.json(e.do(http.MethodPost, "/api/lock", map[string]string{"kind": "all"}), http.StatusOK, nil)
-	if e.gr.OpenFor("shared") {
+	if e.gr.OpenFor("", "shared") {
 		t.Fatal("lock all")
 	}
 	if len(e.applied) != 0 {

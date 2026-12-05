@@ -55,8 +55,15 @@ type fakeGrants struct {
 	budget map[string]int
 }
 
-func (g fakeGrants) Armed() bool                { return g.armed }
-func (g fakeGrants) OpenFor(s string) bool      { return g.open[s] }
+func (g fakeGrants) Armed() bool { return g.armed }
+
+// open is keyed by set for this host and by "<origin>|<set>" for a remote.
+func (g fakeGrants) OpenFor(origin, s string) bool {
+	if origin != "" {
+		s = origin + "|" + s
+	}
+	return g.open[s]
+}
 func (g fakeGrants) ItemUnlocked(n string) bool { return g.items[n] }
 func (g fakeGrants) BudgetLeft(n string) int    { return g.budget[n] }
 
@@ -226,6 +233,30 @@ func TestOpenAccessWrites(t *testing.T) {
 			t.Errorf("%s: mode %q", verb, d.Mode)
 		}
 	}
+}
+
+// Open access is per origin: this host's window does not serve a remote
+// caller, neither for a no-project read nor for a write, nor for a ref
+// outside the manifest; a remote's window serves only that remote.
+func TestOpenAccessPerOrigin(t *testing.T) {
+	r := ref(vShared, itemID, "password")
+	for _, verb := range []string{"read", "item.create"} {
+		f := projReq(r)
+		f.req.Project, f.req.Verb, f.req.Origin = nil, verb, "mac-dev"
+		f.g.open["shared"] = true
+		check(t, verb+" remote under local window", f.decide(), false, "locked", false)
+		f.g.open["mac-two|shared"] = true
+		check(t, verb+" remote under another remote's window", f.decide(), false, "locked", false)
+		f.g.open["mac-dev|shared"] = true
+		check(t, verb+" remote under its window", f.decide(), true, "", false)
+		f.req.Origin = ""
+		f.g.open["shared"] = false
+		check(t, verb+" local under remote windows", f.decide(), false, "locked", false)
+	}
+	f := projReq(r)
+	f.req.Project.Refs, f.req.Origin = nil, "mac-dev"
+	f.g.open["shared"] = true
+	check(t, "remote ref outside manifest under local window", f.decide(), false, "not_approved", false)
 }
 
 func TestOpenSetMismatch(t *testing.T) {

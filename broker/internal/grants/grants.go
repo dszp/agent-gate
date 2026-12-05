@@ -7,6 +7,7 @@ package grants
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,15 +25,51 @@ type Unlock struct {
 	Arm      time.Duration
 	Open     time.Duration
 	OpenSets []string // "shared" | "project"; replaces the open sets when Open > 0
-	Items    map[string]time.Duration
+	// RemoteOpen opens a window for each named remote machine, independent of
+	// this host's (Open). Every entry needs a positive duration and a set;
+	// the names are checked against the configured remotes by the caller,
+	// since grants does not hold the config.
+	RemoteOpen map[string]OpenSel
+	Items      map[string]time.Duration
 }
 
-// Status is a point-in-time view. A zero time means locked.
+// OpenSel is one remote machine's open window request.
+type OpenSel struct {
+	Duration time.Duration
+	Sets     []string
+}
+
+// Status is a point-in-time view. A zero time means locked. Open and
+// OpenSets are this host's window; RemoteOpen holds each remote machine's.
 type Status struct {
-	Arm, Open time.Time
-	OpenSets  []string
-	Items     map[string]time.Time
-	Budgets   map[string]int // remaining uses, budget-mode items only
+	Arm, Open  time.Time
+	OpenSets   []string
+	RemoteOpen map[string]OpenStatus `json:",omitempty"`
+	Items      map[string]time.Time
+	Budgets    map[string]int // remaining uses, budget-mode items only
+}
+
+type OpenStatus struct {
+	Until time.Time
+	Sets  []string
+}
+
+// For is the view one origin's caller gets: its own window in Open and
+// OpenSets, and no other origin's window.
+func (st Status) For(origin string) Status {
+	out := st
+	out.RemoteOpen = nil
+	if origin != "" {
+		w := st.RemoteOpen[origin]
+		out.Open, out.OpenSets = w.Until, w.Sets
+	}
+	return out
+}
+
+// openWindow is one origin's open grant.
+type openWindow struct {
+	until time.Time
+	sets  map[string]bool
 }
 
 type State struct {
@@ -41,8 +78,7 @@ type State struct {
 
 	mu        sync.Mutex
 	arm       time.Time
-	open      time.Time
-	openSets  map[string]bool
+	open      map[string]openWindow // by origin; "" is this host
 	items     map[string]time.Time
 	budgets   map[string]int
 	once      map[string]time.Time
@@ -56,7 +92,7 @@ func New(clock Clock, onChange func()) *State {
 	return &State{
 		clock:     clock,
 		onChange:  onChange,
-		openSets:  map[string]bool{},
+		open:      map[string]openWindow{},
 		items:     map[string]time.Time{},
 		budgets:   map[string]int{},
 		once:      map[string]time.Time{},
@@ -83,17 +119,18 @@ func (s *State) Apply(u Unlock, tiers map[string]config.Tier, items map[string]c
 			return fmt.Errorf("arm duration %s exceeds max %s", u.Arm, tiers["arm"].Max)
 		}
 	}
-	for _, set := range u.OpenSets {
-		if set != "shared" && set != "project" {
-			return fmt.Errorf("unknown open set %q", set)
-		}
+	if err := checkOpen(u.Open, u.OpenSets, tiers); err != nil {
+		return err
 	}
-	if u.Open > 0 {
-		if t, ok := tiers["open"]; !ok || u.Open > t.Max {
-			return fmt.Errorf("open duration %s exceeds max %s", u.Open, tiers["open"].Max)
+	for name, o := range u.RemoteOpen {
+		if name == "" {
+			return fmt.Errorf("remote open needs a machine name")
 		}
-		if len(u.OpenSets) == 0 {
-			return fmt.Errorf("open requires at least one set")
+		if o.Duration <= 0 {
+			return fmt.Errorf("open access for %s: duration must be positive", name)
+		}
+		if err := checkOpen(o.Duration, o.Sets, tiers); err != nil {
+			return fmt.Errorf("open access for %s: %w", name, err)
 		}
 	}
 	for name, d := range u.Items {
@@ -121,12 +158,11 @@ func (s *State) Apply(u Unlock, tiers map[string]config.Tier, items map[string]c
 		changed = true
 	}
 	if u.Open > 0 {
-		s.open = now.Add(u.Open)
-		s.replace(Tier("open"))
-		s.openSets = map[string]bool{}
-		for _, set := range u.OpenSets {
-			s.openSets[set] = true
-		}
+		s.setOpen("", now.Add(u.Open), u.OpenSets)
+		changed = true
+	}
+	for name, o := range u.RemoteOpen {
+		s.setOpen(name, now.Add(o.Duration), o.Sets)
 		changed = true
 	}
 	for name, d := range u.Items {
@@ -144,16 +180,49 @@ func (s *State) Apply(u Unlock, tiers map[string]config.Tier, items map[string]c
 	return nil
 }
 
+// checkOpen validates one open window: a positive duration within the open
+// tier's max needs at least one set, and only shared and project can open.
+func checkOpen(d time.Duration, sets []string, tiers map[string]config.Tier) error {
+	for _, set := range sets {
+		if set != "shared" && set != "project" {
+			return fmt.Errorf("unknown open set %q", set)
+		}
+	}
+	if d > 0 {
+		if t, ok := tiers["open"]; !ok || d > t.Max {
+			return fmt.Errorf("open duration %s exceeds max %s", d, tiers["open"].Max)
+		}
+		if len(sets) == 0 {
+			return fmt.Errorf("open requires at least one set")
+		}
+	}
+	return nil
+}
+
+// setOpen replaces origin's window, so in-flight work under the old one is
+// cancelled (its lease no longer matches). It needs s.mu.
+func (s *State) setOpen(origin string, until time.Time, sets []string) {
+	w := openWindow{until: until, sets: map[string]bool{}}
+	for _, set := range sets {
+		w.sets[set] = true
+	}
+	s.open[origin] = w
+	s.replace(OpenTier(origin))
+}
+
 func (s *State) Armed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return live(s.arm, s.clock.Now())
 }
 
-func (s *State) OpenFor(set string) bool {
+// OpenFor reports whether origin's own window is open for set. origin is ""
+// for this host or a remote machine's name; no other origin's window counts.
+func (s *State) OpenFor(origin, set string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return live(s.open, s.clock.Now()) && s.openSets[set]
+	w, ok := s.open[origin]
+	return ok && live(w.until, s.clock.Now()) && w.sets[set]
 }
 
 func (s *State) ItemUnlocked(name string) bool {
@@ -214,6 +283,27 @@ func (s *State) BudgetLeft(item string) int {
 type Target struct{ Kind, Name string }
 
 func Tier(name string) Target { return Target{"tier", name} }
+
+// OpenTier is the lease and lock target of origin's open window. This host's
+// stays Tier("open"), so existing selectors and audit records are unchanged.
+func OpenTier(origin string) Target {
+	if origin == "" {
+		return Tier("open")
+	}
+	return Tier("open:" + origin)
+}
+
+// openOrigin reports which origin's window target names, if any.
+func openOrigin(target Target) (string, bool) {
+	if target.Kind != "tier" {
+		return "", false
+	}
+	if target.Name == "open" {
+		return "", true
+	}
+	origin, ok := strings.CutPrefix(target.Name, "open:")
+	return origin, ok && origin != ""
+}
 func Item(name string) Target { return Target{"item", name} }
 func All() Target             { return Target{"all", ""} }
 
@@ -242,11 +332,13 @@ func (s *State) replace(target Target) {
 func (s *State) Lease(target Target) Lease {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	expiry := s.items[target.Name]
-	if target == Tier("arm") {
+	var expiry time.Time
+	if origin, ok := openOrigin(target); ok {
+		expiry = s.open[origin].until
+	} else if target == Tier("arm") {
 		expiry = s.arm
-	} else if target == Tier("open") {
-		expiry = s.open
+	} else if target.Kind == "item" {
+		expiry = s.items[target.Name]
 	}
 	return Lease{s.instances[target], expiry}
 }
@@ -257,9 +349,9 @@ func (s *State) Lock(target Target) bool {
 	changed := false
 	switch target {
 	case All():
-		changed = !s.arm.IsZero() || !s.open.IsZero() || len(s.items) > 0 || len(s.once) > 0
-		s.arm, s.open = time.Time{}, time.Time{}
-		clear(s.openSets)
+		changed = !s.arm.IsZero() || len(s.open) > 0 || len(s.items) > 0 || len(s.once) > 0
+		s.arm = time.Time{}
+		clear(s.open)
 		clear(s.items)
 		clear(s.budgets)
 		clear(s.once)
@@ -267,12 +359,11 @@ func (s *State) Lock(target Target) bool {
 	case Tier("arm"):
 		changed = !s.arm.IsZero()
 		s.arm = time.Time{}
-	case Tier("open"):
-		changed = !s.open.IsZero()
-		s.open = time.Time{}
-		clear(s.openSets)
 	default:
-		if target.Kind == "item" {
+		if origin, ok := openOrigin(target); ok {
+			_, changed = s.open[origin]
+			delete(s.open, origin)
+		} else if target.Kind == "item" {
 			_, changed = s.items[target.Name]
 			delete(s.items, target.Name)
 			delete(s.budgets, target.Name)
@@ -292,12 +383,23 @@ func (s *State) Snapshot() Status {
 	if live(s.arm, now) {
 		st.Arm = s.arm
 	}
-	if live(s.open, now) {
-		st.Open = s.open
-		for set := range s.openSets {
-			st.OpenSets = append(st.OpenSets, set)
+	for origin, w := range s.open {
+		if !live(w.until, now) {
+			continue
 		}
-		sort.Strings(st.OpenSets)
+		sets := make([]string, 0, len(w.sets))
+		for set := range w.sets {
+			sets = append(sets, set)
+		}
+		sort.Strings(sets)
+		if origin == "" {
+			st.Open, st.OpenSets = w.until, sets
+			continue
+		}
+		if st.RemoteOpen == nil {
+			st.RemoteOpen = map[string]OpenStatus{}
+		}
+		st.RemoteOpen[origin] = OpenStatus{w.until, sets}
 	}
 	for name, exp := range s.items {
 		if live(exp, now) {
@@ -345,7 +447,9 @@ func (s *State) NextExpiry() (time.Time, bool) {
 		}
 	}
 	consider(s.arm)
-	consider(s.open)
+	for _, w := range s.open {
+		consider(w.until)
+	}
 	for _, t := range s.items {
 		consider(t)
 	}
@@ -367,10 +471,12 @@ func (s *State) Sweep() []Target {
 		s.arm, changed = time.Time{}, true
 		expired = append(expired, Tier("arm"))
 	}
-	if !s.open.IsZero() && !live(s.open, now) {
-		s.open, changed = time.Time{}, true
-		expired = append(expired, Tier("open"))
-		s.openSets = map[string]bool{}
+	for origin, w := range s.open {
+		if !live(w.until, now) {
+			delete(s.open, origin)
+			expired = append(expired, OpenTier(origin))
+			changed = true
+		}
 	}
 	for name, exp := range s.items {
 		if !live(exp, now) {

@@ -46,7 +46,7 @@ func TestApplyRejectsOverMax(t *testing.T) {
 	if err := s.Apply(Unlock{Arm: time.Hour, Open: 13 * time.Hour, OpenSets: []string{"shared"}}, tiers, items); err == nil {
 		t.Fatal("want error for open 13h")
 	}
-	if s.Armed() || s.OpenFor("shared") || *n != 0 {
+	if s.Armed() || s.OpenFor("", "shared") || *n != 0 {
 		t.Fatal("state changed after rejected Apply")
 	}
 	if err := s.Apply(Unlock{Items: map[string]time.Duration{"a": time.Hour, "b": 3 * time.Hour}}, tiers, items); err == nil {
@@ -95,11 +95,11 @@ func TestExpiryBoundary(t *testing.T) {
 	s, c, _ := newState()
 	must(t, s.Apply(Unlock{Arm: time.Hour, Open: time.Hour, OpenSets: []string{"shared"}, Items: map[string]time.Duration{"a": time.Hour}}, tiers, items))
 	c.Advance(time.Hour - time.Nanosecond)
-	if !s.Armed() || !s.OpenFor("shared") || !s.ItemUnlocked("a") {
+	if !s.Armed() || !s.OpenFor("", "shared") || !s.ItemUnlocked("a") {
 		t.Fatal("should be live 1ns before expiry")
 	}
 	c.Advance(time.Nanosecond)
-	if s.Armed() || s.OpenFor("shared") || s.ItemUnlocked("a") {
+	if s.Armed() || s.OpenFor("", "shared") || s.ItemUnlocked("a") {
 		t.Fatal("should be locked at expiry")
 	}
 }
@@ -107,11 +107,11 @@ func TestExpiryBoundary(t *testing.T) {
 func TestOpenSets(t *testing.T) {
 	s, _, _ := newState()
 	must(t, s.Apply(Unlock{Open: time.Hour, OpenSets: []string{"project"}}, tiers, items))
-	if !s.OpenFor("project") || s.OpenFor("shared") {
+	if !s.OpenFor("", "project") || s.OpenFor("", "shared") {
 		t.Fatal("only project should be open")
 	}
 	must(t, s.Apply(Unlock{Open: time.Hour, OpenSets: []string{"shared"}}, tiers, items))
-	if s.OpenFor("project") || !s.OpenFor("shared") {
+	if s.OpenFor("", "project") || !s.OpenFor("", "shared") {
 		t.Fatal("reapply should replace sets")
 	}
 }
@@ -131,7 +131,7 @@ func TestLockAll(t *testing.T) {
 	s.GrantOnce("k")
 	before := atomic.LoadInt32(n)
 	s.Lock(LockTarget(""))
-	if s.Armed() || s.OpenFor("shared") || s.ItemUnlocked("a") || s.ItemUnlocked("bud") || s.BudgetLeft("bud") != 0 || s.UseOnce("k") {
+	if s.Armed() || s.OpenFor("", "shared") || s.ItemUnlocked("a") || s.ItemUnlocked("bud") || s.BudgetLeft("bud") != 0 || s.UseOnce("k") {
 		t.Fatal("not fully locked")
 	}
 	if atomic.LoadInt32(n) != before+1 {
@@ -147,7 +147,7 @@ func TestLockSelective(t *testing.T) {
 	s, _, _ := newState()
 	must(t, s.Apply(Unlock{Arm: time.Hour, Open: time.Hour, OpenSets: []string{"shared"}, Items: map[string]time.Duration{"a": time.Hour, "b": time.Hour}}, tiers, items))
 	s.Lock(LockTarget("arm"))
-	if s.Armed() || !s.OpenFor("shared") || !s.ItemUnlocked("a") {
+	if s.Armed() || !s.OpenFor("", "shared") || !s.ItemUnlocked("a") {
 		t.Fatal("arm lock leaked")
 	}
 	s.Lock(LockTarget("a"))
@@ -155,7 +155,7 @@ func TestLockSelective(t *testing.T) {
 		t.Fatal("item lock wrong")
 	}
 	s.Lock(LockTarget("open"))
-	if s.OpenFor("shared") || len(s.Snapshot().OpenSets) != 0 {
+	if s.OpenFor("", "shared") || len(s.Snapshot().OpenSets) != 0 {
 		t.Fatal("open lock wrong")
 	}
 }
@@ -373,5 +373,100 @@ func TestTypedLocksDoNotConfuseItemAndTier(t *testing.T) {
 	s.Lock(Item("arm"))
 	if !s.Armed() || s.ItemUnlocked("arm") {
 		t.Fatal("item lock affected the arm tier")
+	}
+}
+
+// Each origin's open window is its own grant: a window for this host never
+// serves a remote machine, and one remote's window serves neither this host
+// nor another remote.
+func TestOpenPerOrigin(t *testing.T) {
+	s, c, _ := newState()
+	must(t, s.Apply(Unlock{Open: time.Hour, OpenSets: []string{"shared"}}, tiers, items))
+	if !s.OpenFor("", "shared") || s.OpenFor("mac-dev", "shared") {
+		t.Fatal("local window served a remote origin")
+	}
+	must(t, s.Apply(Unlock{RemoteOpen: map[string]OpenSel{"mac-dev": {Duration: 3 * time.Hour, Sets: []string{"project"}}}}, tiers, items))
+	if s.OpenFor("", "project") || !s.OpenFor("mac-dev", "project") || s.OpenFor("mac-dev", "shared") || s.OpenFor("other", "project") {
+		t.Fatal("remote window leaked across origins")
+	}
+	if !s.OpenFor("", "shared") {
+		t.Fatal("remote unlock changed the local window")
+	}
+	local, remote := s.Lease(OpenTier("")), s.Lease(OpenTier("mac-dev"))
+	if !local.Expiry.Equal(t0.Add(time.Hour)) || !remote.Expiry.Equal(t0.Add(3*time.Hour)) || local.ID == remote.ID {
+		t.Fatalf("leases not independent: local %+v remote %+v", local, remote)
+	}
+	if OpenTier("") != Tier("open") {
+		t.Fatal("this host's open target changed")
+	}
+	st := s.Snapshot()
+	if got := st.RemoteOpen["mac-dev"]; !got.Until.Equal(t0.Add(3*time.Hour)) || len(got.Sets) != 1 || got.Sets[0] != "project" {
+		t.Fatalf("snapshot remote = %+v", st.RemoteOpen)
+	}
+	if mine := st.For("mac-dev"); !mine.Open.Equal(t0.Add(3*time.Hour)) || len(mine.OpenSets) != 1 || mine.OpenSets[0] != "project" || mine.RemoteOpen != nil {
+		t.Fatalf("remote view = %+v", mine)
+	}
+	if mine := st.For(""); !mine.Open.Equal(t0.Add(time.Hour)) || mine.RemoteOpen != nil {
+		t.Fatalf("local view = %+v", mine)
+	}
+	c.Advance(time.Hour)
+	if s.OpenFor("", "shared") || !s.OpenFor("mac-dev", "project") {
+		t.Fatal("expiries not independent")
+	}
+	if exp := s.Sweep(); len(exp) != 1 || exp[0] != OpenTier("") {
+		t.Fatalf("sweep = %+v", exp)
+	}
+	if next, ok := s.NextExpiry(); !ok || !next.Equal(t0.Add(3*time.Hour)) {
+		t.Fatalf("next expiry = %v %v", next, ok)
+	}
+	c.Advance(2 * time.Hour)
+	if exp := s.Sweep(); len(exp) != 1 || exp[0] != OpenTier("mac-dev") {
+		t.Fatalf("sweep = %+v", exp)
+	}
+	if len(s.Snapshot().RemoteOpen) != 0 {
+		t.Fatal("expired remote window still listed")
+	}
+}
+
+func TestRemoteOpenValidation(t *testing.T) {
+	s, _, n := newState()
+	for name, u := range map[string]Unlock{
+		"over max":   {RemoteOpen: map[string]OpenSel{"mac-dev": {Duration: 13 * time.Hour, Sets: []string{"shared"}}}},
+		"no sets":    {RemoteOpen: map[string]OpenSel{"mac-dev": {Duration: time.Hour}}},
+		"sensitive":  {RemoteOpen: map[string]OpenSel{"mac-dev": {Duration: time.Hour, Sets: []string{"sensitive"}}}},
+		"zero":       {RemoteOpen: map[string]OpenSel{"mac-dev": {Sets: []string{"shared"}}}},
+		"empty name": {RemoteOpen: map[string]OpenSel{"": {Duration: time.Hour, Sets: []string{"shared"}}}},
+		"with bad local": {Open: 13 * time.Hour, OpenSets: []string{"shared"},
+			RemoteOpen: map[string]OpenSel{"mac-dev": {Duration: time.Hour, Sets: []string{"shared"}}}},
+	} {
+		if err := s.Apply(u, tiers, items); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if s.OpenFor("mac-dev", "shared") || *n != 0 {
+		t.Fatal("state changed after rejected Apply")
+	}
+}
+
+func TestLockClearsRemoteOpen(t *testing.T) {
+	s, _, _ := newState()
+	remote := map[string]OpenSel{"mac-dev": {Duration: time.Hour, Sets: []string{"shared"}}, "mac-two": {Duration: time.Hour, Sets: []string{"shared"}}}
+	must(t, s.Apply(Unlock{Open: time.Hour, OpenSets: []string{"shared"}, RemoteOpen: remote}, tiers, items))
+	before := s.Lease(OpenTier("mac-two"))
+	if !s.Lock(OpenTier("mac-dev")) || s.OpenFor("mac-dev", "shared") || !s.OpenFor("mac-two", "shared") || !s.OpenFor("", "shared") {
+		t.Fatal("locking one remote window touched another origin")
+	}
+	if s.Lease(OpenTier("mac-two")) != before {
+		t.Fatal("locking one remote window replaced another's lease")
+	}
+	if !s.Lock(Tier("open")) || s.OpenFor("", "shared") || !s.OpenFor("mac-two", "shared") {
+		t.Fatal("locking this host's window touched a remote window")
+	}
+	must(t, s.Apply(Unlock{RemoteOpen: remote}, tiers, items))
+	if !s.Lock(All()) || s.OpenFor("mac-dev", "shared") || s.OpenFor("mac-two", "shared") || len(s.Snapshot().RemoteOpen) != 0 {
+		t.Fatal("lock all left a remote window")
+	}
+	if (s.Lease(OpenTier("mac-dev")) != Lease{}) {
+		t.Fatal("lock all left a remote lease")
 	}
 }

@@ -43,7 +43,7 @@ func TestRefIDNeedsNoGrantAndCoversSensitiveVaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.b.mu.Unlock()
-	if f.b.grants.OpenFor("project") || f.b.grants.Armed() {
+	if f.b.grants.OpenFor("", "project") || f.b.grants.Armed() {
 		t.Fatal("fixture unexpectedly has a grant")
 	}
 	r := f.refID(byName, "op://Example project/"+testItem+"/Password")

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 )
 
 func (b *broker) markUse(label string) {
@@ -20,6 +21,10 @@ func (b *broker) warnExpiring() time.Time {
 	st := b.grants.Snapshot()
 	active := st.Items
 	active["arm"], active["open"] = st.Arm, st.Open
+	// markUse labels a remote window by its lease target name.
+	for name, w := range st.RemoteOpen {
+		active[grants.OpenTier(name).Name] = w.Until
+	}
 	now := time.Now()
 	var next time.Time
 	for label, last := range b.recentUse {

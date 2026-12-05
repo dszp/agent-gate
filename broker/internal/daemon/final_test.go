@@ -432,7 +432,7 @@ func TestUnknownSensitiveInventoryRefusesArm(t *testing.T) {
 	if p := strings.Join(f.b.pendingSetup(), "\n"); !strings.Contains(p, "sensitive vaults of account example are unknown") {
 		t.Fatalf("pending setup: %q", p)
 	}
-	d := f.b.decide(rpc.Req{Op: "read"}, nil, refRequest{ref: mustRef(t, testRef), target: mustRef(t, testRef), account: "example", route: opcli.TokenKey{Account: "example", Set: "project"}, tokenName: "project"}, false)
+	d := f.b.decide("", rpc.Req{Op: "read"}, nil, refRequest{ref: mustRef(t, testRef), target: mustRef(t, testRef), account: "example", route: opcli.TokenKey{Account: "example", Set: "project"}, tokenName: "project"}, false)
 	if d.Allow || d.Word != "locked" {
 		t.Fatalf("decision for a vault of an unclassified account: %+v", d)
 	}

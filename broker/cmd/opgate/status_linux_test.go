@@ -65,3 +65,18 @@ func TestStatusJSONUnchanged(t *testing.T) {
 		t.Fatalf("--json changed the output: %q", got)
 	}
 }
+
+// The owner's status lists each remote machine's open window after this
+// host's, by name.
+func TestStatusListsRemoteWindows(t *testing.T) {
+	old := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = old })
+	raw := `{"Arm":"0001-01-01T00:00:00Z","Open":"0001-01-01T00:00:00Z","OpenSets":null,
+"RemoteOpen":{"mac-two":{"Until":"2026-11-30T13:00:00Z","Sets":["shared"]},"mac-dev":{"Until":"2026-11-30T12:00:00Z","Sets":["shared","project"]}},
+"Items":{},"Budgets":{}}`
+	want := "Arm: off\nOpen: off\nOpen for mac-dev: until 2026-11-30 12:00 UTC (sets: project, shared)\nOpen for mac-two: until 2026-11-30 13:00 UTC (sets: shared)\n"
+	if got := statusOut(t, raw); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}

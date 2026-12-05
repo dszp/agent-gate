@@ -83,7 +83,9 @@ type Vaults interface {
 
 type Grants interface {
 	Armed() bool
-	OpenFor(set string) bool
+	// OpenFor reports whether origin's own open window covers set; origin
+	// is "" for this host or a remote machine's name.
+	OpenFor(origin, set string) bool
 	ItemUnlocked(item string) bool
 	BudgetLeft(item string) int
 }
@@ -105,6 +107,7 @@ type Request struct {
 	OnceAvailable bool
 	Resolved      *manifest.Ref // canonical target resolved by the daemon for this request
 	Account       string        // optional: restrict vault resolution to this account
+	Origin        string        // "" for this host, else the remote machine's name; picks the open window
 }
 
 type Decision struct {
@@ -170,7 +173,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 	// open access, which the same user could use from outside the tree. With
 	// open access off, say why nothing was served rather than "locked".
 	if req.Project != nil && !inManifest(req.Project, *req.Ref) {
-		if !d.Grants.OpenFor(setShared) && !d.Grants.OpenFor(setProject) {
+		if !d.Grants.OpenFor(req.Origin, setShared) && !d.Grants.OpenFor(req.Origin, setProject) {
 			return refuse(WordNotApproved, "reference is not in the project manifest")
 		}
 		req.Project = nil
@@ -179,7 +182,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 	// Without a project, only open access or a one-time grant can serve
 	// anything. Say so before resolving, so a locked broker answers every
 	// ref identically.
-	if req.Project == nil && !req.OnceAvailable && !d.Grants.OpenFor(setShared) && !d.Grants.OpenFor(setProject) {
+	if req.Project == nil && !req.OnceAvailable && !d.Grants.OpenFor(req.Origin, setShared) && !d.Grants.OpenFor(req.Origin, setProject) {
 		return refuse(WordLocked, detailLocked)
 	}
 
@@ -253,7 +256,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 	if res.tok.Set != setShared && res.tok.Set != setProject {
 		return res.refuse(WordLocked, detailLocked)
 	}
-	if !d.Grants.OpenFor(res.tok.Set) {
+	if !d.Grants.OpenFor(req.Origin, res.tok.Set) {
 		return res.refuse(WordLocked, detailLocked)
 	}
 	return res.allow(ModeOpen, false)

@@ -327,7 +327,7 @@ func maxTime(a, b time.Time) time.Time {
 
 func (b *broker) lockIdle() {
 	st := b.grants.Snapshot()
-	if st.Arm.IsZero() && st.Open.IsZero() && len(st.Items) == 0 && len(b.onceKeys) == 0 {
+	if st.Arm.IsZero() && st.Open.IsZero() && len(st.RemoteOpen) == 0 && len(st.Items) == 0 && len(b.onceKeys) == 0 {
 		b.seal.Lock()
 	}
 }
@@ -630,6 +630,14 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	for _, tier := range []string{"arm", "open"} {
 		if b.cfg.Tiers[tier] != cfg.Tiers[tier] {
 			b.grants.Lock(grants.Tier(tier))
+		}
+	}
+	// A remote window ends when the open tier changes, as this host's does,
+	// and when its [remote.*] entry is removed or changed, so a machine
+	// later configured under the same name does not inherit the window.
+	for _, r := range b.cfg.Remotes {
+		if b.cfg.Tiers["open"] != cfg.Tiers["open"] || !slices.Contains(cfg.Remotes, r) {
+			b.grants.Lock(grants.OpenTier(r.Name))
 		}
 	}
 	if b.cfg.PushoverUser != cfg.PushoverUser || b.cfg.NotifyMax != cfg.NotifyMax || b.cfg.NotifyWindow != cfg.NotifyWindow {

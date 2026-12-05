@@ -1228,14 +1228,17 @@ type presetSel struct {
 // selection is what the owner ticked. IDs select server-side records; no
 // project, ref or label text is taken from it.
 type selection struct {
-	Approve       []string          `json:"approve"`
-	Arm           string            `json:"arm"`
-	Open          *openSel          `json:"open"`
-	Items         map[string]string `json:"items"`
-	Preset        *presetSel        `json:"preset"`
-	Revoke        []string          `json:"revoke"`
-	AddPasskey    string            `json:"addPasskey"`
-	RemovePasskey string            `json:"removePasskey"`
+	Approve []string `json:"approve"`
+	Arm     string   `json:"arm"`
+	Open    *openSel `json:"open"`
+	// RemoteOpen opens a window for each named remote machine, separate
+	// from this host's (Open).
+	RemoteOpen    map[string]*openSel `json:"remote_open"`
+	Items         map[string]string   `json:"items"`
+	Preset        *presetSel          `json:"preset"`
+	Revoke        []string            `json:"revoke"`
+	AddPasskey    string              `json:"addPasskey"`
+	RemovePasskey string              `json:"removePasskey"`
 }
 
 // line is one entry of the confirmation shown before the passkey prompt.
@@ -1365,7 +1368,7 @@ func needsSealed(p approve.Payload, x buildExtra) bool {
 func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 	x := buildExtra{pending: map[string]store.Pending{}}
 	now := s.d.Clock.Now()
-	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.Items) > 0 || sel.Preset != nil
+	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil
 	groups := 0
 	for _, on := range []bool{general, len(sel.Revoke) > 0, sel.AddPasskey != "", sel.RemovePasskey != ""} {
 		if on {
@@ -1445,7 +1448,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			if !ok {
 				return approve.Payload{}, x, bad("admin request is no longer pending")
 			}
-			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.Items) > 0 || sel.Preset != nil {
+			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil {
 				return approve.Payload{}, x, bad("approve an admin request on its own")
 			}
 			admin.Once = []string{id}
@@ -1513,21 +1516,45 @@ func (s *server) buildUnlock(sel selection, requested map[string]time.Duration) 
 			return nil, bad("daily arm: %v", err)
 		}
 	}
-	if o := sel.Open; o != nil {
-		if u.Open, err = parseDur(o.Duration, tiers["open"].Max); err != nil {
-			return nil, bad("open access: %v", err)
+	open := func(o *openSel) (time.Duration, []string, error) {
+		if o == nil {
+			return 0, nil, bad("open access: choose a duration and sets")
+		}
+		d, err := parseDur(o.Duration, tiers["open"].Max)
+		if err != nil {
+			return 0, nil, bad("open access: %v", err)
 		}
 		if len(o.Sets) == 0 {
-			return nil, bad("open access: choose shared, project or both")
+			return 0, nil, bad("open access: choose shared, project or both")
 		}
+		var sets []string
 		for _, set := range o.Sets {
 			if set != "shared" && set != "project" {
-				return nil, bad("open access: unknown set")
+				return 0, nil, bad("open access: unknown set")
 			}
-			if !slices.Contains(u.OpenSets, set) {
-				u.OpenSets = append(u.OpenSets, set)
+			if !slices.Contains(sets, set) {
+				sets = append(sets, set)
 			}
 		}
+		return d, sets, nil
+	}
+	if sel.Open != nil {
+		if u.Open, u.OpenSets, err = open(sel.Open); err != nil {
+			return nil, err
+		}
+	}
+	for _, name := range sortedKeys(sel.RemoteOpen) {
+		if !slices.ContainsFunc(s.d.Config.Remotes, func(r config.Remote) bool { return r.Name == name }) {
+			return nil, bad("open access: unknown remote machine")
+		}
+		d, sets, err := open(sel.RemoteOpen[name])
+		if err != nil {
+			return nil, err
+		}
+		if u.RemoteOpen == nil {
+			u.RemoteOpen = map[string]grants.OpenSel{}
+		}
+		u.RemoteOpen[name] = grants.OpenSel{Duration: d, Sets: sets}
 	}
 	item := func(name, dur string) error {
 		it, ok := s.d.Items.Items[name]
@@ -1574,7 +1601,7 @@ func (s *server) buildUnlock(sel selection, requested map[string]time.Duration) 
 			u.Items[name] = requested[name]
 		}
 	}
-	if u.Arm == 0 && u.Open == 0 && len(u.Items) == 0 {
+	if u.Arm == 0 && u.Open == 0 && len(u.RemoteOpen) == 0 && len(u.Items) == 0 {
 		return nil, nil
 	}
 	return &u, nil
@@ -1637,6 +1664,18 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			sets := append([]string{}, u.OpenSets...)
 			sort.Strings(sets)
 			add("Unlock", false, "", "", "Open access ("+strings.Join(sets, " and ")+") for "+fmtDur(u.Open))
+		}
+		for _, name := range sortedKeys(u.RemoteOpen) {
+			o := u.RemoteOpen[name]
+			label := name
+			for _, r := range s.d.Config.Remotes {
+				if r.Name == name {
+					label = r.Label
+				}
+			}
+			sets := append([]string{}, o.Sets...)
+			sort.Strings(sets)
+			add("Unlock", false, "", "", "Open access for "+label+" ("+strings.Join(sets, " and ")+") for "+fmtDur(o.Duration))
 		}
 		for _, k := range sortedKeys(u.Items) {
 			it := s.d.Items.Items[k]
@@ -2001,7 +2040,10 @@ func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 		}
 		ev.Tier = "all"
 	case "tier":
-		if target.Name != "arm" && target.Name != "open" {
+		// "open:<name>" is a remote machine's open window.
+		remote, isRemote := strings.CutPrefix(target.Name, "open:")
+		known := isRemote && slices.ContainsFunc(s.d.Config.Remotes, func(r config.Remote) bool { return r.Name == remote })
+		if target.Name != "arm" && target.Name != "open" && !known {
 			apiError(w, http.StatusBadRequest, "unknown lock target")
 			return
 		}

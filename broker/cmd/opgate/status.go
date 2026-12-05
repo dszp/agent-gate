@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -11,11 +12,15 @@ import (
 // statusJSON is the daemon's status answer: grants.Status plus setup work
 // still pending.
 type statusJSON struct {
-	Arm, Open time.Time
-	OpenSets  []string
-	Items     map[string]time.Time
-	Budgets   map[string]int
-	Pending   []string `json:"pending"`
+	Arm, Open  time.Time
+	OpenSets   []string
+	RemoteOpen map[string]struct {
+		Until time.Time
+		Sets  []string
+	}
+	Items   map[string]time.Time
+	Budgets map[string]int
+	Pending []string `json:"pending"`
 }
 
 // formatStatus turns the daemon's JSON status into plain lines in local
@@ -37,6 +42,14 @@ func formatStatus(raw string) (string, error) {
 	} else {
 		sets := slices.Sorted(slices.Values(s.OpenSets))
 		fmt.Fprintf(&b, "Open: %s (sets: %s)\n", at(s.Open), strings.Join(sets, ", "))
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.RemoteOpen)) {
+		w := s.RemoteOpen[name]
+		if w.Until.IsZero() {
+			continue
+		}
+		sets := slices.Sorted(slices.Values(w.Sets))
+		fmt.Fprintf(&b, "Open for %s: %s (sets: %s)\n", name, at(w.Until), strings.Join(sets, ", "))
 	}
 	names := make([]string, 0, len(s.Items))
 	for n := range s.Items {

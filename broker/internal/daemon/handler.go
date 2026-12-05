@@ -238,7 +238,8 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	b.mu.Lock()
 	switch req.Op {
 	case "status":
-		s := b.grants.Snapshot()
+		// A caller sees its own origin's open window, never another's.
+		s := b.grants.Snapshot().For(caller.Remote)
 		// Every configured item is listed, locked or not, so an agent can
 		// name the one to request.
 		kinds, modes := map[string]string{}, map[string]string{}
@@ -269,7 +270,13 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		if len(req.Args) > 0 {
 			what = req.Args[0]
 		}
-		err := b.lock(grants.LockTarget(what), &caller)
+		target := grants.LockTarget(what)
+		if target == grants.Tier("open") {
+			// "open" names the caller's own window; a remote machine
+			// cannot end this host's open access by that name.
+			target = grants.OpenTier(caller.Remote)
+		}
+		err := b.lock(target, &caller)
 		b.mu.Unlock()
 		if err != nil {
 			return failure("not_found", err.Error()), nil
@@ -305,7 +312,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		return rpc.Resp{OK: true, Out: req.Stdin, Values: map[string]string{}}, nil
 	}
 
-	if res := b.resolveRefs(ctx, req, p, refs); res.Word != "" {
+	if res := b.resolveRefs(ctx, req, caller.Remote, p, refs); res.Word != "" {
 		return res, nil
 	}
 	end := time.Now().Add(wait)
@@ -337,7 +344,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		var refused rpc.Resp
 		decisions := make([]policy.Decision, len(refs))
 		for i, r := range refs {
-			d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.String())]))
+			d := b.decide(caller.Remote, req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.String())]))
 			decisions[i] = d
 			if d.Allow {
 				continue
@@ -363,7 +370,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 				b.mu.Unlock()
 				return rpc.Resp{OK: true, Out: []byte("available\n")}, nil
 			}
-			res := b.serveRefs(ctx, req, p, refs, decisions, once, event, &commit) // releases b.mu
+			res := b.serveRefs(ctx, req, caller.Remote, p, refs, decisions, once, event, &commit) // releases b.mu
 			return res, commit
 		}
 		if wait > 0 && !holding && b.nwait >= min(3, b.cfg.MaxWaiters) {
@@ -455,9 +462,11 @@ func (b *broker) logLimited(e audit.Event) {
 	b.log(e)
 }
 
-func (b *broker) decide(req rpc.Req, p *manifest.Project, r refRequest, once bool) policy.Decision {
+// decide needs the caller's origin ("" for this host) so open access is
+// checked against that origin's own window.
+func (b *broker) decide(origin string, req rpc.Req, p *manifest.Project, r refRequest, once bool) policy.Decision {
 	target := r.target
-	q := policy.Request{Verb: req.Op, Project: p, Ref: &r.ref, Resolved: &target, Reason: req.Reason, Account: r.account, OnceAvailable: once}
+	q := policy.Request{Verb: req.Op, Project: p, Ref: &r.ref, Resolved: &target, Reason: req.Reason, Account: r.account, OnceAvailable: once, Origin: origin}
 	if req.Op == "check" || req.Op == "vault-pass" {
 		q.Verb = "read"
 	}
@@ -508,7 +517,7 @@ func (b *broker) availableBudget(item string, lease grants.Lease) int {
 
 // serveRefs rechecks authorization after backend I/O. Only audited reads
 // reserve budget before handing the response to the transport.
-func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project, refs []refRequest, ds []policy.Decision, once map[string]*waiter, event audit.Event, commit *func(bool)) rpc.Resp {
+func (b *broker) serveRefs(ctx context.Context, req rpc.Req, origin string, p *manifest.Project, refs []refRequest, ds []policy.Decision, once map[string]*waiter, event audit.Event, commit *func(bool)) rpc.Resp {
 	cfg := b.cfg
 	runner := b.runner(cfg)
 	tokens := make(map[opcli.TokenKey][]byte)
@@ -584,7 +593,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	}
 	budgets := map[budgetReservation]int{}
 	for i, r := range refs {
-		d := b.decide(req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.String())]))
+		d := b.decide(origin, req, p, r, b.onceAvailable(once[refIdentity(r.account, r.target.String())]))
 		if !d.Allow || d.Token != ds[i].Token {
 			if d.Word == "locked" {
 				return failure("expired", "unlock ended while serving")
@@ -613,7 +622,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 		case policy.ModeProject:
 			b.markUse("arm")
 		case policy.ModeOpen:
-			b.markUse("open")
+			b.markUse(grants.OpenTier(origin).Name)
 		case policy.ModeSensitive:
 			for name, item := range b.items.Items {
 				if item.Kind == "op-ref" && sameItem(item.Ref, r.target.String()) {
@@ -628,7 +637,7 @@ func (b *broker) serveRefs(ctx context.Context, req rpc.Req, p *manifest.Project
 	}
 	for i, d := range ds {
 		ref := refs[i]
-		final := b.decide(req, p, ref, b.onceAvailable(once[refIdentity(ref.account, ref.target.String())]))
+		final := b.decide(origin, req, p, ref, b.onceAvailable(once[refIdentity(ref.account, ref.target.String())]))
 		if !final.Allow || final.Mode != d.Mode || final.Token != d.Token {
 			return failure("expired", "authorization ended while serving")
 		}

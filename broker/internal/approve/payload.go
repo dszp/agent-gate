@@ -110,6 +110,10 @@ func (p Payload) Validate() error {
 	}
 	if u := p.Unlock; u != nil {
 		ident = append(ident, u.OpenSets...)
+		for name, o := range u.RemoteOpen {
+			ident = append(ident, name)
+			ident = append(ident, o.Sets...)
+		}
 		for k := range u.Items {
 			ident = append(ident, k)
 		}
@@ -164,6 +168,14 @@ type canonUnlock struct {
 	OpenNS   int64            `json:"open_ns"`
 	OpenSets []string         `json:"open_sets"`
 	ItemsNS  map[string]int64 `json:"items_ns"` // encoding/json sorts map keys
+	// omitempty keeps an unlock without remote windows byte-identical to
+	// the form signed before remote machines existed.
+	RemoteOpen map[string]canonOpen `json:"remote_open,omitempty"`
+}
+
+type canonOpen struct {
+	NS   int64    `json:"ns"`
+	Sets []string `json:"sets"`
 }
 
 type canonInstall struct {
@@ -264,6 +276,12 @@ func Canonical(p Payload) []byte {
 		cu := &canonUnlock{ArmNS: int64(u.Arm), OpenNS: int64(u.Open), OpenSets: sortedCopy(u.OpenSets), ItemsNS: map[string]int64{}}
 		for k, v := range u.Items {
 			cu.ItemsNS[k] = int64(v)
+		}
+		for name, o := range u.RemoteOpen {
+			if cu.RemoteOpen == nil {
+				cu.RemoteOpen = map[string]canonOpen{}
+			}
+			cu.RemoteOpen[name] = canonOpen{int64(o.Duration), sortedCopy(o.Sets)}
 		}
 		c.Unlock = cu
 	}
