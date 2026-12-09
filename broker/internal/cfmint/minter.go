@@ -2,6 +2,8 @@ package cfmint
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
@@ -57,4 +59,39 @@ func ScopeSummary(a store.CFScopeApproval, st store.CFMinterStatus) string {
 		return ""
 	}
 	return cfscope.Summary(cfscope.Lines(s, GroupsOf(st)))
+}
+
+// mintAllowed is the check every mint makes just before its create: the
+// minter's recorded verification is active, and no permission group in the
+// approved policies is on the deny list as configured now. Approval checked
+// both against the config and the verification of its day; a reload that
+// adds a deny entry, or a verification that fails since, stops the next
+// mint here. It makes no network call.
+func (m *Manager) mintAllowed(cfg *config.Cloudflare, minter string, policies []cfapi.Policy) *Error {
+	st := m.d.Store.CF().Minters[minter]
+	if st.Status != "active" {
+		status := st.Status
+		if status == "" {
+			status = "never verified"
+		}
+		return &Error{"mint_failed", "the Cloudflare minter " + minter + " is not verified: " + status}
+	}
+	groups := GroupsOf(st)
+	d, err := cfscope.NewDenier(groups, cfg.Deny)
+	if err != nil {
+		return &Error{"mint_failed", "the Cloudflare minter " + minter + " cannot be used: " + err.Error()}
+	}
+	for _, p := range policies {
+		for _, g := range p.PermissionGroups {
+			if !d.DeniedRef(g.ID) {
+				continue
+			}
+			name := g.ID
+			if i := slices.IndexFunc(groups, func(x cfapi.PermissionGroup) bool { return strings.EqualFold(x.ID, g.ID) }); i >= 0 {
+				name = groups[i].Name
+			}
+			return &Error{cfscope.WordDenied, fmt.Sprintf("permission group %q is never granted", name)}
+		}
+	}
+	return nil
 }

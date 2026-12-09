@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +74,24 @@ func newRig(t *testing.T, groups ...string) *rig {
 	}}
 	r.sealed[cfmint.SealName("main")] = []byte(r.token)
 	r.build()
+	r.verified()
 	return r
+}
+
+// verified records "main" as a verification would: active, with the fake's
+// permission groups. Every mint checks it before it reaches Cloudflare.
+func (r *rig) verified() {
+	r.t.Helper()
+	var groups []store.CFGroup
+	for _, g := range cffake.DefaultGroups() {
+		groups = append(groups, store.CFGroup{ID: g.ID, Name: g.Name, Scopes: g.Scopes})
+	}
+	if err := r.st.UpdateCF(func(s *store.CFState) error {
+		s.Minters = map[string]store.CFMinterStatus{"main": {Status: "active", Groups: groups}}
+		return nil
+	}); err != nil {
+		r.t.Fatal(err)
+	}
 }
 
 func (r *rig) build() {
@@ -218,6 +236,7 @@ func TestVerifyIPRefused(t *testing.T) {
 func TestVerifyUnknownLockedAndNotEnrolled(t *testing.T) {
 	r := newRig(t, allGroups...)
 	ctx := context.Background()
+	before := r.status()
 	for name, tc := range map[string]struct {
 		minter, word string
 		setup        func()
@@ -233,7 +252,7 @@ func TestVerifyUnknownLockedAndNotEnrolled(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	if len(r.st.CF().Minters) != 0 {
+	if got := r.st.CF().Minters; len(got) != 1 || !reflect.DeepEqual(got["main"], before) {
 		t.Fatal("a refused verify wrote a status")
 	}
 }

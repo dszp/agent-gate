@@ -579,6 +579,10 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 func TestLockWritesNothingWhenIdle(t *testing.T) {
 	r := newRig(t, allGroups...)
 	path := filepath.Join(r.dir, "cloudflare.json")
+	// newRig recorded the minter's verification; start from no state file.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 	r.cfg = nil
 	if err := r.m.Lock(context.Background(), ""); err != nil {
 		t.Fatal(err)
