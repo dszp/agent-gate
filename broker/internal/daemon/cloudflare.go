@@ -1054,6 +1054,14 @@ func (b *broker) cfPageLock(recordID string) error {
 	return b.cf.Lock(ctx, recordID)
 }
 
+// cfPageLockChange is the page's Lock for an approved per-change request
+// with no live token, by its ID. Like cfPageLock it never takes b.mu.
+func (b *broker) cfPageLockChange(changeID string) error {
+	ctx, cancel := context.WithTimeout(b.ctx, cfLockTimeout)
+	defer cancel()
+	return b.cf.LockChange(ctx, changeID)
+}
+
 // cfLockOp is "lock cf": every daily and per-change token is deleted at
 // Cloudflare before the answer. It runs without b.mu (ruling F14).
 func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {

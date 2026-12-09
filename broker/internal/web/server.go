@@ -143,6 +143,10 @@ type Deps struct {
 	// Cloudflare calls itself and must not take the broker lock (ruling F14);
 	// a *cfmint.Error with word "not_found" names an unknown record.
 	CFLock func(recordID string) error
+	// CFLockChange ends an approved per-change request by its ID, minted or
+	// not, so it is never minted. Like CFLock it must not take the broker
+	// lock; a *cfmint.Error with word "not_found" names an unknown change.
+	CFLockChange func(changeID string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -2184,6 +2188,9 @@ func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 		ev.Item = target.Name
 	case "cf":
 		s.lockCF(w, target.Name)
+		return
+	case "cf-change":
+		s.lockCFChange(w, target.Name)
 		return
 	default:
 		apiError(w, http.StatusBadRequest, "unknown lock target")

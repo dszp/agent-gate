@@ -115,3 +115,49 @@ func TestStoredRefreshRefusesFailedMinter(t *testing.T) {
 		t.Fatalf("StoredError = %q", a.StoredError)
 	}
 }
+
+// An approved change whose mint failed has no token to lock, yet holds its
+// minter until it ends: Snapshot shows it with its error, and LockChange
+// ends it by its ID.
+func TestUnmintedChangeShownAndLockedByID(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	r.change("req-1", "/home/x/proj", 2*time.Hour)
+	r.change("req-2", "/home/x/proj", 2*time.Hour)
+	if err := r.m.MintChange(context.Background(), "req-2"); err != nil {
+		t.Fatal(err)
+	}
+	r.failMinter()
+	if err := r.m.MintChange(context.Background(), "req-1"); err == nil {
+		t.Fatal("the mint did not fail")
+	}
+	snap := r.m.Snapshot()
+	if len(snap.Unminted) != 1 || snap.Unminted[0].ID != "req-1" || !strings.Contains(snap.Unminted[0].MintError, "not verified") {
+		t.Fatalf("unminted = %+v", snap.Unminted)
+	}
+	if !r.m.Held("main") {
+		t.Fatal("the change does not hold its minter")
+	}
+	if err := r.m.LockChange(context.Background(), "nope"); err == nil {
+		t.Fatal("an unknown change was locked")
+	}
+	if err := r.m.LockChange(context.Background(), "req-1"); err != nil {
+		t.Fatal(err)
+	}
+	if c := r.changeRecord("req-1"); !c.Locked {
+		t.Fatalf("change = %+v", c)
+	}
+	// req-2's token is untouched by a lock of req-1.
+	if c := r.changeRecord("req-2"); c.Locked || len(r.fake.Live()) != 1 {
+		t.Fatalf("req-2 = %+v, live %d", c, len(r.fake.Live()))
+	}
+	if len(r.m.Snapshot().Unminted) != 0 {
+		t.Fatal("a locked change is still listed")
+	}
+	r.m.Lock(context.Background(), r.fake.Live()[0].ID)
+	if r.m.Held("main") {
+		t.Fatal("the locked changes still hold the minter")
+	}
+	_, err := r.m.Change(context.Background(), "req-1", "/home/x/proj")
+	wantMintErr(t, err, "locked", "not minted again")
+}

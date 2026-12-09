@@ -319,8 +319,9 @@ function renderStatus() {
   }
   const cf = S.cloudflare;
   const cfTokens = cf ? cf.tokens.filter((t) => tabOf(t) === activeOrigin) : [];
+  const cfChanges = cf ? (cf.changes || []).filter((c) => tabOf(c) === activeOrigin) : [];
   const cfWaiting = cf && !activeOrigin ? cf.awaitingCleanup : 0;
-  if (!rows.length && !cfTokens.length && !cfWaiting) {
+  if (!rows.length && !cfTokens.length && !cfChanges.length && !cfWaiting) {
     b.append(el('p', { class: 'empty' }, activeOrigin ? 'Open access is locked.' : 'Everything is locked.'));
     return;
   }
@@ -329,16 +330,18 @@ function renderStatus() {
       el('div', {}, el('div', { class: 'title' }, name), el('div', { class: 'meta' }, text)),
       el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
   }
-  if (cfTokens.length || cfWaiting) b.append(cfStatus(cfTokens, cfWaiting));
+  if (cfTokens.length || cfChanges.length || cfWaiting) b.append(cfStatus(cfTokens, cfChanges, cfWaiting));
   if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
 }
 
 const CF_DAILY_LOCKED = 'Locked. Cloudflare minting resumes at the next daily arm.';
 const CF_CHANGE_LOCKED = 'Locked. The change token is deleted and is not minted again.';
+const CF_UNMINTED_LOCKED = 'Locked. The change is not minted.';
 
 // cfStatus is the Cloudflare group of Status: one row per live token with its
-// own Lock, and the count of tokens opgate could not yet delete.
-function cfStatus(tokens, waiting) {
+// own Lock, one per approved change with no token yet (locked by its ID), and
+// the count of tokens opgate could not yet delete.
+function cfStatus(tokens, changes, waiting) {
   const g = el('div', {}, el('h3', {}, 'Cloudflare'));
   for (const t of tokens) {
     const change = t.kind === 'change';
@@ -347,6 +350,13 @@ function cfStatus(tokens, waiting) {
         // Same marker a pending row gets: it shows here only because its remote is gone.
         t.origin && !configured(t.origin) && el('div', { class: 'meta' }, `from ${t.origin} (remote, not configured)`)),
       el('button', { type: 'button', onclick: () => lock('cf', t.id, change ? CF_CHANGE_LOCKED : CF_DAILY_LOCKED) }, 'Lock')));
+  }
+  for (const c of changes) {
+    g.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, `Change ${c.id} · ${c.minterLabel || c.minter} · ${until(c.until)}`),
+        el('div', { class: c.error ? 'bad' : 'meta' }, c.error ? `Not minted: ${c.error}` : 'Not minted yet.'),
+        c.origin && !configured(c.origin) && el('div', { class: 'meta' }, `from ${c.origin} (remote, not configured)`)),
+      el('button', { type: 'button', onclick: () => lock('cf-change', c.id, CF_UNMINTED_LOCKED) }, 'Lock')));
   }
   // A locked daily token is minted again after the next arm; a locked
   // change token never is (ruling F16).

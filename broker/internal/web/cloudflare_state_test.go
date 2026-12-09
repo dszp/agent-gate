@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -21,8 +22,10 @@ type cfLive struct {
 	*env
 	snap   cfmint.Snapshot
 	locked []string
-	lockFn func(id string) error
-	items  *config.Items
+	// changesLocked are the change IDs CFLockChange was called with.
+	changesLocked []string
+	lockFn        func(id string) error
+	items         *config.Items
 }
 
 func newCFLive(t *testing.T) *cfLive {
@@ -40,6 +43,10 @@ func newCFLive(t *testing.T) *cfLive {
 			if l.lockFn != nil {
 				return l.lockFn(id)
 			}
+			return nil
+		}
+		d.CFLockChange = func(id string) error {
+			l.changesLocked = append(l.changesLocked, id)
 			return nil
 		}
 	})
@@ -457,5 +464,46 @@ func TestCFStoredScopeViewItemToken(t *testing.T) {
 	l.json(l.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
 	if got := st.Cloudflare.Scopes[0].Expires; got != want.Format(time.RFC3339) {
 		t.Fatalf("expires %q, want %s", got, want.Format(time.RFC3339))
+	}
+}
+
+// An approved change with no token yet is listed in Status with its mint
+// error, and its Lock names the change: there is no token record to name.
+func TestStateCloudflareUnmintedChange(t *testing.T) {
+	l := newCFLive(t)
+	until := t0.Add(2 * time.Hour)
+	l.snap = cfmint.Snapshot{Unminted: []store.CFChange{
+		{ID: "chg-1", Project: "remote:mac-dev:/p", Origin: "mac-dev", Minter: "main", Until: until,
+			MintError: "mint_failed: the Cloudflare minter main is not verified: failed"},
+	}}
+	var st struct {
+		Cloudflare *struct {
+			Changes []struct {
+				ID, Origin, Minter, MinterLabel, Until, Error string
+			} `json:"changes"`
+		} `json:"cloudflare"`
+	}
+	l.json(l.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	if st.Cloudflare == nil || len(st.Cloudflare.Changes) != 1 {
+		t.Fatalf("cloudflare = %+v", st.Cloudflare)
+	}
+	if c := st.Cloudflare.Changes[0]; c.ID != "chg-1" || c.Origin != "mac-dev" || c.MinterLabel != "Cloudflare: main" ||
+		c.Until != until.Format(time.RFC3339) || !strings.Contains(c.Error, "not verified") {
+		t.Fatalf("change = %+v", c)
+	}
+	var out struct{ Error string }
+	// Only a change the page lists may be locked by ID.
+	l.json(l.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf-change", "what": "chg-2"}), http.StatusBadRequest, &out)
+	l.json(l.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf-change", "what": ""}), http.StatusBadRequest, &out)
+	if len(l.changesLocked) != 0 {
+		t.Fatalf("CFLockChange called for an unlisted change: %v", l.changesLocked)
+	}
+	l.json(l.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf-change", "what": "chg-1"}), http.StatusOK, &struct{}{})
+	if len(l.changesLocked) != 1 || l.changesLocked[0] != "chg-1" || len(l.locked) != 0 {
+		t.Fatalf("CFLockChange calls = %v, CFLock calls = %v", l.changesLocked, l.locked)
+	}
+	events, _ := l.au.DecisionsSince(t0.Add(-time.Hour))
+	if !slices.ContainsFunc(events, func(e audit.Event) bool { return e.Type == "web-lock" && e.Tier == "cf" && e.Detail == "change chg-1" }) {
+		t.Fatalf("no web-lock event for the change: %+v", events)
 	}
 }

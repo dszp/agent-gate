@@ -437,15 +437,15 @@ func (m *Manager) dropIdle() {
 // Lock deletes the token recordID, or with "" every daily and change token,
 // and stops daily mints (for its project, or for all) until the next arm
 // epoch (ruling F16). A change it covers is marked Locked and never minted
-// again, whether or not it had a token yet. Serving stops before Lock makes any network call: the
-// records are marked Deleting first. A delete Cloudflare refuses is kept
-// and retried by the next pass; Lock then returns an error naming how many.
+// again, whether or not it had a token yet. Serving stops before Lock makes
+// any network call: the records are marked Deleting first. A delete
+// Cloudflare refuses is kept and retried by the next pass; Lock then returns
+// an error naming how many.
 func (m *Manager) Lock(ctx context.Context, recordID string) error {
 	if !m.d.Config().Active() {
 		// No minter is configured: nothing to lock, nothing written.
 		return nil
 	}
-	arm := m.d.Arm()
 	toks := m.d.Store.CF().Tokens
 	var target store.CFToken
 	if recordID != "" {
@@ -459,28 +459,49 @@ func (m *Manager) Lock(ctx context.Context, recordID string) error {
 			return &Error{"not_found", "no Cloudflare token " + recordID}
 		}
 	}
+	stop, stopKey := recordID == "" || target.Mode == "daily", ""
+	if recordID != "" {
+		stopKey = target.Project
+	}
+	return m.lock(ctx, stop, stopKey,
+		func(t store.CFToken) bool {
+			return (recordID == "" && (t.Mode == "daily" || t.Mode == "change")) || t.ID == recordID
+		},
+		func(c store.CFChange) bool {
+			return !c.Locked && (recordID == "" || (target.Mode == "change" && c.ID == target.Change))
+		})
+}
+
+// LockChange ends the per-change request changeID by its ID, as Lock of its
+// token would: it is marked Locked and never minted, and a token it has is
+// deleted. It is how the owner ends a change whose mint failed, which has
+// no token to lock but holds its minter until it ends.
+func (m *Manager) LockChange(ctx context.Context, changeID string) error {
+	if _, ok := m.findChange(changeID); !ok || !m.d.Config().Active() {
+		return &Error{"not_found", "no Cloudflare change " + changeID}
+	}
+	return m.lock(ctx, false, "",
+		func(t store.CFToken) bool { return t.Mode == "change" && t.Change == changeID },
+		func(c store.CFChange) bool { return !c.Locked && c.ID == changeID })
+}
+
+// lock marks the selected token records Deleting and the selected changes
+// Locked in one write, then deletes the records at Cloudflare. With stop
+// set it also stops daily mints until the next arm epoch: for stopKey's
+// project, or for every project with "".
+func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected func(store.CFToken) bool, lockedChange func(store.CFChange) bool) error {
 	// Mints check this inside their record write, so one in flight either
 	// lands before the write below (and is marked there) or is discarded.
 	// A disarmed broker mints nothing, and the next arm may start at this
 	// same epoch, so there is nothing to stop then.
-	if !arm.Until.IsZero() {
+	if arm := m.d.Arm(); stop && !arm.Until.IsZero() {
 		m.mu.Lock()
-		if recordID == "" {
-			m.locked[""] = arm.Epoch
-		} else if target.Mode == "daily" {
-			m.locked[target.Project] = arm.Epoch
-		}
+		m.locked[stopKey] = arm.Epoch
 		m.mu.Unlock()
-	}
-	selected := func(t store.CFToken) bool {
-		return (recordID == "" && (t.Mode == "daily" || t.Mode == "change")) || t.ID == recordID
 	}
 	// A change covered by the lock ends for good, minted or not, so it is
 	// never minted again (ruling F16). A mint in flight checks Locked in
 	// its record write and discards its token.
-	lockedChange := func(c store.CFChange) bool {
-		return !c.Locked && (recordID == "" || (target.Mode == "change" && c.ID == target.Change))
-	}
 	var marked []store.CFToken
 	// A record written after this check saw the stop above and discards its
 	// token, so skipping the write when nothing matches loses nothing.
@@ -655,6 +676,10 @@ type Snapshot struct {
 	Tokens          []store.CFToken
 	Minters         map[string]store.CFMinterStatus
 	AwaitingCleanup int
+	// Unminted are the approved per-change requests that have not ended and
+	// have no live token: a mint that failed (MintError says why) or is
+	// still running. Each holds its minter until it ends or is locked.
+	Unminted []store.CFChange
 }
 
 // Snapshot reads the records once. Tokens holds the daily and change tokens
@@ -674,6 +699,13 @@ func (m *Manager) Snapshot() Snapshot {
 			// A live stored token is shown with its approved scope.
 		case t.GraceUntil.IsZero():
 			out.Tokens = append(out.Tokens, t)
+		}
+	}
+	for _, c := range cf.Changes {
+		if m.changeEnded(c, arm) == nil && !slices.ContainsFunc(cf.Tokens, func(t store.CFToken) bool {
+			return t.Mode == "change" && t.Change == c.ID && !stale(t, arm, now, true)
+		}) {
+			out.Unminted = append(out.Unminted, c)
 		}
 	}
 	return out

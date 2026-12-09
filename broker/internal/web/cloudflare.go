@@ -402,6 +402,20 @@ type CFStateView struct {
 	AwaitingCleanup int `json:"awaitingCleanup"`
 	// ItemsLeft are stored-mode 1Password items opgate has not deleted yet.
 	ItemsLeft []cfItemLeftView `json:"itemsLeft,omitempty"`
+	// Changes are approved per-change requests with no live token: the mint
+	// failed (Error says why) or is still running.
+	Changes []cfChangeView `json:"changes,omitempty"`
+}
+
+// cfChangeView is an approved per-change request with no live token. ID is
+// what the page's Lock names.
+type cfChangeView struct {
+	ID          string `json:"id"`
+	Origin      string `json:"origin,omitempty"`
+	Minter      string `json:"minter"`
+	MinterLabel string `json:"minterLabel,omitempty"`
+	Until       string `json:"until"`
+	Error       string `json:"error,omitempty"`
 }
 
 // cfItemLeftView is a stored token's item the owner must delete by hand:
@@ -468,6 +482,10 @@ func (s *server) cfState() *CFStateView {
 		}
 		out.Tokens = append(out.Tokens, cfTokenView{ID: t.ID, Kind: t.Mode, Title: visible(title), Origin: t.Origin,
 			Minter: visible(t.Minter), MinterLabel: label(t.Minter), Expires: stamp(t.Expires)})
+	}
+	for _, c := range snap.Unminted {
+		out.Changes = append(out.Changes, cfChangeView{ID: visible(c.ID), Origin: c.Origin, Minter: visible(c.Minter),
+			MinterLabel: label(c.Minter), Until: stamp(c.Until), Error: visible(c.MintError)})
 	}
 	for _, name := range sortedKeys(cfg.Minters) {
 		m, st := cfg.Minters[name], snap.Minters[name]
@@ -541,6 +559,36 @@ func (s *server) lockCF(w http.ResponseWriter, recordID string) {
 		case errors.As(err, &ce):
 			// Serving has stopped; the delete is retried by the broker.
 			ev.Result, ev.Detail = "failed", strings.TrimSpace(recordID+" "+ce.Detail)
+			s.audit(ev)
+			apiError(w, http.StatusBadGateway, ce.Detail)
+		default:
+			ev.Result = "failed"
+			s.audit(ev)
+			apiError(w, http.StatusBadGateway, "the Cloudflare lock did not finish")
+		}
+		return
+	}
+	s.audit(ev)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// lockCFChange is the page's Lock for an approved per-change request with
+// no live token, by its ID. The change must be one the page lists. The
+// Cloudflare calls run outside every broker lock.
+func (s *server) lockCFChange(w http.ResponseWriter, changeID string) {
+	if s.d.CFLockChange == nil || s.d.Cloudflare == nil || !s.d.Items.Cloudflare.Active() ||
+		changeID == "" || !slices.ContainsFunc(s.d.Cloudflare().Unminted, func(c store.CFChange) bool { return c.ID == changeID }) {
+		apiError(w, http.StatusBadRequest, "unknown Cloudflare change")
+		return
+	}
+	ev := audit.Event{Type: "web-lock", Result: "ok", Tier: "cf", Detail: "change " + changeID}
+	if err := s.d.CFLockChange(changeID); err != nil {
+		var ce *cfmint.Error
+		switch {
+		case errors.As(err, &ce) && ce.Word == "not_found":
+			apiError(w, http.StatusBadRequest, "unknown Cloudflare change")
+		case errors.As(err, &ce):
+			ev.Result, ev.Detail = "failed", ev.Detail+" "+ce.Detail
 			s.audit(ev)
 			apiError(w, http.StatusBadGateway, ce.Detail)
 		default:

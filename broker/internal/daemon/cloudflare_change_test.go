@@ -467,3 +467,43 @@ func applyChangeDecision(f *fixture, row store.Pending, lifetime time.Duration) 
 	d := approve.CFDecision{ID: row.ID, Kind: "change", Project: row.Project, Minter: row.CFMinter, Digest: row.Digest, Lifetime: lifetime}
 	return f.b.apply(time.Now(), approve.Payload{Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{d}}, f.key().pk, nil, "")
 }
+
+// A change whose mint failed has no token to lock but holds its minter
+// until it ends. The page lists it and locks it by its ID: it is marked
+// Locked, its hold goes, and it is never minted.
+func TestChangeMintFailedLockedByID(t *testing.T) {
+	f, fake := cfChangeFixture(t)
+	row := requestChange(t, f, "main", "2", cfChangeScope)
+	fake.FailNextMethod("POST", 1, 502)
+	f.approve(f.key(), changeSelection(row, 2), nil)
+	eventually(t, "no mint failure recorded", func() bool {
+		c, _ := cfChange(f, row.ID)
+		return strings.Contains(c.MintError, "502")
+	})
+	snap := f.b.cf.Snapshot()
+	if len(snap.Unminted) != 1 || snap.Unminted[0].ID != row.ID || !strings.Contains(snap.Unminted[0].MintError, "502") {
+		t.Fatalf("unminted = %+v", snap.Unminted)
+	}
+	if !f.b.cf.Held("main") {
+		t.Fatal("the change does not hold its minter")
+	}
+	if w := f.page("/api/lock", map[string]string{"kind": "cf-change", "what": "nope"}); w.Code != 400 {
+		t.Fatalf("unknown change: %d %s", w.Code, w.Body)
+	}
+	if w := f.page("/api/lock", map[string]string{"kind": "cf-change", "what": row.ID}); w.Code != 200 {
+		t.Fatalf("lock: %d %s", w.Code, w.Body)
+	}
+	if c, _ := cfChange(f, row.ID); !c.Locked {
+		t.Fatalf("change not marked locked: %+v", c)
+	}
+	if f.b.cf.Held("main") {
+		t.Fatal("the locked change still holds its minter")
+	}
+	wantWord(t, changeToken(f, row.ID), "locked")
+	if cfPosts(fake) != 1 || len(fake.Live()) != 0 {
+		t.Fatalf("%d mints, %d live after the lock", cfPosts(fake), len(fake.Live()))
+	}
+	if len(f.b.cf.Snapshot().Unminted) != 0 {
+		t.Fatal("the locked change is still listed")
+	}
+}
