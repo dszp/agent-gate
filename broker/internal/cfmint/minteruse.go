@@ -88,13 +88,18 @@ func liveChange(c store.CFChange, now time.Time) bool { return !c.Locked && now.
 
 // Reaches reports whether a minter of kind and account (as configured now)
 // reaches the token: the token was minted by that kind and, for an account
-// minter, in that account. known is false for a record from before
-// MinterKind was recorded.
+// minter, in that account. A record with an Account but no MinterKind was
+// minted by an account minter in that account. known is false only for a
+// record with neither.
 func Reaches(kind cfapi.Kind, account string, t store.CFToken) (ok, known bool) {
-	if t.MinterKind == "" {
+	tkind := cfapi.Kind(t.MinterKind)
+	switch {
+	case tkind == "" && t.Account == "":
 		return true, false
+	case tkind == "":
+		tkind = cfapi.KindAccount
 	}
-	return cfapi.Kind(t.MinterKind) == kind && (kind != cfapi.KindAccount || t.Account == account), true
+	return tkind == kind && (kind != cfapi.KindAccount || t.Account == account), true
 }
 
 // accountReaches reports whether an approval or change made for account
@@ -184,10 +189,12 @@ func MinterProblems(cfg *config.Cloudflare, st store.CFState, now time.Time) []M
 }
 
 // BackfillTokens gives each token record from before MinterKind and
-// Account both, once, at startup and before MinterProblems: the account
-// from the approval or change it was minted from (while it stands), the
-// kind from the minter as configured now when that is consistent with it.
-// Recorded, the delete guard holds after the approval is revoked. A record
+// Account both, once, at startup and before MinterProblems, so the delete
+// guard holds after the approval is revoked. What the record holds wins: a
+// record with an Account is an account minter's, and its Account is never
+// replaced. Otherwise the account comes from the approval or change it was
+// minted from (while it stands), and the kind from the minter as
+// configured now, which nothing in the record then contradicts. A record
 // whose minter is not configured, or whose approval is gone, stays unknown.
 func (m *Manager) BackfillTokens() {
 	cfg := m.d.Config()
@@ -197,16 +204,22 @@ func (m *Manager) BackfillTokens() {
 	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
 		for i := range s.Tokens {
 			t := &s.Tokens[i]
+			if t.MinterKind != "" {
+				continue
+			}
+			if t.Account != "" {
+				t.MinterKind = string(cfapi.KindAccount)
+				continue
+			}
 			mc, ok := cfg.Minters[t.Minter]
-			if t.MinterKind != "" || !ok {
-				continue
-			}
-			if cfapi.Kind(mc.Kind) == cfapi.KindUser {
+			switch {
+			case !ok:
+			case cfapi.Kind(mc.Kind) == cfapi.KindUser:
 				t.MinterKind = mc.Kind
-				continue
-			}
-			if acct := approvalAccount(*s, *t); acct != "" {
-				t.MinterKind, t.Account = mc.Kind, acct
+			default:
+				if acct := approvalAccount(*s, *t); acct != "" {
+					t.MinterKind, t.Account = mc.Kind, acct
+				}
 			}
 		}
 		return nil

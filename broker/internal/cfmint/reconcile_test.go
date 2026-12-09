@@ -2,9 +2,11 @@ package cfmint_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -681,5 +683,81 @@ func TestSnapshot(t *testing.T) {
 	snap = r.m.Snapshot()
 	if len(snap.Tokens) != 0 || snap.AwaitingCleanup != 1 {
 		t.Fatalf("after marking: %+v", snap)
+	}
+}
+
+// A legacy record that already holds an account is backfilled as an
+// account minter's, whatever the minter is configured as now.
+func TestBackfillKeepsRecordedAccount(t *testing.T) {
+	r := newRig(t, allGroups...)
+	if err := r.st.UpdateCF(func(s *store.CFState) error {
+		s.Tokens = append(s.Tokens, store.CFToken{ID: "legacy", Minter: "main", Mode: "daily", Project: "/p", Account: "old-account"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.cfg = &config.Cloudflare{HostLabel: "host-a", Minters: map[string]config.CFMinter{
+		"main": {Name: "main", Kind: "user", Label: "Cloudflare: main"},
+	}}
+	r.m.BackfillTokens()
+	if rec := r.records()[0]; rec.MinterKind != "account" || rec.Account != "old-account" {
+		t.Fatalf("backfilled kind %q, account kept %v", rec.MinterKind, rec.Account == "old-account")
+	}
+}
+
+// failGetAfterPut answers every Get after a successful Update with an
+// error: the expiry moved at Cloudflare, but the record is never told.
+type failGetAfterPut struct {
+	cfapi.Client
+	mu  sync.Mutex
+	put bool
+}
+
+func (f *failGetAfterPut) Update(ctx context.Context, m cfapi.Minter, id string, spec cfapi.TokenSpec) error {
+	err := f.Client.Update(ctx, m, id, spec)
+	f.mu.Lock()
+	f.put = f.put || err == nil
+	f.mu.Unlock()
+	return err
+}
+
+func (f *failGetAfterPut) Get(ctx context.Context, m cfapi.Minter, id string) (cfapi.Token, error) {
+	f.mu.Lock()
+	put := f.put
+	f.mu.Unlock()
+	if put {
+		return cfapi.Token{}, errors.New("injected failure")
+	}
+	return f.Client.Get(ctx, m, id)
+}
+
+// An extension that reached Cloudflare but not the record still counts:
+// a record whose minter is gone is dropped only after the later expiry.
+func TestDropWaitsForUnrecordedExtension(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.api = &failGetAfterPut{Client: r.api}
+	r.build()
+	now := r.clock(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC))
+	r.setArm(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), 7, 3)
+	s := r.mint("/home/x/proj")
+	end := time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC)
+	r.setArm(end, 7, 3)
+	r.m.Reconcile(context.Background())
+	if live := r.fake.Live(); len(live) != 1 || !live[0].ExpiresOn.Equal(end) {
+		t.Fatalf("the extension did not reach Cloudflare: %+v", live)
+	}
+	r.cfg = &config.Cloudflare{HostLabel: "host-a", Minters: map[string]config.CFMinter{}}
+	*now = time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	r.m.Reconcile(context.Background())
+	if rec := r.records(); len(rec) != 1 || rec[0].ID != s.RecordID {
+		t.Fatalf("dropped before the extended expiry: %+v", rec)
+	}
+	*now = end.Add(time.Minute)
+	r.m.Reconcile(context.Background())
+	if rec := r.records(); len(rec) != 0 {
+		t.Fatalf("not dropped after the extended expiry: %+v", rec)
+	}
+	if r.fake.Calls("DELETE", "/") != 0 {
+		t.Fatal("a delete was sent")
 	}
 }

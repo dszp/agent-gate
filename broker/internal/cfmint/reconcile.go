@@ -221,7 +221,7 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 		// would answer not found, counted as deleted. Keep the record (the
 		// startup check flagged the minter) until Cloudflare has ended
 		// the token at its expiry.
-		if !m.d.Now().Before(t.Expires) {
+		if !m.d.Now().Before(LastExpiry(t)) {
 			m.drop(t, "its minter's kind or account changed")
 			return true
 		}
@@ -253,7 +253,8 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 	return true
 }
 
-// dropEnded drops, without a delete, each record past its expiry that no
+// dropEnded drops, without a delete, each record past its last expiry
+// (LastExpiry) that no
 // configured minter reaches: its minter is gone, or is now another kind or
 // names another account. Cloudflare ended the token at its expiry, and
 // nothing could delete it, so the record would stay forever. The caller
@@ -261,7 +262,7 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 func (m *Manager) dropEnded(now time.Time) {
 	cfg := m.d.Config()
 	for _, t := range m.d.Store.CF().Tokens {
-		if now.Before(t.Expires) {
+		if now.Before(LastExpiry(t)) {
 			continue
 		}
 		var mc config.CFMinter
@@ -275,6 +276,15 @@ func (m *Manager) dropEnded(now time.Time) {
 			m.drop(t, "its minter's kind or account changed")
 		}
 	}
+}
+
+// LastExpiry is the latest expiry Cloudflare may hold for t: its recorded
+// Expires, or an in-place update's that may have landed unrecorded.
+func LastExpiry(t store.CFToken) time.Time {
+	if t.PendingExpires.After(t.Expires) {
+		return t.PendingExpires
+	}
+	return t.Expires
 }
 
 // drop forgets a record without a delete at Cloudflare, which ended the
@@ -368,6 +378,20 @@ func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) 
 		m.extendFailed(event, err, am.Token)
 		return
 	}
+	// Record the expiry Cloudflare may hold before asking for it: if the
+	// update lands but its read-back or record write does not, the record
+	// still knows the token may live until then (LastExpiry).
+	if arm.Until.After(LastExpiry(t)) {
+		if err := m.d.Store.UpdateCF(func(s *store.CFState) error {
+			if i := slices.IndexFunc(s.Tokens, func(x store.CFToken) bool { return x.ID == t.ID }); i >= 0 {
+				s.Tokens[i].PendingExpires = arm.Until
+			}
+			return nil
+		}); err != nil {
+			m.extendFailed(event, err, am.Token)
+			return
+		}
+	}
 	err = m.d.API.Update(ctx, am, t.ID, cfapi.TokenSpec{Name: cur.Name, Policies: cur.Policies, IPIn: cur.IPIn, ExpiresOn: arm.Until})
 	if err == nil {
 		cur, err = m.d.API.Get(ctx, am, t.ID)
@@ -379,6 +403,9 @@ func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) 
 			if m.d.Store.UpdateCF(func(s *store.CFState) error {
 				if i := slices.IndexFunc(s.Tokens, func(x store.CFToken) bool { return x.ID == t.ID }); i >= 0 {
 					s.Tokens[i].Expires = arm.Until
+					if !s.Tokens[i].PendingExpires.After(arm.Until) {
+						s.Tokens[i].PendingExpires = time.Time{}
+					}
 				}
 				return nil
 			}) == nil {

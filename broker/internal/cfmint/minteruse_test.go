@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -55,5 +56,23 @@ func TestMinterProblems(t *testing.T) {
 	}
 	if n := len(MinterProblems(nil, st, now)); n != 3 {
 		t.Fatalf("with no Cloudflare section, %d problems, want 3 (acct, fine, gone)", n)
+	}
+}
+
+// A record with an account but no kind was minted by an account minter in
+// that account; only a record with neither is unknown.
+func TestReachesAccountWithoutKind(t *testing.T) {
+	rec := store.CFToken{Minter: "main", Account: "old-account"}
+	if ok, known := Reaches(cfapi.KindAccount, "new-account", rec); ok || !known {
+		t.Fatalf("moved: ok %v known %v", ok, known)
+	}
+	if ok, known := Reaches(cfapi.KindUser, "", rec); ok || !known {
+		t.Fatalf("now a user minter: ok %v known %v", ok, known)
+	}
+	if ok, known := Reaches(cfapi.KindAccount, "old-account", rec); !ok || !known {
+		t.Fatalf("same account: ok %v known %v", ok, known)
+	}
+	if _, known := Reaches(cfapi.KindUser, "", store.CFToken{Minter: "main"}); known {
+		t.Fatal("a record with neither field is known")
 	}
 }

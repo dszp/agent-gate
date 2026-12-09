@@ -58,6 +58,12 @@ type CFToken struct {
 	// backfill (cfmint BackfillTokens).
 	MinterKind string `json:",omitempty"`
 	Account    string `json:",omitempty"`
+	// PendingExpires is an expiry an in-place update may have set at
+	// Cloudflare without the record being told: it is written before the
+	// update is sent and folded into Expires once the update is read
+	// back. A record no minter can delete is dropped only after the later
+	// of the two (cfmint LastExpiry).
+	PendingExpires time.Time `json:",omitzero"`
 }
 
 // CFChange is an approved per-change token request, kept until its Until
