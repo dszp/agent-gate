@@ -236,6 +236,19 @@ func TestVerifyIPRefused(t *testing.T) {
 	}
 }
 
+func TestVerifyRevokedMinterIsNotIPRefusal(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.sealed[cfmint.SealName("main")] = []byte("revoked-minter-value")
+	st, err := r.m.Verify(context.Background(), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(st.Status, "failed: ") || !strings.Contains(st.LastError, "Invalid access token") ||
+		strings.Contains(st.LastError, "IP filter") {
+		t.Fatalf("%+v", st)
+	}
+}
+
 func TestVerifyUnknownLockedAndNotEnrolled(t *testing.T) {
 	r := newRig(t, allGroups...)
 	ctx := context.Background()

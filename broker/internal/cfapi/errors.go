@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 )
 
@@ -48,9 +47,15 @@ func (e *transportError) Error() string { return "cloudflare: request failed: " 
 func (e *transportError) Unwrap() error { return e.err }
 
 // ipRefusedCodes are the error codes Cloudflare returns when a token's client
-// IP condition rejects the caller. owner probe 4: this is a guess; with no
-// match IPRefused is false and the refusal surfaces as a plain 403.
+// IP condition rejects the caller. Owner probe 4: code 9109 is confirmed on a
+// live account, and Cloudflare shares it with a bad or revoked token
+// ("Invalid access token"), so the code alone does not identify an IP
+// refusal; IPRefused also reads the message.
 var ipRefusedCodes = []int{9109}
+
+// ipRefusedMessage is the part of Cloudflare's IP refusal text that a bad
+// token's 9109 lacks: "Cannot use the access token from location: <ip>".
+const ipRefusedMessage = "from location"
 
 // IPRefusedCodes returns the codes IPRefused matches, for fakes.
 func IPRefusedCodes() []int { return append([]int(nil), ipRefusedCodes...) }
@@ -70,11 +75,15 @@ func Retryable(err error) bool {
 }
 
 // IPRefused reports that Cloudflare refused the call because the caller's
-// address is outside the token's IP condition.
+// address is outside the token's IP condition: an IP-refusal code and a
+// message naming the location. A 9109 without that message is an
+// invalid or revoked token.
 func IPRefused(err error) bool {
 	var ae *APIError
-	// Cloudflare reuses the code for "Invalid access token" (401); only a 403 is a location refusal.
-	if !errors.As(err, &ae) || ae.Status != http.StatusForbidden {
+	// Cloudflare reuses the code for "Invalid access token"; only a message
+	// naming the location is an IP refusal. The live HTTP status of an IP
+	// refusal is unconfirmed, so the status is not checked.
+	if !errors.As(err, &ae) || !strings.Contains(strings.ToLower(ae.Message), ipRefusedMessage) {
 		return false
 	}
 	for _, c := range ae.Codes {
