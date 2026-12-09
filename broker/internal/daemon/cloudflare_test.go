@@ -1467,7 +1467,7 @@ func TestReloadRefusesMinterInUse(t *testing.T) {
 	f, fake, id := mintedFixture(t)
 	for name, items := range map[string]string{
 		"removed":         cfItems(cfTestAccount, false, true),
-		"account changed": cfItems("fedcba9876543210fedcba9876543210", true, true),
+		"account changed": cfItems("another-account", true, true),
 	} {
 		putFile(t, f.items, items, 0600)
 		err := reloadCF(f)
