@@ -46,6 +46,9 @@ type rig struct {
 	egressIP    string
 	egressErr   error
 	egressCalls int
+	// egressHook runs in each probe, outside r.mu, given the call number; a
+	// non-empty result replaces the address that probe reports.
+	egressHook func(n int) string
 }
 
 func newRig(t *testing.T, groups ...string) *rig {
@@ -94,12 +97,18 @@ func (r *rig) build() {
 		Now: func() time.Time { return r.now() },
 		Egress: func(context.Context) (netip.Addr, error) {
 			r.mu.Lock()
-			defer r.mu.Unlock()
 			r.egressCalls++
-			if r.egressErr != nil {
-				return netip.Addr{}, r.egressErr
+			n, hook, ip, eerr := r.egressCalls, r.egressHook, r.egressIP, r.egressErr
+			r.mu.Unlock()
+			if hook != nil {
+				if v := hook(n); v != "" {
+					ip = v
+				}
 			}
-			return netip.ParseAddr(r.egressIP)
+			if eerr != nil {
+				return netip.Addr{}, eerr
+			}
+			return netip.ParseAddr(ip)
 		},
 	})
 }

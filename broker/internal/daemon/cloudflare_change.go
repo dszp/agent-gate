@@ -137,6 +137,9 @@ func (b *broker) cfChangeOp(ctx context.Context, caller audit.Caller, entry conf
 	case ctx.Err() != nil:
 		return failure("unavailable", "connection closed")
 	case !b.cf.ChangeCurrent(s.RecordID):
+		if b.cf.StaleIP(s.RecordID) {
+			return failure("mint_failed", "this host's public IP changed; request a new change")
+		}
 		return failure("locked", "the Cloudflare change token was locked")
 	}
 	st := b.store.CF()

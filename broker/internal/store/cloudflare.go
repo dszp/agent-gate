@@ -31,6 +31,11 @@ type CFToken struct {
 	// minted_ip = "egress": the token is filtered to it. "" for a token with
 	// no egress filter (none, configured CIDRs, or a remote caller's).
 	IP string
+	// Filter is the client IP filter the token was minted with (its IPIn),
+	// whatever its source. A serve compares it with what the minter's
+	// minted_ip asks for now, so a config reload that changes the filter
+	// ends the token.
+	Filter []string
 }
 
 // CFChange is an approved per-change token request, kept until its Until

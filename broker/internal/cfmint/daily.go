@@ -68,7 +68,7 @@ func (m *Manager) Daily(ctx context.Context, a store.CFScopeApproval) (Served, e
 	s, retired, err := m.dailyHeld(ctx, a)
 	<-turn
 	// A token whose egress address moved is deleted once the turn is free.
-	m.retire(ctx, retired, "this host's public IP changed")
+	m.retire(ctx, retired, "the minted IP filter changed")
 	return s, err
 }
 
@@ -94,16 +94,18 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.CFScopeApproval) (s Ser
 		if cfg := m.d.Config(); cfg != nil {
 			mc = cfg.Minters[a.Minter]
 		}
-		moved, perr := m.egressMoved(mctx, mc, a.Origin, rec.IP)
+		moved, _, perr := m.filterMoved(mctx, mc, a.Origin, rec)
 		switch {
 		case perr != nil:
 			return Served{}, nil, perr
 		case !moved:
 			return s, nil, nil
 		}
-		// The address changed: this token is unservable from here on, and
-		// the one minted below replaces it.
-		m.markDeleting(rec)
+		// The address or the configured filter changed: this token is
+		// unservable from here on, and the one minted below replaces it.
+		if merr := m.markDeleting(rec); merr != nil {
+			return Served{}, nil, merr
+		}
 		retired = []store.CFToken{rec}
 	}
 	s, err = m.mintDaily(mctx, a, arm, "")
@@ -236,7 +238,7 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	m.d.Log(event)
 
 	rec := store.CFToken{ID: created.ID, Minter: a.Minter, Name: name, Project: a.Project, Origin: a.Origin,
-		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, IP: ip}
+		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, IP: ip, Filter: cidrs}
 	moved := func() bool {
 		now := m.d.Arm()
 		return now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() || m.lockedFor(a.Project, now)

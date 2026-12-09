@@ -19,6 +19,9 @@ const EgressTTL = 5 * time.Minute
 // (ruling F16), so the token is deleted and not replaced.
 var errPublicIPChanged = &Error{"mint_failed", "this host's public IP changed; request a new change"}
 
+// errFilterChanged is the same for a config reload that changed minted_ip.
+var errFilterChanged = &Error{"mint_failed", "this minter's IP filter changed; request a new change"}
+
 // egressFilter reports whether tokens minted for a caller from origin are
 // filtered to this host's address: only for local callers ("" origin), whose
 // traffic leaves from here.
@@ -50,8 +53,12 @@ func (m *Manager) egressIP(ctx context.Context) (netip.Addr, *Error) {
 		return fail("the probe returned no address")
 	}
 	a = a.Unmap()
+	// A probe that started before the cached one must not replace it: it may
+	// have finished last with an older answer.
 	m.egMu.Lock()
-	m.egIP, m.egAt, m.egOK = a, now, true
+	if !m.egOK || !now.Before(m.egAt) {
+		m.egIP, m.egAt, m.egOK = a, now, true
+	}
 	m.egMu.Unlock()
 	return a, nil
 }
@@ -75,19 +82,33 @@ func (m *Manager) mintFilter(ctx context.Context, mc config.CFMinter, origin str
 	return []string{netip.PrefixFrom(a, a.BitLen()).String()}, a.String(), nil
 }
 
-// egressMoved reports whether a token recorded with address recIP is no
-// longer valid for this host: its filter was set from egress and the
-// address is now another. A token with no egress filter is never moved. A
-// probe that fails is an error, not "unchanged".
-func (m *Manager) egressMoved(ctx context.Context, mc config.CFMinter, origin, recIP string) (bool, *Error) {
-	if recIP == "" || !egressFilter(mc, origin) {
-		return false, nil
-	}
-	a, err := m.egressIP(ctx)
+// filterMoved reports whether t's recorded filter is no longer the one a
+// token minted now for a caller from origin would get: this host's address
+// moved, or a config reload changed minted_ip (tightened, loosened or
+// replaced). byConfig says which. A probe that fails is an error, not
+// "unchanged".
+func (m *Manager) filterMoved(ctx context.Context, mc config.CFMinter, origin string, t store.CFToken) (moved, byConfig bool, err *Error) {
+	want, _, err := m.mintFilter(ctx, mc, origin)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return a.String() != recIP, nil
+	have := t.Filter
+	if len(have) == 0 && t.IP != "" {
+		// Recorded before Filter existed: its filter was this address alone.
+		if a, perr := netip.ParseAddr(t.IP); perr == nil {
+			have = []string{netip.PrefixFrom(a, a.BitLen()).String()}
+		}
+	}
+	if slices.Equal(have, want) {
+		return false, false, nil
+	}
+	return true, !(t.IP != "" && egressFilter(mc, origin)), nil
+}
+
+// staticFilterMatches reports, with no probe, that t carries exactly the
+// filter minted_ip names for origin: only then may a serve skip the check.
+func staticFilterMatches(mc config.CFMinter, origin string, t store.CFToken) bool {
+	return !egressFilter(mc, origin) && t.IP == "" && slices.Equal(t.Filter, mc.MintedIP)
 }
 
 // ipStale reports, from the cache alone, that t's egress filter no longer
@@ -124,17 +145,32 @@ func (m *Manager) retire(ctx context.Context, recs []store.CFToken, why string) 
 
 // markDeleting makes recs unservable at once, with no network call, and
 // returns them for retire.
-func (m *Manager) markDeleting(recs ...store.CFToken) {
+func (m *Manager) markDeleting(recs ...store.CFToken) *Error {
 	ids := map[string]bool{}
 	for _, t := range recs {
 		ids[t.ID] = true
 	}
-	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+	if err := m.d.Store.UpdateCF(func(s *store.CFState) error {
 		for i := range s.Tokens {
 			if ids[s.Tokens[i].ID] {
 				s.Tokens[i].Deleting = true
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return &Error{"unavailable", "the Cloudflare token records could not be written"}
+	}
+	return nil
+}
+
+// StaleIP reports whether token record recordID is filtered to an address
+// this host no longer has, as far as the cache knows. The daemon asks when
+// Current or ChangeCurrent say no, to give the caller the real reason.
+func (m *Manager) StaleIP(recordID string) bool {
+	for _, t := range m.d.Store.CF().Tokens {
+		if t.ID == recordID {
+			return m.ipStale(t)
+		}
+	}
+	return false
 }

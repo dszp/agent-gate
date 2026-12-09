@@ -204,6 +204,9 @@ func (b *broker) cfServe(ctx context.Context, caller audit.Caller, entry config.
 	case ctx.Err() != nil:
 		return failure("unavailable", "connection closed")
 	case !b.cf.Current(s.RecordID):
+		if b.cf.StaleIP(s.RecordID) {
+			return failure("mint_failed", "this host's public IP changed; try again")
+		}
 		return failure("locked", "the daily arm ended")
 	}
 	b.log(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,

@@ -70,7 +70,7 @@ func (m *Manager) MintChange(ctx context.Context, changeID string) error {
 	var retired []store.CFToken
 	_, err := m.changeHeld(ctx, changeID, &retired)
 	<-turn
-	m.retire(ctx, retired, "this host's public IP changed")
+	m.retire(ctx, retired, "the minted IP filter changed")
 	return err
 }
 
@@ -88,9 +88,10 @@ func (m *Manager) Change(ctx context.Context, changeID, project string) (Served,
 	if err := m.changeEnded(c, arm); err != nil {
 		return Served{}, err
 	}
-	// A token with an egress filter is checked against this host's address
-	// under the turn, below; any other is served from memory at once.
-	if s, t, ok := m.liveChange(c, arm); ok && t.IP == "" {
+	// A token is served from memory at once only when its filter is the
+	// configured one and needs no probe; any other is checked under the
+	// turn, below.
+	if s, t, ok := m.liveChange(c, arm); ok && m.staticMatch(c, t) {
 		return s, nil
 	}
 	turn := m.projectTurn(ChangeReason(changeID))
@@ -104,7 +105,7 @@ func (m *Manager) Change(ctx context.Context, changeID, project string) (Served,
 	var retired []store.CFToken
 	s, err := m.changeHeld(mctx, changeID, &retired)
 	<-turn
-	m.retire(mctx, retired, "this host's public IP changed")
+	m.retire(mctx, retired, "the minted IP filter changed")
 	return s, err
 }
 
@@ -163,21 +164,30 @@ func (m *Manager) changeHeld(ctx context.Context, id string, retired *[]store.CF
 		if cfg := m.d.Config(); cfg != nil {
 			mc = cfg.Minters[c.Minter]
 		}
-		moved, perr := m.egressMoved(ctx, mc, c.Origin, t.IP)
+		moved, byConfig, perr := m.filterMoved(ctx, mc, c.Origin, t)
 		switch {
 		case perr != nil:
 			return Served{}, perr
 		case !moved:
 			return s, nil
 		}
-		m.markDeleting(t)
+		// The change is minted once (F16): the token ends and says why.
+		why := errPublicIPChanged
+		if byConfig {
+			why = errFilterChanged
+		}
+		if merr := m.markDeleting(t); merr != nil {
+			return Served{}, merr
+		}
 		*retired = append(*retired, t)
-		m.setMintError(c.ID, errPublicIPChanged)
-		return Served{}, errPublicIPChanged
+		m.setMintError(c.ID, why)
+		return Served{}, why
 	}
 	if c.TokenID != "" {
-		if c.MintError == errPublicIPChanged.Word+": "+errPublicIPChanged.Detail {
-			return Served{}, errPublicIPChanged
+		for _, why := range []*Error{errPublicIPChanged, errFilterChanged} {
+			if c.MintError == why.Word+": "+why.Detail {
+				return Served{}, why
+			}
 		}
 		// Minted once already: its token was locked, deleted or lost to
 		// a restart. A change is never minted twice (ruling F16).
@@ -257,7 +267,7 @@ func (m *Manager) mintChange(ctx context.Context, c store.CFChange, arm ArmState
 	m.d.Log(event)
 
 	rec := store.CFToken{ID: created.ID, Minter: c.Minter, Name: name, Project: c.Project, Origin: c.Origin,
-		Change: c.ID, Mode: "change", Expires: c.Until, AllEpoch: arm.AllEpoch, IP: ip}
+		Change: c.ID, Mode: "change", Expires: c.Until, AllEpoch: arm.AllEpoch, IP: ip, Filter: cidrs}
 	// The change is checked inside the store write that makes the record
 	// visible: a Lock either marks the change before it (and the token is
 	// discarded) or finds the record after it.
@@ -291,4 +301,14 @@ func (m *Manager) mintChange(ctx context.Context, c store.CFChange, arm ArmState
 	m.addHold(c.Minter, TokenReason(rec.ID))
 	m.mu.Unlock()
 	return Served{Token: created.Value, AccountID: c.AccountID, RecordID: rec.ID, Expires: rec.Expires}, nil
+}
+
+// staticMatch reports that t, c's live token, carries the filter its minter
+// is configured for and needs no probe to say so.
+func (m *Manager) staticMatch(c store.CFChange, t store.CFToken) bool {
+	var mc config.CFMinter
+	if cfg := m.d.Config(); cfg != nil {
+		mc = cfg.Minters[c.Minter]
+	}
+	return staticFilterMatches(mc, c.Origin, t)
 }

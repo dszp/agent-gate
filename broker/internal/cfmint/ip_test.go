@@ -363,3 +363,195 @@ func TestEgressIPv6Filter(t *testing.T) {
 		t.Fatalf("filters = %v", got)
 	}
 }
+
+const reloadChanged = "this minter's IP filter changed; request a new change"
+
+func TestReloadTightenedFilterRemintsDaily(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cidrs  []string
+		egress bool
+		want   []string
+	}{
+		"none to cidrs":  {[]string{"192.0.2.0/24"}, false, []string{"192.0.2.0/24"}},
+		"none to egress": {nil, true, []string{"203.0.113.9/32"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, allGroups...)
+			r.setEgress("203.0.113.9")
+			r.armed()
+			ctx := context.Background()
+			a := r.approval("/home/x/proj", "", workerScope)
+			first, err := r.m.Daily(ctx, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ipsOf(r); len(got) != 1 || len(got[0]) != 0 {
+				t.Fatalf("test setup: first token filtered %v", got)
+			}
+			r.useMintedIP(tc.cidrs, tc.egress)
+			next, err := r.m.Daily(ctx, a)
+			if err != nil || next.RecordID == first.RecordID || next.Token == first.Token {
+				t.Fatalf("%+v %v: the unfiltered token was served after the reload", next, err)
+			}
+			r.wantGone(first.RecordID)
+			if got := ipsOf(r); len(got) != 1 || !slices.Equal(got[0], tc.want) {
+				t.Fatalf("new token filter = %v, want %v", got, tc.want)
+			}
+			if r.posts() != 2 {
+				t.Fatalf("%d mints", r.posts())
+			}
+		})
+	}
+}
+
+func TestReloadTightenedFilterEndsChange(t *testing.T) {
+	r := newRig(t, allGroups...)
+	ctx := context.Background()
+	r.change("req-1", "/home/x/proj", 2*time.Hour)
+	first, err := r.m.Change(ctx, "req-1", "/home/x/proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.useMintedIP([]string{"192.0.2.0/24"}, false)
+	s, err := r.m.Change(ctx, "req-1", "/home/x/proj")
+	wantMintErr(t, err, "mint_failed", reloadChanged)
+	if s.Token != "" {
+		t.Fatal("the unfiltered change token was served after the reload")
+	}
+	r.wantGone(first.RecordID)
+	if r.posts() != 1 {
+		t.Fatalf("%d mints: the change was minted again", r.posts())
+	}
+	_, err = r.m.Change(ctx, "req-1", "/home/x/proj")
+	wantMintErr(t, err, "mint_failed", reloadChanged)
+	if got := r.changeRecord("req-1").MintError; got != "mint_failed: "+reloadChanged {
+		t.Fatalf("MintError = %q", got)
+	}
+}
+
+func TestReloadCIDRChangeDetected(t *testing.T) {
+	a1, a2 := []string{"192.0.2.0/24"}, []string{"198.51.100.0/24"}
+	t.Run("daily", func(t *testing.T) {
+		r := newRig(t, allGroups...)
+		r.useMintedIP(a1, false)
+		r.armed()
+		ctx := context.Background()
+		a := r.approval("/home/x/proj", "", workerScope)
+		first, err := r.m.Daily(ctx, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.useMintedIP(a2, false)
+		next, err := r.m.Daily(ctx, a)
+		if err != nil || next.RecordID == first.RecordID {
+			t.Fatalf("%+v %v", next, err)
+		}
+		r.wantGone(first.RecordID)
+		if got := ipsOf(r); len(got) != 1 || !slices.Equal(got[0], a2) {
+			t.Fatalf("filter = %v, want %v", got, a2)
+		}
+	})
+	t.Run("change", func(t *testing.T) {
+		r := newRig(t, allGroups...)
+		r.useMintedIP(a1, false)
+		ctx := context.Background()
+		r.change("req-1", "/home/x/proj", time.Hour)
+		first, err := r.m.Change(ctx, "req-1", "/home/x/proj")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.useMintedIP(a2, false)
+		_, err = r.m.Change(ctx, "req-1", "/home/x/proj")
+		wantMintErr(t, err, "mint_failed", reloadChanged)
+		r.wantGone(first.RecordID)
+		if r.posts() != 1 {
+			t.Fatalf("%d mints", r.posts())
+		}
+	})
+	t.Run("unchanged list is served from memory", func(t *testing.T) {
+		r := newRig(t, allGroups...)
+		r.useMintedIP(a1, false)
+		ctx := context.Background()
+		r.change("req-1", "/home/x/proj", time.Hour)
+		first, err := r.m.Change(ctx, "req-1", "/home/x/proj")
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := r.m.Change(ctx, "req-1", "/home/x/proj")
+		if err != nil || again.Token != first.Token || r.posts() != 1 {
+			t.Fatalf("%+v %v", again, err)
+		}
+	})
+}
+
+// Current says no, and StaleIP says why, once another serve has seen the
+// address move.
+func TestEgressStaleIPReason(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.useMintedIP(nil, true)
+	r.setEgress("203.0.113.9")
+	r.armed()
+	ctx := context.Background()
+	first, err := r.m.Daily(ctx, r.approval("/home/x/proj", "", workerScope))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.m.StaleIP(first.RecordID) {
+		t.Fatal("a fresh token is stale")
+	}
+	r.setEgress("203.0.113.77")
+	r.advance(6 * time.Minute)
+	if _, err := r.m.Daily(ctx, r.approval("/home/x/other", "", workerScope)); err != nil {
+		t.Fatal(err)
+	}
+	if r.m.Current(first.RecordID) || !r.m.StaleIP(first.RecordID) {
+		t.Fatalf("Current %v, StaleIP %v", r.m.Current(first.RecordID), r.m.StaleIP(first.RecordID))
+	}
+	if r.m.StaleIP("no-such-record") {
+		t.Fatal("an unknown record is stale")
+	}
+}
+
+// A probe that started earlier but finishes last must not replace a newer
+// answer in the cache.
+func TestEgressOlderProbeDoesNotOverwriteCache(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.useMintedIP(nil, true)
+	r.setEgress("203.0.113.77")
+	r.armed()
+	ctx := context.Background()
+	release, started := make(chan struct{}), make(chan struct{})
+	r.mu.Lock()
+	r.egressHook = func(n int) string {
+		if n != 1 {
+			return ""
+		}
+		close(started)
+		<-release
+		return "203.0.113.9" // the old answer, delivered late
+	}
+	r.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.m.Daily(ctx, r.approval("/home/x/slow", "", workerScope))
+		done <- err
+	}()
+	<-started
+	r.advance(time.Minute) // a newer probe starts later and finishes first
+	if _, err := r.m.Daily(ctx, r.approval("/home/x/fast", "", workerScope)); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// 5m30s after the older probe started, the newer one (4m30s) is still
+	// cached; the older one's answer would have expired.
+	r.advance(4*time.Minute + 30*time.Second)
+	if _, err := r.m.Daily(ctx, r.approval("/home/x/fast", "", workerScope)); err != nil {
+		t.Fatal(err)
+	}
+	if r.probes() != 2 {
+		t.Fatalf("%d probes: the cache was overwritten by the older probe", r.probes())
+	}
+}
