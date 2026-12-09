@@ -845,17 +845,9 @@ earlier section disagree, this section wins.
 
 ## Phase 2 (designed for now, built later)
 
-- **Cloudflare tokens.** A token-minting Cloudflare token (permission to
-  create API tokens) lives in the `sensitive` vault and is only ever used by
-  opgate. Item kind `cloudflare-token` defines account(s), permission groups,
-  optional client-IP restriction and a lifetime. Unlocking it makes opgate
-  create a fresh token with `expires_on` set to the unlock's end and serve it
-  as `CLOUDFLARE_API_TOKEN`; Cloudflare enforces the expiry. A second mode
-  creates longer-lived project tokens (for example 90 days) and stores them
-  as items in the `project` vault with the owner's USAGE-section convention,
-  approved for one project, so routine deploys use the daily arm. Every mint
-  is logged. The owner's wrangler OAuth login (a long-lived refresh token in
-  their home) is removed once this works.
+- **Cloudflare tokens:** designed in
+  `2026-12-08-opgate-cloudflare-tokens-design.md`, which replaces the sketch
+  that was here.
 - **SSH key rollout:** `opgate ssh new <group>` plus a playbook that pushes
   the public key to `authorized_keys` on the group's hosts and registers it
   with the cloud provider for new deployments, then removes the old key.
