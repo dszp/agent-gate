@@ -305,8 +305,9 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 		_, ferr := fail(&Error{"mint_failed", "the 1Password item could not be written (" + writeClass(werr) + ")"})
 		if !made && !writeSettled(werr) {
 			// The recorded item may hold this token now: keep it, and the
-			// one it replaces. The next mint writes the item again and
+			// one it replaces. The next refresh writes the item again and
 			// retires both.
+			m.markRewrite(a, rec.ID)
 			return out, ferr
 		}
 		// The recorded item keeps the token it held, which is still live.
@@ -322,7 +323,7 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 		if !ok || !slices.ContainsFunc(s.Tokens, func(t store.CFToken) bool { return t.ID == rec.ID && !t.Deleting }) {
 			return errStoredMoved
 		}
-		s.Scopes[j].StoredItem, s.Scopes[j].StoredToken, s.Scopes[j].StoredError = itemID, rec.ID, ""
+		s.Scopes[j].StoredItem, s.Scopes[j].StoredToken, s.Scopes[j].StoredError, s.Scopes[j].StoredRewrite = itemID, rec.ID, "", false
 		for k := range s.Tokens {
 			if t := &s.Tokens[k]; t.Mode == "stored" && t.Project == a.Project && !t.Deleting && t.ID != rec.ID {
 				t.Deleting = true
@@ -338,6 +339,8 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 			// The recorded item holds this token now: it stays, whatever
 			// moved. A revoke or a new scope marked it with the rest; an
 			// approval that kept the item writes it again and retires it.
+			// If the approval still stands, the next refresh rewrites it.
+			m.markRewrite(a, rec.ID)
 			return out, ferr
 		}
 		// An item this mint created; nothing else knows its ID.
@@ -356,7 +359,8 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 
 // itemToken is the live stored token a's item holds, as recorded in
 // StoredToken. An approval recorded before StoredToken existed falls back
-// to the project's live stored token from a's minter that expires last.
+// to the project's live stored token from a's minter that expires first,
+// so the oldest is refreshed and its successor's step 3 retires the rest.
 func itemToken(toks []store.CFToken, a store.CFScopeApproval) (store.CFToken, bool) {
 	if a.StoredToken != "" {
 		i := slices.IndexFunc(toks, func(t store.CFToken) bool { return t.ID == a.StoredToken && !t.Deleting })
@@ -368,16 +372,31 @@ func itemToken(toks []store.CFToken, a store.CFScopeApproval) (store.CFToken, bo
 	var out store.CFToken
 	ok := false
 	for _, t := range toks {
-		if t.Mode == "stored" && t.Project == a.Project && t.Minter == a.Minter && !t.Deleting && (!ok || t.Expires.After(out.Expires)) {
+		if t.Mode == "stored" && t.Project == a.Project && t.Minter == a.Minter && !t.Deleting && (!ok || t.Expires.Before(out.Expires)) {
 			out, ok = t, true
 		}
 	}
 	return out, ok
 }
 
-// refreshDue reports whether less than a fifth of t's lifetime is left.
+// refreshDue reports whether less than a fifth of t's lifetime is left, or
+// the item must be written again after an unclear write.
 func refreshDue(a store.CFScopeApproval, t store.CFToken, now time.Time) bool {
-	return a.Lifetime > 0 && t.Expires.Sub(now)*5 < a.Lifetime
+	return a.Lifetime > 0 && (a.StoredRewrite || t.Expires.Sub(now)*5 < a.Lifetime)
+}
+
+// markRewrite records, while a still stands, that its item may hold token
+// id after an unclear write: id becomes the token a refresh replaces, and
+// the next refresh runs whatever its expiry.
+func (m *Manager) markRewrite(a store.CFScopeApproval, id string) {
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		j, ok := storedStands(s, a)
+		if !ok || !slices.ContainsFunc(s.Tokens, func(t store.CFToken) bool { return t.ID == id && !t.Deleting }) {
+			return nil
+		}
+		s.Scopes[j].StoredToken, s.Scopes[j].StoredRewrite = id, true
+		return nil
+	})
 }
 
 // storedBase is the project's name in an item title: the last element of

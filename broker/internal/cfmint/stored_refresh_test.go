@@ -429,14 +429,15 @@ func TestStoredRefreshUpdateTimeoutKeepsNew(t *testing.T) {
 		t.Fatalf("posts %d, live %+v, records %+v", r.posts(), r.fake.Live(), cf.Tokens)
 	}
 	t2 := cf.Tokens[1].ID
-	if cf.Scopes[0].StoredToken != t1 || !strings.Contains(cf.Scopes[0].StoredError, "op timed out") {
+	// The item may hold either: the new one is the one to rewrite.
+	if cf.Scopes[0].StoredToken != t2 || !cf.Scopes[0].StoredRewrite || !strings.Contains(cf.Scopes[0].StoredError, "op timed out") {
 		t.Fatalf("approval = %+v", cf.Scopes[0])
 	}
 	r.vault.failAll = nil
 	*now = now.Add(cfmint.SweepEvery)
 	r.m.Reconcile(context.Background())
 	a := r.st.CF().Scopes[0]
-	if r.posts() != 3 || a.StoredError != "" {
+	if r.posts() != 3 || a.StoredError != "" || a.StoredRewrite {
 		t.Fatalf("posts %d, approval %+v", r.posts(), a)
 	}
 	r.liveOnly(a.StoredToken)
@@ -534,4 +535,82 @@ func TestStoredItemRetryNotProjectVault(t *testing.T) {
 	if left := r.st.CF().ItemsLeft; len(left) != 1 || left[0].Error != cfmint.ErrNotProjectVault.Error() || failed() != 1 {
 		t.Fatalf("ItemsLeft %+v, failed events %d", left, failed())
 	}
+}
+
+// A re-approval with a new scope into the same vault keeps the item and
+// marks the old token at commit. If its mint's item update ends unclear,
+// the new token becomes the one to rewrite, and the next pass writes the
+// item again, though the new token is nowhere near its end.
+func TestStoredDigestReapprovalUnclearUpdateRewrites(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, t1, itemID := r.storedLive("/home/x/proj")
+	// What commitCF writes: a new digest and ApprovedAt, the item and its
+	// token kept, the old token marked and its minter held for the pass.
+	if err := r.st.UpdateCF(func(s *store.CFState) error {
+		s.Scopes[0].Digest, s.Scopes[0].ApprovedAt = "narrower", now.Add(time.Second)
+		s.Tokens[0].Deleting = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.m.Load("main", cfmint.TokenReason(t1)); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Second)
+	r.vault.failAll = &cfmint.WriteFailure{Class: "op timed out", Unclear: true}
+	if _, err := r.stored("/home/x/proj"); err == nil {
+		t.Fatal("the unclear write succeeded")
+	}
+	a := r.st.CF().Scopes[0]
+	var t2 store.CFToken
+	for _, tk := range r.st.CF().Tokens {
+		if tk.ID != t1 {
+			t2 = tk
+		}
+	}
+	if t2.ID == "" || t2.Deleting || a.StoredToken != t2.ID || !a.StoredRewrite {
+		t.Fatalf("approval %+v, records %+v", a, r.st.CF().Tokens)
+	}
+	r.vault.failAll = nil
+	r.armedLong()
+	r.m.Reconcile(context.Background())
+	a = r.st.CF().Scopes[0]
+	if a.StoredRewrite || a.StoredToken == t2.ID || a.StoredItem != itemID || a.StoredError != "" {
+		t.Fatalf("approval after the pass = %+v", a)
+	}
+	r.liveOnly(a.StoredToken)
+	if toks := r.st.CF().Tokens; len(toks) != 1 || toks[0].ID != a.StoredToken {
+		t.Fatalf("records = %+v", toks)
+	}
+	if !r.itemLive(itemID) {
+		t.Fatal("the item does not hold a live token")
+	}
+	r.wantGone(t1)
+	r.wantGone(t2.ID)
+}
+
+// The legacy rule (no StoredToken recorded) refreshes the oldest live
+// stored token, so a leftover with a later end cannot starve it.
+func TestStoredLegacyItemTokenIsOldest(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, t1, itemID := r.storedLive("/home/x/proj")
+	r.at(now, 0.81)
+	exp := now.Add(10 * 24 * time.Hour)
+	t2, _ := r.createStored(exp)
+	if err := r.st.UpdateCF(func(s *store.CFState) error {
+		s.Scopes[0].StoredToken = ""
+		s.Tokens = append(s.Tokens, store.CFToken{ID: t2, Minter: "main", Project: "/home/x/proj", Mode: "stored", Expires: exp})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.armedLong()
+	r.m.Reconcile(context.Background())
+	a := r.st.CF().Scopes[0]
+	r.liveOnly(a.StoredToken)
+	if !r.itemLive(itemID) {
+		t.Fatal("the item does not hold a live token")
+	}
+	r.wantGone(t1)
+	r.wantGone(t2)
 }

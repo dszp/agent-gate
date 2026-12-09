@@ -426,3 +426,36 @@ func TestCFStoredScopeView(t *testing.T) {
 		t.Fatalf("a stored token is listed as lockable: %+v", st.Cloudflare.Tokens)
 	}
 }
+
+// After an unclear item write the approval names the token to rewrite; the
+// page shows that token's end, not another live one's.
+func TestCFStoredScopeViewItemToken(t *testing.T) {
+	l := newCFLive(t)
+	l.items.Cloudflare.StoredDefault, l.items.Cloudflare.StoredMax = 90*24*time.Hour, 365*24*time.Hour
+	if err := l.st.SetNames(store.NameCache{Vaults: map[string]string{projectVaultID: "Deploy"},
+		Routes: map[string]map[string][]store.TokenRef{projectVaultID: {"project": {{Account: "example", Set: "project"}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	row := l.cfRow("/work/site", `{"minter":"main","account":["Workers Editor"]}`)
+	want, other := t0.Add(90*24*time.Hour), t0.Add(30*24*time.Hour)
+	if err := l.st.UpdateCF(func(s *store.CFState) error {
+		s.Scopes = []store.CFScopeApproval{{Project: "/work/site", Minter: "main", Mode: "stored", AccountID: cfAccount, Scope: row.CFScope, Digest: row.Digest,
+			Vault: projectVaultID, Lifetime: 90 * 24 * time.Hour, StoredItem: storedItemID, ApprovedAt: t0, StoredToken: "rec-new", StoredRewrite: true}}
+		s.Tokens = []store.CFToken{
+			{ID: "rec-new", Minter: "main", Project: "/work/site", Mode: "stored", Expires: want},
+			{ID: "rec-other", Minter: "main", Project: "/work/site", Mode: "stored", Expires: other},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Cloudflare struct {
+			Scopes []struct{ Expires string } `json:"scopes"`
+		} `json:"cloudflare"`
+	}
+	l.json(l.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	if got := st.Cloudflare.Scopes[0].Expires; got != want.Format(time.RFC3339) {
+		t.Fatalf("expires %q, want %s", got, want.Format(time.RFC3339))
+	}
+}

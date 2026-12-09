@@ -27,6 +27,10 @@ type CFScopeApproval struct {
 	// it once the item write succeeded. A refresh replaces this token, and
 	// no other.
 	StoredToken string `json:",omitempty"`
+	// StoredRewrite is set when a write of StoredItem ended unclear: the
+	// item may hold StoredToken or the token before it. The next refresh
+	// writes the item again, whatever StoredToken's expiry, and clears it.
+	StoredRewrite bool `json:",omitempty"`
 }
 
 // CFToken is a minted token the broker still tracks. It never holds the
