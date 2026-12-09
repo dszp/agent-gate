@@ -1057,7 +1057,7 @@ func wantOK(t *testing.T, r rpc.Resp) {
 }
 
 type loggedEvent struct {
-	Type, Word, Result string
+	Type, Word, Result, Tier, Detail string
 }
 
 // eventsOfAll reads every event of typ from the audit log, refusals
@@ -1418,5 +1418,27 @@ func TestPageLockCFRecord(t *testing.T) {
 	var ce *cfmint.Error
 	if err := f.b.cfPageLock("missing"); !errors.As(err, &ce) || ce.Word != "not_found" {
 		t.Fatalf("unknown record: %v", err)
+	}
+}
+
+// A lock cf whose delete Cloudflare refuses is logged as a failed lock,
+// like the page's failed web-lock, and still answers with an error.
+func TestLockCFFailureLoggedFailed(t *testing.T) {
+	f, fake, _ := mintedFixture(t)
+	fake.FailNextMethod("DELETE", 20, 500)
+	if r := lockOp(f, "cf"); r.OK {
+		t.Fatalf("lock cf with failing deletes answered ok: %+v", r)
+	}
+	var found bool
+	for _, e := range eventsOfAll(t, f, "lock") {
+		if e.Tier == "cf" {
+			found = true
+			if e.Result != "failed" || e.Detail == "" {
+				t.Fatalf("lock event: result %q detail %q", e.Result, e.Detail)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no lock event with tier cf")
 	}
 }

@@ -761,7 +761,8 @@ func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
 	err := b.cf.Lock(ctx, "")
 	e := audit.Event{Type: "lock", Result: "ok", Tier: "cf", Caller: &caller}
 	if err != nil {
-		e.Detail = cfErrText(err)
+		// Same Result word as the page's web-lock failure.
+		e.Result, e.Detail = "failed", cfErrText(err)
 	}
 	b.mu.Lock()
 	// An armed lock stops the next mint (until the next arm) even when there

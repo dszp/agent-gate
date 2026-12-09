@@ -56,6 +56,7 @@ func ChangeReason(changeID string) string { return "change " + changeID }
 //  5. once per SweepEvery, records past their expiry are deleted;
 //  6. a minter with nothing left to hold it is dropped from memory.
 func (m *Manager) Reconcile(ctx context.Context) {
+	// Not Active(): cleanup still runs after the last minter is removed from config.
 	if m.d.Config() == nil {
 		return
 	}
