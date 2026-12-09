@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -153,14 +154,25 @@ type envelope struct {
 	} `json:"result_info"`
 }
 
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// idPath returns "/"+id for a token id, or an error before any request is
+// made when id could address a different path ("", ".", "..", "a/b").
+func idPath(id string) (string, error) {
+	if !idPattern.MatchString(id) {
+		return "", errors.New("cfapi: invalid token id")
+	}
+	return "/" + id, nil
+}
+
 // tokenBase is the token collection path for the minter's kind.
 func tokenBase(m Minter) (string, error) {
 	switch m.Kind {
 	case KindAccount:
-		if m.AccountID == "" {
-			return "", errors.New("cfapi: account minter has no account id")
+		if !idPattern.MatchString(m.AccountID) {
+			return "", errors.New("cfapi: account minter has a missing or invalid account id")
 		}
-		return "/accounts/" + url.PathEscape(m.AccountID) + "/tokens", nil
+		return "/accounts/" + m.AccountID + "/tokens", nil
 	case KindUser:
 		return "/user/tokens", nil
 	}
@@ -352,7 +364,11 @@ func (c *HTTP) Get(ctx context.Context, m Minter, id string) (Token, error) {
 	if err != nil {
 		return Token{}, err
 	}
-	env, err := c.do(ctx, m, http.MethodGet, base+"/"+url.PathEscape(id), nil, nil)
+	idp, err := idPath(id)
+	if err != nil {
+		return Token{}, err
+	}
+	env, err := c.do(ctx, m, http.MethodGet, base+idp, nil, nil)
 	if err != nil {
 		return Token{}, err
 	}
@@ -370,7 +386,11 @@ func (c *HTTP) Update(ctx context.Context, m Minter, id string, spec TokenSpec) 
 	if err != nil {
 		return err
 	}
-	_, err = c.do(ctx, m, http.MethodPut, base+"/"+url.PathEscape(id), nil, specBody(spec))
+	idp, err := idPath(id)
+	if err != nil {
+		return err
+	}
+	_, err = c.do(ctx, m, http.MethodPut, base+idp, nil, specBody(spec))
 	return err
 }
 
@@ -379,7 +399,11 @@ func (c *HTTP) Delete(ctx context.Context, m Minter, id string) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.do(ctx, m, http.MethodDelete, base+"/"+url.PathEscape(id), nil, nil)
+	idp, err := idPath(id)
+	if err != nil {
+		return err
+	}
+	_, err = c.do(ctx, m, http.MethodDelete, base+idp, nil, nil)
 	var ae *APIError
 	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
 		return nil

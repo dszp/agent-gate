@@ -371,7 +371,7 @@ func (s *Server) serve(w http.ResponseWriter, req *http.Request) {
 	}
 	caller := s.byValue[bearer]
 	if caller == nil || caller.deleted {
-		fail(w, 401, 9109, "Invalid access token")
+		fail(w, 401, 1000, "Invalid access token")
 		return
 	}
 	if len(caller.filter) > 0 && !s.ipAllowed(caller) {
@@ -518,7 +518,7 @@ func (s *Server) handleTokens(w http.ResponseWriter, req *http.Request, caller *
 		return
 	}
 	if s.expired(caller) {
-		fail(w, 401, 9109, "Invalid access token")
+		fail(w, 401, 1000, "Invalid access token")
 		return
 	}
 	if !caller.minter {

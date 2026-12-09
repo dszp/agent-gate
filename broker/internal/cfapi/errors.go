@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -72,7 +73,8 @@ func Retryable(err error) bool {
 // address is outside the token's IP condition.
 func IPRefused(err error) bool {
 	var ae *APIError
-	if !errors.As(err, &ae) {
+	// Cloudflare reuses the code for "Invalid access token" (401); only a 403 is a location refusal.
+	if !errors.As(err, &ae) || ae.Status != http.StatusForbidden {
 		return false
 	}
 	for _, c := range ae.Codes {

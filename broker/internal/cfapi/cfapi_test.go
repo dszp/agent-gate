@@ -249,6 +249,9 @@ func TestErrorsCarryNoToken(t *testing.T) {
 		}
 	}
 	check("401", err)
+	if cfapi.IPRefused(err) {
+		t.Error("a 401 is classed as an IP refusal")
+	}
 	var ae *cfapi.APIError
 	if !asAPI(err, &ae) || ae.Status != 401 {
 		t.Fatalf("want 401 APIError, got %v", err)
@@ -368,5 +371,33 @@ func TestTransportErrorRetryable(t *testing.T) {
 	cancel()
 	if _, err := c.Verify(ctx, cfapi.Minter{Kind: cfapi.KindUser, Token: []byte("m")}); cfapi.Retryable(err) {
 		t.Errorf("cancelled context is retryable: %v", err)
+	}
+}
+
+func TestBadIDsNeverReachServer(t *testing.T) {
+	s := cffake.New(t)
+	c := cfapi.NewHTTP(s.URL(), nil)
+	m := minterFor(s, cfapi.KindAccount, cfapi.GroupDNSWrite)
+	ctx := context.Background()
+	for _, id := range []string{"", ".", "..", "a/b", "a b", "a?x=1", strings.Repeat("a", 65)} {
+		if _, err := c.Get(ctx, m, id); err == nil {
+			t.Errorf("Get(%q) accepted", id)
+		}
+		if err := c.Update(ctx, m, id, spec("g")); err == nil {
+			t.Errorf("Update(%q) accepted", id)
+		}
+		if err := c.Delete(ctx, m, id); err == nil {
+			t.Errorf("Delete(%q) accepted", id)
+		}
+	}
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		if n := s.Calls(method, ""); n != 0 {
+			t.Errorf("%d %s requests reached the server", n, method)
+		}
+	}
+	bad := m
+	bad.AccountID = ".."
+	if _, err := c.Verify(ctx, bad); err == nil || s.Calls("GET", "") != 0 {
+		t.Errorf("bad account id: err=%v calls=%d", err, s.Calls("GET", ""))
 	}
 }
