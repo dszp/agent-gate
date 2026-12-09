@@ -371,9 +371,7 @@ Stored mode writes a longer-lived token to a project vault. The owner picks it, 
 - opgate writes an API Credential item with the token in `credential`, the project and minter in the notes and the `stored_tags` tags. The project lists the ref the page shows, `op://<vault>/<item>/credential`, in `secrets` and runs `opgate run`.
 - opgate refreshes the token while the daily arm is on, when less than 20% of its lifetime is left. It writes the new token into the same item and then deletes the old one.
 - Revoking the approval on the page deletes the token and then the item. If an item delete fails, the page lists the item under approved scopes, and opgate retries whenever the seal is open.
-- While `op` keeps timing out, each hourly attempt can leave one more live recorded stored token. The first successful write retires all of them.
-- An unclear item create can leave a duplicate item that holds a dead token. Delete it in 1Password.
-- A crash can leave a stored-named token at Cloudflare until it expires. The Cloudflare dashboard lists it as `opgate <host-label> <project> stored <date>`.
+- Failed or unclear 1Password writes can leave extra live tokens, a duplicate item or a stored-named token at Cloudflare (listed as `opgate <host-label> <project> stored <date>`). [How opgate works](../../docs/how-it-works.md#stored-mode) has the details.
 
 ### Before first use, verify
 

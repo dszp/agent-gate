@@ -159,7 +159,7 @@ Don't suggest this for one-off or still-changing work. If the owner declines, do
 
 ## Cloudflare
 
-Get Cloudflare credentials from `opgate cf`, never from a login. Don't run `wrangler login` or `cf auth login`: either one stores the owner's full OAuth login where every agent can read it, and it bypasses opgate. If `opgate status` shows `Cloudflare: off`, the owner has not set Cloudflare up; tell the owner instead of looking for another token.
+Get Cloudflare credentials from `opgate cf`, never from a login. Don't run `wrangler login` or `cf auth login`: either one stores the owner's full OAuth login where every agent can read it, and it bypasses opgate. If `opgate status` has no `Cloudflare` line, the owner has configured no minter; tell the owner instead of looking for another token. `Cloudflare: off` only means no tokens are live.
 
 Run Cloudflare tools through `cf run`, from inside the project. It asks opgate for a token, sets `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID` when the account is known) for the command only, and replaces any inherited copies. `wrangler` and `cf` both read these variables.
 
@@ -230,7 +230,9 @@ opgate replaces the token in the same item before it ends, but only while the da
 - `not_found`: the manifest has no `cloudflare` entry, no such minter is configured, or no such change exists for this project.
 - `no_reason`: set `OPGATE_REASON`. A new scope and every `cf request` need one.
 - `locked`: the daily arm is off, or `lock cf` or a restart ended the token. Ask for the arm, or for a change token, request a new change.
-- `unsupported` from `cf run`: the project is in stored mode (above).
+- `no_manifest` from `cf request`: the project needs a manifest. Run it from inside the project, or ask the owner to add `.agents/vault.json`.
+- `bad_request` from `cf request`: `--minter` names a different minter than the scope file's `minter` key, or `--hours` is out of range. Make them agree, or drop the key from the file.
+- `unsupported` from `cf run` or `cf token`: the project is in stored mode (above), or the command was malformed; read the usage line.
 
 `opgate status` has a `Cloudflare` line listing live tokens and their end times. `opgate lock cf` deletes every daily and per-change token now. Run it only when the owner asks. Daily tokens then mint again only after the next daily arm.
 

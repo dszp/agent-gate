@@ -149,7 +149,7 @@ What differs for a remote caller:
 
 ## Cloudflare tokens
 
-Owners who deploy Workers with `wrangler login` leave a long-lived OAuth login in their home directory. It carries every permission the owner has in every account, and any agent running as the owner can read it. opgate replaces that login with tokens it mints for one job at a time, so an agent that deploys one Worker can't edit DNS or touch another project's Workers.
+Owners who deploy Workers with `wrangler login` leave a long-lived OAuth login in their home directory. It carries broad OAuth scopes, and any agent running as the owner can read it. opgate replaces that login with tokens it mints for one job at a time, so an agent that deploys one Worker can't edit DNS or touch another project's Workers.
 
 opgate holds a **minter**: a Cloudflare token whose only permission is creating other tokens. It keeps the minter sealed like a service-account token and never serves it. Cloudflare refuses a token that has more permission than the token that created it, so the minter's own permissions bound everything opgate can grant. Cloudflare support stays off until you configure a minter.
 
@@ -324,6 +324,6 @@ You set opgate up once per host, as root, from a login that does not come from y
 9. Set up projects: the agent writes each project's `.agents/vault.json` manifest, and you approve its refs once.
 10. Give your agents the opgate skill, [`broker/skill/opgate.md`](../broker/skill/opgate.md), as described in [The agent skill](#the-agent-skill).
 11. Optionally, [add a remote machine](#remote-machines).
-12. Optionally, [add Cloudflare minters](#cloudflare-tokens), so agents deploy with minted tokens instead of `wrangler login`.
+12. Optionally, [add Cloudflare minters](../broker/deploy/README.md#11-add-cloudflare-minters-optional) (see [Cloudflare tokens](#cloudflare-tokens)), so agents deploy with minted tokens instead of `wrangler login`.
 
 Before you point opgate at an agent you don't fully trust, read [`docs/security-model.md`](security-model.md). It covers what opgate protects, what it needs from the host, and what it can't stop.

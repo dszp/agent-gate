@@ -22,9 +22,7 @@ Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag
 - The item name `cf` is now reserved. If `items.toml` has an item named `cf`, rename it, or opgate does not load the items.
 - Per-change tokens record the IP filter they were minted with. A per-change token minted by a build from before this check has no recorded filter, so its first use after the upgrade ends it; request a new change. Changing a minter's `minted_ip`, including reordering its CIDRs, also ends live per-change tokens, and daily tokens mint again.
 - With `minted_ip = "egress"`, the probe's address family can differ from the one the client tool uses, and the `/32` or `/128` filter then refuses the token. Use CIDRs that cover both families. `"egress"` doesn't cover remote machines.
-- After a restart under `require_prf`, minted tokens stay at Cloudflare until the seal next opens or they expire (when the daily arm would have ended, or at most `change_max` for a per-change token).
 - Cloudflare's own `cf` CLI keeps an OAuth login besides wrangler's. Run both `wrangler logout` and `cf auth logout`; both read `CLOUDFLARE_API_TOKEN`.
-- While `op` keeps timing out in stored mode, each hourly attempt can leave one more live recorded stored token, all retired at the first successful write. An unclear item create can leave a duplicate item that holds a dead token; delete it by hand. A crash can leave a stored-named token at Cloudflare until it expires.
 - Some Cloudflare details were written from documentation and are unverified against a live account: the Workers permission group names, the per-Worker resource nesting, the IP-refusal code (9109), the text of a refused resource, and the 1Password API Credential field IDs. [Before first use, verify](broker/deploy/README.md#before-first-use-verify) lists them.
 
 ## 0.1.0 — 2026-12-05
