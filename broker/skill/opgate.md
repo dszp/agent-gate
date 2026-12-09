@@ -36,6 +36,7 @@ If `OPGATE_REMOTE` is set in your environment, you are on a remote machine, such
 | `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
 | `opgate wait [--timeout <d>] <request-id>...` | Waits until the owner has decided every listed request, then prints `<id> <state>` for each: `approved`, `denied`, `expired`, `pending` (still open when the wait ended) or `unknown`. Exits 0 only if all were approved. Grants nothing. See [Wait for the owner's decision](#wait-for-the-owners-decision). |
 | `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
+| `opgate cf run\|token\|draft\|request` | Cloudflare tokens that opgate mints for this project. See [Cloudflare](#cloudflare). |
 
 Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.
 
@@ -156,6 +157,85 @@ If the owner agrees:
 
 Don't suggest this for one-off or still-changing work. If the owner declines, don't suggest it again for that project.
 
+## Cloudflare
+
+Get Cloudflare credentials from `opgate cf`, never from a login. Don't run `wrangler login` or `cf auth login`: either one stores the owner's full OAuth login where every agent can read it, and it bypasses opgate. If `opgate status` has no `Cloudflare` line, the owner has configured no minter; tell the owner instead of looking for another token. `Cloudflare: off` only means no tokens are live.
+
+Run Cloudflare tools through `cf run`, from inside the project. It asks opgate for a token, sets `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID` when the account is known) for the command only, and replaces any inherited copies. `wrangler` and `cf` both read these variables.
+
+```bash
+OPGATE_REASON="deploy the api worker" opgate cf run -- wrangler deploy
+```
+
+`opgate cf token` prints the token on stdout instead. Use it only for a tool you can't start through `cf run`, and keep the value out of chat, logs and commits.
+
+### The project's deploy token
+
+The owner approves a scope once; after that, `cf run` works whenever the daily arm is on. To ask for one:
+
+1. Run `opgate cf draft` in the project. It reads `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and prints a `cloudflare` entry on stdout: the Workers Editor role on the Worker, and Workers Routes Write on each route's zone. It also prints notes on stderr. Read them: a zone guessed from a route's host may be wrong, and bindings (KV, D1, R2) need no permission to deploy. Add `--env <name>` for an environment, or `--minter <name>` if the minter is not `main`. Drafting grants nothing.
+2. Put the entry under the `cloudflare` key of `.agents/vault.json`:
+
+   ```json
+   {
+     "cloudflare": {
+       "minter": "main",
+       "workers": { "<worker-name>": ["Workers Editor"] },
+       "zones": { "example.com": ["Workers Routes Write"] }
+     }
+   }
+   ```
+
+   The keys are `minter`, `workers` and `zones` (each maps a name to permission-group names), `account` and `all_zones` (lists of group names that apply to the whole account or every zone), and `account_id`. A minter of kind `user` needs `account_id` in a project scope. Ask only for what the deploy needs: opgate never widens a scope, and the page marks broad grants for the owner.
+3. Run `cf run` with `OPGATE_REASON` set. The first run answers `not_approved` and queues the scope. Give the owner the link, as in [Tell the owner, with the link](#tell-the-owner-with-the-link), and run `opgate wait <request-id>`.
+4. When the owner approves, run `cf run` again. Without the daily arm it answers `locked`; ask for the arm as in [Ask the owner to unlock](#ask-the-owner-to-unlock).
+
+When you change the `cloudflare` entry, the next `cf run` answers `scope_changed` and queues a new request. Restore the old entry to use the existing approval again.
+
+### A token for one change
+
+For wider work, such as DNS or Access, ask for a token of its own. Write a scope file in the same shape as the manifest entry (the `minter` key is optional here) and request it:
+
+```bash
+OPGATE_REASON="add the staging DNS record" opgate cf request --minter main --hours 2 -i scope.json
+```
+
+The command prints the request ID on stdout and returns at once. Give the owner the link, then run `opgate wait <id>` in the background. After the owner approves, use the token:
+
+```bash
+opgate cf run --change <id> -- <command>
+```
+
+`--hours` is a whole number, from 1 up to the owner's limit (12 unless configured otherwise); without it, opgate asks for the default, 2 hours. The owner can shorten it. The token works only for callers in the project that asked. It ends at its end time, when anyone runs `opgate lock cf` or `opgate lock all`, and at a restart. The daily arm ending does not end it. After it ends, `--change` answers `expired` or `locked` and the token is never minted again: request a new change.
+
+### Stored mode
+
+If the owner chose stored mode for the project, `cf run` and `cf token` answer `unsupported`: opgate keeps the token in an item in a project vault, and serves it like any other secret. Ask the owner for the ref the page shows (`op://<vault>/<item>/credential`), list it in `secrets`, and use `opgate run`. An env file can set the account too:
+
+```text
+CLOUDFLARE_API_TOKEN=op://<vaultid>/<itemid>/credential
+CLOUDFLARE_ACCOUNT_ID=<account-id>
+```
+
+```bash
+OPGATE_REASON="deploy the api worker" opgate run --env-file .env.cloudflare -- wrangler deploy
+```
+
+opgate replaces the token in the same item before it ends, but only while the daily arm is on, so a project that is never armed runs out when the token does. `lock cf` doesn't touch stored tokens. If the owner deletes the item by hand, the next refresh creates a new one with a new ref.
+
+### Cloudflare refusals
+
+`cf` uses the failure words in [Failure words](#failure-words), plus these. Don't retry a `cf` command that failed until what the detail names has changed.
+
+- `not_found`: the manifest has no `cloudflare` entry, no such minter is configured, or no such change exists for this project.
+- `no_reason`: set `OPGATE_REASON`. A new scope and every `cf request` need one.
+- `locked`: the daily arm is off, or `lock cf` or a restart ended the token. Ask for the arm, or for a change token, request a new change.
+- `no_manifest` from `cf request`: the project needs a manifest. Run it from inside the project, or ask the owner to add `.agents/vault.json`.
+- `bad_request` from `cf request`: `--minter` names a different minter than the scope file's `minter` key, or `--hours` is out of range. Make them agree, or drop the key from the file.
+- `unsupported` from `cf run` or `cf token`: the project is in stored mode (above), or the command was malformed; read the usage line.
+
+`opgate status` has a `Cloudflare` line listing live tokens and their end times. `opgate lock cf` deletes every daily and per-change token now. Run it only when the owner asks. Daily tokens then mint again only after the next daily arm.
+
 ## Ask the owner to unlock
 
 Some refusals queue a request on the opgate page; others queue nothing, and the owner learns of them only if you say so. Before you ask the owner for anything, run `opgate status` to see what is unlocked, what is locked, which items are per-use, and the page address.
@@ -244,6 +324,10 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 | `unsupported` | 64 | Bad arguments, an unknown verb, or something opgate does not allow, such as a write from a project or `item template`. | Fix the command. Don't work around the refusal with another tool. |
 | `unavailable` | 71 | opgate is not running, its socket is not the opgate broker, 1Password could not be reached, or the approval queue is full. | Tell the owner. Don't loop. |
 | `internal` | 70 | An opgate bug. | Tell the owner, with the full error line. |
+| `scope_changed` | 79 | The manifest's `cloudflare` entry differs from the scope the owner approved. Where the detail says "approval requested", a request is queued. | Tell the owner what changed, with the link. Run `opgate wait <id>`, then run the command again. Each further edit queues another request; restore the old entry to use the existing approval. |
+| `scope_denied` | 80 | The scope names a permission group that opgate never grants, however it is written. Nothing was queued. | Remove the group. If the work needs it, tell the owner that opgate can't grant it. Don't try another spelling. |
+| `scope_unsupported` | 81 | Cloudflare can't take the scope as written: the minter has no group by that name, a zone isn't in the account, or Cloudflare refused a resource. opgate never widens a scope to make it fit. | Read the detail and fix the name it points to, starting from `opgate cf draft`. If the detail names the minter or Cloudflare, tell the owner. |
+| `mint_failed` | 82 | Cloudflare refused or couldn't be reached when opgate minted the token, or the minter is blocked by its own IP filter. The detail has Cloudflare's status and message. | Tell the owner, with the detail. Don't loop. If the detail says the public IP changed and asks for a new change, request a new change. |
 
 ### `not_approved`
 

@@ -58,8 +58,20 @@ type Resp struct {
 	Status       *grants.Status
 	ItemKinds    map[string]string // status: config kind of every configured item
 	ItemModes    map[string]string // status: mode of every configured item (window, per-use, budget)
-	PageURL      string            // the opgate page address when configured: status gives the page, a queued request its row
-	RequestID    string            // set when a request was queued (only when Wait was 0)
+	// CFConfigured is true when a [cloudflare.minter.*] is configured, so a
+	// status with no live tokens can say "off" and a host without Cloudflare
+	// shows nothing. CF lists the caller's origin's live tokens.
+	CFConfigured bool
+	CF           []CFStatus
+	PageURL      string // the opgate page address when configured: status gives the page, a queued request its row
+	RequestID    string // set when a request was queued (only when Wait was 0)
+}
+
+// CFStatus is one live Cloudflare token as status shows it: never its value.
+// Kind is "daily" or "change"; Project or Change names it.
+type CFStatus struct {
+	Kind, Project, Change, Minter string
+	Expires                       time.Time
 }
 
 var exitCodes = map[string]int{
@@ -76,6 +88,11 @@ var exitCodes = map[string]int{
 	"expired":      75,
 	"not_approved": 77,
 	"denied":       78,
+	// Cloudflare token failures.
+	"scope_changed":     79,
+	"scope_denied":      80,
+	"scope_unsupported": 81,
+	"mint_failed":       82,
 }
 
 // ExitCode maps a failure word to the client's exit status. An unknown or

@@ -25,6 +25,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/cfscope"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -1732,4 +1733,372 @@ func TestStateRowOfUnconfiguredRemote(t *testing.T) {
 	if len(s.Pending) != 1 || s.Pending[0].Origin != "gone" || s.Pending[0].Path != "/p/x" {
 		t.Fatalf("pending = %+v", s.Pending)
 	}
+}
+
+const cfAccount = "0123456789abcdef0123456789abcdef"
+
+// cfEnv is a page with minter "main" configured and its permission groups
+// cached, as a verification leaves them.
+func cfEnv(t *testing.T, mods ...func(*config.Cloudflare)) *env {
+	t.Helper()
+	e := newEnvWith(t, func(d *Deps) {
+		d.Items.Cloudflare = &config.Cloudflare{HostLabel: "host-a", Minters: map[string]config.CFMinter{
+			"main": {Name: "main", Kind: "account", Label: "Cloudflare: main", AccountID: cfAccount},
+		}}
+		for _, mod := range mods {
+			mod(d.Items.Cloudflare)
+		}
+	})
+	acct, zone := []string{"com.cloudflare.api.account"}, []string{"com.cloudflare.api.account.zone"}
+	groups := []store.CFGroup{
+		{ID: "pg-workers-editor", Name: "Workers Editor", Scopes: acct},
+		{ID: "pg-workers-routes-write", Name: "Workers Routes Write", Scopes: zone},
+		{ID: "pg-dns-write", Name: "DNS Write", Scopes: zone},
+	}
+	if err := e.st.UpdateCF(func(s *store.CFState) error {
+		s.Minters = map[string]store.CFMinterStatus{"main": {Status: "active", Groups: groups}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// cfRow queues a scope request the way the broker does: canonical scope with
+// the account filled in, and its digest.
+func (e *env) cfRow(project, scope string) store.Pending {
+	e.t.Helper()
+	s, err := cfscope.Parse([]byte(scope))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	s.Accounts[0].AccountID = cfAccount
+	return e.addPending(store.Pending{Kind: store.KindCFScope, Project: project, CFMinter: s.Minter,
+		CFScope: s.Canonical(), Digest: s.Digest(), Reason: "deploy", DenyKey: "cf:" + project, Sensitive: true})
+}
+
+func cfSelOf(row store.Pending) map[string]any {
+	return map[string]any{"cf": map[string]any{row.ID: map[string]string{"mode": "daily", "digest": row.Digest}}}
+}
+
+type cfLineJSON struct {
+	Group      string   `json:"group"`
+	Resources  []string `json:"resources"`
+	Broad      []string `json:"broad"`
+	Unresolved bool     `json:"unresolved"`
+}
+
+type cfViewJSON struct {
+	Minter      string       `json:"minter"`
+	MinterLabel string       `json:"minterLabel"`
+	Account     string       `json:"account"`
+	Mode        string       `json:"mode"`
+	Modes       []string     `json:"modes"`
+	Digest      string       `json:"digest"`
+	Lines       []cfLineJSON `json:"lines"`
+}
+
+func lineFor(t *testing.T, lines []cfLineJSON, group string) cfLineJSON {
+	t.Helper()
+	for _, l := range lines {
+		if l.Group == group {
+			return l
+		}
+	}
+	t.Fatalf("no line for %q in %+v", group, lines)
+	return cfLineJSON{}
+}
+
+// The pending row names every group by its real name (also when the manifest
+// used an ID), every resource by name, and marks broad grants.
+func TestCFPendingView(t *testing.T) {
+	e := cfEnv(t)
+	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["pg-workers-editor"]},"account":["Workers Editor"],"zones":{"example.test":["Workers Routes Write"]}}`)
+	var st struct {
+		Pending []struct {
+			ID        string      `json:"id"`
+			Kind      string      `json:"kind"`
+			Project   string      `json:"project"`
+			Sensitive bool        `json:"sensitive"`
+			CF        *cfViewJSON `json:"cf"`
+		} `json:"pending"`
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	if len(st.Pending) != 1 || st.Pending[0].CF == nil {
+		t.Fatalf("pending = %+v", st.Pending)
+	}
+	p := st.Pending[0]
+	if p.ID != row.ID || p.Kind != store.KindCFScope || p.Project != "/work/site" || !p.Sensitive {
+		t.Fatalf("row = %+v", p)
+	}
+	v := p.CF
+	if v.Minter != "main" || v.MinterLabel != "Cloudflare: main" || v.Account != cfAccount || v.Digest != row.Digest ||
+		!slices.Equal(v.Modes, []string{"daily"}) {
+		t.Fatalf("view = %+v", v)
+	}
+	if len(v.Lines) != 2 {
+		t.Fatalf("lines = %+v", v.Lines)
+	}
+	editor := lineFor(t, v.Lines, "Workers Editor")
+	if !slices.Contains(editor.Resources, cfAccount+" worker api") || !slices.Contains(editor.Resources, cfAccount+" account") {
+		t.Errorf("editor resources = %v", editor.Resources)
+	}
+	if !slices.Contains(editor.Broad, "all Workers") || !slices.Contains(editor.Broad, "account-level write") {
+		t.Errorf("editor broad marks = %v", editor.Broad)
+	}
+	routes := lineFor(t, v.Lines, "Workers Routes Write")
+	if !slices.Equal(routes.Resources, []string{cfAccount + " zone example.test"}) || len(routes.Broad) != 0 {
+		t.Errorf("routes line = %+v", routes)
+	}
+}
+
+// The confirmation shown before the passkey prompt lists every group and
+// resource, and the signed payload carries the decision with its row.
+func TestCFSummaryLines(t *testing.T) {
+	e := cfEnv(t)
+	e.withPasskey()
+	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"],"other.test":["DNS Write"]}}`)
+	var b struct {
+		Payload string `json:"payload"`
+		PRFSalt string `json:"prfSalt"`
+		Summary []struct {
+			Kind      string      `json:"kind"`
+			Sensitive bool        `json:"sensitive"`
+			Project   string      `json:"project"`
+			CF        *cfViewJSON `json:"cf"`
+		} `json:"summary"`
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", cfSelOf(row)), http.StatusOK, &b)
+	if len(b.Summary) != 1 || b.Summary[0].CF == nil {
+		t.Fatalf("summary = %+v", b.Summary)
+	}
+	l := b.Summary[0]
+	if l.Kind != "Approve" || !l.Sensitive || l.Project != "/work/site" || l.CF.Mode != "daily" || l.CF.Minter != "main" || l.CF.Account != cfAccount {
+		t.Fatalf("line = %+v", l)
+	}
+	var resources []string
+	var groups []string
+	for _, x := range l.CF.Lines {
+		groups = append(groups, x.Group)
+		resources = append(resources, x.Resources...)
+	}
+	slices.Sort(groups)
+	slices.Sort(resources)
+	if !slices.Equal(groups, []string{"DNS Write", "Workers Editor", "Workers Routes Write"}) {
+		t.Errorf("groups = %v", groups)
+	}
+	if !slices.Equal(resources, []string{cfAccount + " worker api", cfAccount + " zone example.test", cfAccount + " zone other.test"}) {
+		t.Errorf("resources = %v", resources)
+	}
+	for _, want := range []string{`"pending":["` + row.ID + `"]`, `"digest":"` + row.Digest + `"`, `"mode":"daily"`, `"kind":"scope"`} {
+		if !strings.Contains(b.Payload, want) {
+			t.Errorf("payload lacks %s: %s", want, b.Payload)
+		}
+	}
+	if b.PRFSalt == "" {
+		t.Error("a Cloudflare approval reads the sealed minter; it must request PRF output")
+	}
+}
+
+// A selection made against what the page showed earlier is refused: the
+// digest the owner saw must be the row's.
+func TestCFDigestMismatchRefused(t *testing.T) {
+	e := cfEnv(t)
+	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	stale := cfSelOf(row)
+	stale["cf"] = map[string]any{row.ID: map[string]string{"mode": "daily", "digest": strings.Repeat("0", 64)}}
+	if w := e.do(http.MethodPost, "/api/begin", stale); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "changed since the page showed it") {
+		t.Fatalf("stale digest: %d %s", w.Code, w.Body.String())
+	}
+
+	for name, sel := range map[string]map[string]any{
+		"stored mode":      {"cf": map[string]any{row.ID: map[string]string{"mode": "stored", "digest": row.Digest}}},
+		"no mode":          {"cf": map[string]any{row.ID: map[string]string{"digest": row.Digest}}},
+		"approve list":     {"approve": []string{row.ID}},
+		"unknown row":      {"cf": map[string]any{"nope": map[string]string{"mode": "daily", "digest": row.Digest}}},
+		"cf beside revoke": {"cf": map[string]any{row.ID: map[string]string{"mode": "daily", "digest": row.Digest}}, "cfRevoke": []string{"/work/site"}},
+	} {
+		if w := e.do(http.MethodPost, "/api/begin", sel); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	// A stored row whose scope no longer matches its digest is refused too.
+	tampered := e.addPending(store.Pending{Kind: store.KindCFScope, Project: "/work/x", CFMinter: "main",
+		CFScope: json.RawMessage(`{"minter":"main","account":["Workers Editor"]}`), Digest: row.Digest, DenyKey: "cf:/work/x"})
+	if w := e.do(http.MethodPost, "/api/begin", cfSelOf(tampered)); w.Code != http.StatusBadRequest {
+		t.Errorf("tampered row: %d %s", w.Code, w.Body.String())
+	}
+	if len(e.applied) != 0 {
+		t.Fatal("a refused selection reached Apply")
+	}
+}
+
+// A group the minter does not report cannot be shown by name, so it cannot
+// be approved.
+func TestCFUnresolvedRefused(t *testing.T) {
+	e := cfEnv(t)
+	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Teleport Write"]}}`)
+	w := e.do(http.MethodPost, "/api/begin", cfSelOf(row))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Workers Teleport Write") {
+		t.Fatalf("begin: %d %s", w.Code, w.Body.String())
+	}
+	if err := e.st.UpdateCF(func(s *store.CFState) error { s.Minters = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ok := e.cfRow("/work/other", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	if w := e.do(http.MethodPost, "/api/begin", cfSelOf(ok)); w.Code != http.StatusBadRequest {
+		t.Fatalf("begin without a verified minter: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCFRevokeSelection(t *testing.T) {
+	e := cfEnv(t)
+	if err := e.st.UpdateCF(func(s *store.CFState) error {
+		s.Scopes = append(s.Scopes, store.CFScopeApproval{Project: "/work/site", Minter: "main", Mode: "daily"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var b struct {
+		Payload string `json:"payload"`
+		Summary []struct {
+			Kind    string `json:"kind"`
+			Project string `json:"project"`
+		} `json:"summary"`
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", map[string]any{"cfRevoke": []string{"/work/site"}}), http.StatusOK, &b)
+	if !strings.Contains(b.Payload, `"action":"revoke"`) || !strings.Contains(b.Payload, `"cf_revoke":["/work/site"]`) {
+		t.Fatalf("payload %s", b.Payload)
+	}
+	if len(b.Summary) != 1 || b.Summary[0].Kind != "Revoke" || b.Summary[0].Project != "/work/site" {
+		t.Fatalf("summary %+v", b.Summary)
+	}
+	for _, sel := range []map[string]any{
+		{"cfRevoke": []string{"/work/none"}},
+		{"cfRevoke": []string{"/work/site", "/work/site"}},
+	} {
+		if w := e.do(http.MethodPost, "/api/begin", sel); w.Code != http.StatusBadRequest {
+			t.Errorf("%v: %d %s", sel, w.Code, w.Body.String())
+		}
+	}
+}
+
+// Two scope requests for one project cannot be approved together.
+func TestCFOnePerProject(t *testing.T) {
+	e := cfEnv(t)
+	a := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	b := e.cfRow("/work/site", `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+	sel := map[string]any{"cf": map[string]any{
+		a.ID: map[string]string{"mode": "daily", "digest": a.Digest},
+		b.ID: map[string]string{"mode": "daily", "digest": b.Digest},
+	}}
+	w := e.do(http.MethodPost, "/api/begin", sel)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "one Cloudflare scope per project") {
+		t.Fatalf("begin: %d %s", w.Code, w.Body.String())
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", cfSelOf(a)), http.StatusOK, nil)
+}
+
+// cfChangeRow queues a per-change request the way the broker does.
+func (e *env) cfChangeRow(project, scope string, lifetime time.Duration) store.Pending {
+	e.t.Helper()
+	s, err := cfscope.Parse([]byte(scope))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	s.Minter = "main"
+	s.Accounts[0].AccountID = cfAccount
+	digest := cfscope.ChangeDigest(s.Canonical(), "main", lifetime)
+	return e.addPending(store.Pending{Kind: store.KindCFChange, Project: project, CFMinter: "main", CFScope: s.Canonical(),
+		CFLifetime: lifetime, Digest: digest, Reason: "move DNS", DenyKey: "cf-change:" + digest, Sensitive: true})
+}
+
+func cfHoursSel(row store.Pending, hours int) map[string]any {
+	return map[string]any{"cf": map[string]any{row.ID: map[string]any{"digest": row.Digest, "hours": hours}}}
+}
+
+// A change row shows its scope and lifetime with whole-hour chips up to the
+// lifetime asked, and is approved with hours, never above the request's.
+func TestCFChangeRow(t *testing.T) {
+	e := cfEnv(t)
+	e.withPasskey()
+	row := e.cfChangeRow("/work/site", `{"zones":{"example.test":["DNS Write"]}}`, 3*time.Hour)
+	var st struct {
+		Pending []struct {
+			ID string `json:"id"`
+			CF *struct {
+				cfViewJSON
+				Change   bool   `json:"change"`
+				Lifetime string `json:"lifetime"`
+				Hours    []struct {
+					Label   string `json:"label"`
+					Hours   int    `json:"hours"`
+					Default bool   `json:"default"`
+				} `json:"hours"`
+				Problem string `json:"problem"`
+			} `json:"cf"`
+		} `json:"pending"`
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	if len(st.Pending) != 1 || st.Pending[0].CF == nil {
+		t.Fatalf("pending = %+v", st.Pending)
+	}
+	v := st.Pending[0].CF
+	if !v.Change || v.Lifetime != "3h" || v.Problem != "" || v.Digest != row.Digest || len(v.Modes) != 0 || v.Minter != "main" {
+		t.Fatalf("view = %+v", v)
+	}
+	var hours []int
+	for _, h := range v.Hours {
+		hours = append(hours, h.Hours)
+		if h.Default != (h.Hours == 3) {
+			t.Errorf("chip %+v default", h)
+		}
+	}
+	if !slices.Equal(hours, []int{1, 2, 3}) {
+		t.Fatalf("hour chips = %+v", v.Hours)
+	}
+	if dns := lineFor(t, v.Lines, "DNS Write"); !slices.Equal(dns.Resources, []string{cfAccount + " zone example.test"}) {
+		t.Fatalf("lines = %+v", v.Lines)
+	}
+	for name, sel := range map[string]map[string]any{
+		"above the request": cfHoursSel(row, 4),
+		"zero":              cfHoursSel(row, 0),
+		"with a mode":       {"cf": map[string]any{row.ID: map[string]any{"digest": row.Digest, "hours": 1, "mode": "daily"}}},
+		"stale digest":      {"cf": map[string]any{row.ID: map[string]any{"digest": strings.Repeat("0", 64), "hours": 1}}},
+	} {
+		if w := e.do(http.MethodPost, "/api/begin", sel); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	// A scope row takes a mode, never hours.
+	scopeRow := e.cfRow("/work/other", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	if w := e.do(http.MethodPost, "/api/begin", map[string]any{"cf": map[string]any{scopeRow.ID: map[string]any{"mode": "daily", "digest": scopeRow.Digest, "hours": 2}}}); w.Code != http.StatusBadRequest {
+		t.Errorf("hours on a scope row: %d %s", w.Code, w.Body.String())
+	}
+	var b struct {
+		Payload string `json:"payload"`
+		Summary []struct {
+			Kind string `json:"kind"`
+			CF   *struct {
+				Lifetime string `json:"lifetime"`
+			} `json:"cf"`
+		} `json:"summary"`
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", cfHoursSel(row, 2)), http.StatusOK, &b)
+	if len(b.Summary) != 1 || b.Summary[0].CF == nil || b.Summary[0].CF.Lifetime != "2h" {
+		t.Fatalf("summary = %+v", b.Summary)
+	}
+	for _, want := range []string{`"kind":"change"`, `"lifetime_ns":7200000000000`, `"digest":"` + row.Digest + `"`, `"pending":["` + row.ID + `"]`} {
+		if !strings.Contains(b.Payload, want) {
+			t.Errorf("payload lacks %s: %s", want, b.Payload)
+		}
+	}
+	// A change and a scope for one project may share an approval: they are
+	// recorded apart, so neither can replace the other.
+	sel := map[string]any{"cf": map[string]any{
+		row.ID: map[string]any{"digest": row.Digest, "hours": 1},
+	}}
+	same := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	sel["cf"].(map[string]any)[same.ID] = map[string]any{"mode": "daily", "digest": same.Digest}
+	e.json(e.do(http.MethodPost, "/api/begin", sel), http.StatusOK, nil)
 }

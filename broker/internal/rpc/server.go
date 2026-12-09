@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/knob"
 	"github.com/dszp/agent-gate/broker/internal/peer"
 )
 
@@ -50,14 +51,15 @@ const (
 	defaultMaxPerUID = 16
 )
 
-// Test hooks.
+// Test hooks. Knobs, not plain vars: an abandoned admission stat outlives its
+// connection, and tests override these while it may still read them.
 var (
 	// readTimeout bounds the leading message and the request line.
-	readTimeout = 5 * time.Second
+	readTimeout = knob.New(5 * time.Second)
 	// admitTimeout bounds the manifest descriptor admission check.
-	admitTimeout = 2 * time.Second
+	admitTimeout = knob.New(2 * time.Second)
 	// statFD is the admission check on the client-chosen descriptor.
-	statFD = func(f *os.File) error { _, err := f.Stat(); return err }
+	statFD = knob.New(func(f *os.File) error { _, err := f.Stat(); return err })
 )
 
 // Limits configures Serve. Zero fields take defaults.
@@ -198,7 +200,7 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 		s.mu.Unlock()
 	}()
 
-	c.SetReadDeadline(time.Now().Add(readTimeout))
+	c.SetReadDeadline(time.Now().Add(readTimeout.Get()))
 	mf, err := peer.RecvFirst(c)
 	if err != nil {
 		return // protocol violation or silent client: nothing worth answering
@@ -291,7 +293,7 @@ func admit(f *os.File) bool {
 	abandoned := false
 	done := make(chan error, 1)
 	go func() {
-		err := statFD(f)
+		err := statFD.Get()(f)
 		admitInFlight.Add(-1)
 		mu.Lock()
 		defer mu.Unlock()
@@ -304,7 +306,7 @@ func admit(f *os.File) bool {
 	select {
 	case err := <-done:
 		return finishAdmit(f, err)
-	case <-time.After(admitTimeout):
+	case <-time.After(admitTimeout.Get()):
 		mu.Lock()
 		defer mu.Unlock()
 		select {

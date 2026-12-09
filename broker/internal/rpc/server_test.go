@@ -220,9 +220,7 @@ func TestProjectLabelIntakeLimit(t *testing.T) {
 }
 
 func TestSilentClientDropped(t *testing.T) {
-	old := readTimeout
-	readTimeout = 200 * time.Millisecond
-	defer func() { readTimeout = old }()
+	defer readTimeout.Override(200 * time.Millisecond)()
 	c := dial(t, start(t, &fakeHandler{}))
 	// Send nothing: the server must give up and close within the deadline.
 	buf := make([]byte, 1)
@@ -424,11 +422,10 @@ func TestConnectionCaps(t *testing.T) {
 }
 
 func TestStuckManifestFstatBounded(t *testing.T) {
-	oldA, oldS := admitTimeout, statFD
-	admitTimeout = 100 * time.Millisecond
+	defer admitTimeout.Override(100 * time.Millisecond)()
 	block := make(chan struct{})
-	statFD = func(*os.File) error { <-block; return nil }
-	defer func() { admitTimeout, statFD = oldA, oldS; close(block) }()
+	defer close(block)
+	defer statFD.Override(func(*os.File) error { <-block; return nil })()
 
 	h := &fakeHandler{got: make(chan struct {
 		Req      Req
@@ -455,12 +452,10 @@ func TestStuckManifestFstatBounded(t *testing.T) {
 // The stat goroutine, not the connection, owns an abandoned descriptor; the
 // connection's slots free up while the stat is still stuck.
 func TestStuckStatReleasesSlotAndClosesLater(t *testing.T) {
-	oldA, oldS := admitTimeout, statFD
-	admitTimeout = 100 * time.Millisecond
+	defer admitTimeout.Override(100 * time.Millisecond)()
 	block := make(chan struct{})
 	seen := make(chan *os.File, 1)
-	statFD = func(f *os.File) error { seen <- f; <-block; return nil }
-	defer func() { admitTimeout, statFD = oldA, oldS }()
+	defer statFD.Override(func(f *os.File) error { seen <- f; <-block; return nil })()
 
 	sock := startLim(t, &fakeHandler{}, Limits{MaxPerUID: 1})
 	c := dial(t, sock)
@@ -497,11 +492,9 @@ func TestStuckStatReleasesSlotAndClosesLater(t *testing.T) {
 }
 
 func TestAdmitInFlightCap(t *testing.T) {
-	oldA, oldS := admitTimeout, statFD
-	admitTimeout = 600 * time.Millisecond
+	defer admitTimeout.Override(600 * time.Millisecond)()
 	block := make(chan struct{})
-	statFD = func(*os.File) error { <-block; return nil }
-	defer func() { admitTimeout, statFD = oldA, oldS }()
+	defer statFD.Override(func(*os.File) error { <-block; return nil })()
 
 	sock := startLim(t, &fakeHandler{}, Limits{})
 	f, _ := os.Open("/dev/null")
@@ -549,5 +542,17 @@ func TestCwdLabelCappedForAudit(t *testing.T) {
 	_, cwd, _ := strings.Cut(string(r.Out), ":")
 	if !r.OK || len(cwd) > cwdMax+len("…") || !strings.HasSuffix(cwd, "…") || !utf8.ValidString(cwd) {
 		t.Fatalf("cwd label %d bytes: %q", len(cwd), cwd)
+	}
+}
+
+func TestCFExitCodes(t *testing.T) {
+	for word, want := range map[string]int{"scope_changed": 79, "scope_denied": 80, "scope_unsupported": 81, "mint_failed": 82} {
+		if got := ExitCode(word); got != want {
+			t.Errorf("ExitCode(%q) = %d, want %d", word, got, want)
+		}
+	}
+	// not_approved keeps its meaning.
+	if got := ExitCode("not_approved"); got != 77 {
+		t.Errorf("ExitCode(not_approved) = %d, want 77", got)
 	}
 }

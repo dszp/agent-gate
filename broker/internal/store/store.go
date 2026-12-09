@@ -36,6 +36,7 @@ const (
 	fileDenies    = "denies.json"
 	fileNames     = "names.json"
 	fileVaults    = "vaults.json"
+	fileCF        = "cloudflare.json"
 
 	// Pending request kinds.
 	KindRef    = "ref"
@@ -44,6 +45,10 @@ const (
 	// group (Action "unlock <name>"). It is never approved by ID: the row
 	// clears when the item is unlocked or the request is denied.
 	KindUnlock = "unlock"
+	// KindCFScope is a project's request for a daily Cloudflare token scope;
+	// KindCFChange is a request for one short-lived Cloudflare token.
+	KindCFScope  = "cf-scope"
+	KindCFChange = "cf-change"
 
 	// Platforms that count as PRF evidence.
 	platformIOS   = "ios"
@@ -99,6 +104,12 @@ type Pending struct {
 	// Digest identifies the exact data an action acts on. Rows merge only
 	// when it matches, so two different payloads never share one row.
 	Digest string `json:",omitempty"`
+	// CFMinter, CFScope and CFLifetime describe a Cloudflare request: the
+	// configured minter, the parsed scope and the requested token lifetime.
+	// They never carry a token value.
+	CFMinter   string          `json:",omitempty"`
+	CFScope    json.RawMessage `json:",omitempty"`
+	CFLifetime time.Duration   `json:",omitempty"`
 }
 
 // Fact is one labelled value on a pending row.
@@ -123,6 +134,7 @@ const (
 
 func copyPending(p Pending) Pending {
 	p.Facts = slices.Clone(p.Facts)
+	p.CFScope = slices.Clone(p.CFScope)
 	if p.Admin != nil {
 		copy := *p.Admin
 		copy.Payload = slices.Clone(copy.Payload)
@@ -170,6 +182,7 @@ type Store struct {
 	pending   []Pending
 	denies    []deny
 	names     NameCache
+	cf        CFState
 	displayMu sync.Mutex
 	displays  map[string]string
 }
@@ -198,7 +211,7 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{dir: dir, syncDirectory: (*os.File).Sync}
 	var cached NameCache
-	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &cached, fileVaults: &s.names}
+	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &cached, fileVaults: &s.names, fileCF: &s.cf}
 	var snapshot decisionState
 	switch _, err := os.Stat(filepath.Join(dir, fileDecisions)); {
 	case err == nil:
@@ -591,7 +604,7 @@ func (s *Store) AdminRequests() []Pending {
 }
 
 func samePending(a, b Pending) bool {
-	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin {
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin || a.CFMinter != b.CFMinter {
 		return false
 	}
 	if a.Kind == KindAction || a.Kind == KindUnlock {
@@ -615,8 +628,10 @@ var ErrPendingFull = errors.New("pending queue is full")
 // First is kept, Last advances, and Count is incremented. An action with a
 // live waiter preserves its reason. A caller-supplied ID inserts a distinct row.
 func (s *Store) AddPending(p Pending) (Pending, error) {
-	if p.Kind != KindRef && p.Kind != KindAction && p.Kind != KindUnlock {
-		return Pending{}, fmt.Errorf("store: pending kind %q must be %q, %q or %q", p.Kind, KindRef, KindAction, KindUnlock)
+	switch p.Kind {
+	case KindRef, KindAction, KindUnlock, KindCFScope, KindCFChange:
+	default:
+		return Pending{}, fmt.Errorf("store: pending kind %q must be %q, %q, %q, %q or %q", p.Kind, KindRef, KindAction, KindUnlock, KindCFScope, KindCFChange)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

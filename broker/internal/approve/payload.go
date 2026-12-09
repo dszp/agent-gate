@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -45,9 +46,25 @@ type Payload struct {
 	// It is signed and shown, so the owner can tell it apart.
 	Via          string
 	PRFRequested bool
-	Exp          time.Time
-	Nonce        []byte // Challenges.Issue overwrites this with 32 random bytes
+	// CF approves Cloudflare requests: every decision's ID is also listed
+	// in Pending, so the row is removed with the rest. CFRevoke lists the
+	// projects whose approved Cloudflare scope a revoke removes.
+	CF       []CFDecision
+	CFRevoke []string
+	Exp      time.Time
+	Nonce    []byte // Challenges.Issue overwrites this with 32 random bytes
 }
+
+// CFDecision approves one pending Cloudflare request. Kind is "scope" (a
+// project's standing scope) or "change" (one short-lived token). Digest is
+// the cfscope digest of the exact scope shown; Mode, Vault and Lifetime are
+// the owner's choices for it.
+type CFDecision struct {
+	ID, Kind, Project, Minter, Digest, Mode, Vault string
+	Lifetime                                       time.Duration
+}
+
+var cfKinds = map[string]bool{"scope": true, "change": true}
 
 // NewPasskey names the credential an add-passkey approval authorizes: its
 // base64url credential id and the hex SHA-256 of its SPKI public key.
@@ -60,11 +77,11 @@ type Install struct{ Commit, Subject, DiffStat, SHA256 string }
 type ConfigChange struct{ File, Diff, NewSHA256 string }
 
 // AdminNeedsSeal reports whether an admin operation writes sealed data (an
-// account token or an SSH key). Approving one requests PRF output so the
+// account token, a Cloudflare minter or an SSH key). Approving one requests PRF output so the
 // broker can open the seal for that operation alone.
 func AdminNeedsSeal(target string) bool {
 	op, _, _ := strings.Cut(target, " ")
-	return op == "enroll-token" || op == "ssh-import" || op == "ssh-new"
+	return op == "enroll-token" || op == "enroll-cf-minter" || op == "ssh-import" || op == "ssh-new"
 }
 
 // ViaDeploySSH marks an admin request made through the deploy SSH forced
@@ -86,8 +103,12 @@ func (p Payload) Validate() error {
 	}
 	if len(p.Approvals) == 0 && p.Unlock == nil && len(p.Pending) == 0 &&
 		len(p.Once) == 0 && len(p.Deny) == 0 && p.Install == nil &&
-		p.Config == nil && p.NewPasskey == nil && p.Admin == "" {
+		p.Config == nil && p.NewPasskey == nil && p.Admin == "" &&
+		len(p.CF) == 0 && len(p.CFRevoke) == 0 {
 		return ErrInvalidPayload
+	}
+	if err := p.validateCF(); err != nil {
+		return err
 	}
 	if (p.Action == "add-passkey") != (p.NewPasskey != nil) {
 		return ErrInvalidPayload
@@ -130,6 +151,10 @@ func (p Payload) Validate() error {
 	if n := p.NewPasskey; n != nil {
 		ident = append(ident, n.ID, n.SPKISHA256)
 	}
+	for _, d := range p.CF {
+		ident = append(ident, d.ID, d.Kind, d.Project, d.Minter, d.Digest, d.Mode, d.Vault)
+	}
+	ident = append(ident, p.CFRevoke...)
 	for _, s := range ident {
 		if !utf8.ValidString(s) || containsControl(s) {
 			return ErrInvalidPayload
@@ -137,6 +162,31 @@ func (p Payload) Validate() error {
 	}
 	for _, s := range free {
 		if !utf8.ValidString(s) {
+			return ErrInvalidPayload
+		}
+	}
+	return nil
+}
+
+// validateCF checks the Cloudflare components' shape. A decision's row must be
+// in Pending (ruling F6), so the store removes it with the rest of the
+// selection and a row that is no longer pending fails the whole approval.
+func (p Payload) validateCF() error {
+	if len(p.CF) > 0 && p.Action == "revoke" {
+		return ErrInvalidPayload
+	}
+	if len(p.CFRevoke) > 0 && p.Action != "revoke" {
+		return ErrInvalidPayload
+	}
+	seen := map[string]bool{}
+	for _, d := range p.CF {
+		if d.ID == "" || seen[d.ID] || !cfKinds[d.Kind] || d.Lifetime < 0 || !slices.Contains(p.Pending, d.ID) {
+			return ErrInvalidPayload
+		}
+		seen[d.ID] = true
+	}
+	for _, project := range p.CFRevoke {
+		if project == "" {
 			return ErrInvalidPayload
 		}
 	}
@@ -196,6 +246,17 @@ type canonNewPasskey struct {
 	SPKISHA256 string `json:"spki_sha256"`
 }
 
+type canonCF struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Project    string `json:"project"`
+	Minter     string `json:"minter"`
+	Digest     string `json:"digest"`
+	Mode       string `json:"mode"`
+	Vault      string `json:"vault"`
+	LifetimeNS int64  `json:"lifetime_ns"`
+}
+
 type canonPayload struct {
 	Action       string                   `json:"action"`
 	Approvals    []canonApproval          `json:"approvals"`
@@ -210,8 +271,12 @@ type canonPayload struct {
 	Admin        string                   `json:"admin"`
 	Via          string                   `json:"via,omitempty"`
 	PRFRequested bool                     `json:"prf_requested,omitempty"`
-	Exp          string                   `json:"exp"`
-	Nonce        string                   `json:"nonce"`
+	// omitempty keeps a payload without Cloudflare content byte-identical
+	// to the form signed before Cloudflare tokens existed.
+	CF       []canonCF `json:"cf,omitempty"`
+	CFRevoke []string  `json:"cf_revoke,omitempty"`
+	Exp      string    `json:"exp"`
+	Nonce    string    `json:"nonce"`
 }
 
 func utc(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -271,6 +336,13 @@ func Canonical(p Payload) []byte {
 	}
 	if n := p.NewPasskey; n != nil {
 		c.NewPasskey = &canonNewPasskey{n.ID, n.SPKISHA256}
+	}
+	for _, d := range p.CF {
+		c.CF = append(c.CF, canonCF{d.ID, d.Kind, d.Project, d.Minter, d.Digest, d.Mode, d.Vault, int64(d.Lifetime)})
+	}
+	sort.Slice(c.CF, func(i, j int) bool { return c.CF[i].ID < c.CF[j].ID })
+	if len(p.CFRevoke) > 0 {
+		c.CFRevoke = sortedCopy(p.CFRevoke)
 	}
 	if u := p.Unlock; u != nil {
 		cu := &canonUnlock{ArmNS: int64(u.Arm), OpenNS: int64(u.Open), OpenSets: sortedCopy(u.OpenSets), ItemsNS: map[string]int64{}}

@@ -318,6 +318,73 @@ The page's Unlock section opens open access for this host and for each remote ma
 
 opgate is built with CGO disabled, so it looks up a caller's UID in `/etc/passwd` only. A caller whose UID is not there is refused with `unsupported`, "caller account unknown", because opgate can't tell it is not an `opgate-r-*` relay user. This refuses callers in the `opgate-clients` group whose accounts come from LDAP, SSSD or systemd-homed, and containers running as a subordinate UID. Give such a caller a local `/etc/passwd` entry, or run it as a local user.
 
+## 11. Add Cloudflare minters (optional)
+
+A minter is a Cloudflare token that opgate uses only to create other tokens. Cloudflare support stays off until `items.toml` configures one. Each minter bounds what opgate can grant: Cloudflare refuses a token that has more permission than the token that creates it.
+
+### Create the minter
+
+Create one minter for each Cloudflare account, or one for your user.
+
+- **`account` minter (the default).** In the Cloudflare dashboard, create an account-owned token. Give it Account API Tokens Write (shown as "Account API Tokens Edit"), Zone Read, and every permission group you will let opgate grant, such as Workers Scripts, Workers Routes or DNS. opgate mints account-owned tokens, which don't depend on any user staying a member. It allows one minter per account.
+- **`user` minter.** Create a user token from the "Create additional tokens" template (API Tokens Write), and add Zone Read and the groups you will grant. It mints user tokens, which can span every account the user belongs to, and it can grant anything the user can do, so keep its permissions narrow. Use it only for APIs that accept only user tokens, such as the Workers Builds API.
+
+Optionally, restrict the minter to this host's public IP in the dashboard. If that IP later changes, Cloudflare refuses the minter until you edit its IP filter there; the token itself doesn't change. The page and `mint_failed` then say `minter refused from <ip>; edit the minter's IP filter in the Cloudflare dashboard`.
+
+### Configure and enrol
+
+Add a `[cloudflare]` section and a minter to `items.toml`, as in [`../examples/items.toml`](../examples/items.toml), and install it as in step 5. `host_label` is required with a minter and appears in every token name. The minter's `label` and `kind` are required; `account_id` (32 lowercase hex characters) is required for `account` and refused for `user`. The item name `cf` is reserved.
+
+```toml
+[cloudflare]
+host_label = "host-a"
+
+[cloudflare.minter.main]
+kind = "account"
+label = "Cloudflare: main account"
+account_id = "<account-id>"
+minted_ip = "none"
+```
+
+`minted_ip` sets the client IP filter on the tokens the minter creates: `"none"` (the default), a list of CIDRs such as `["192.0.2.0/24", "2001:db8::/32"]`, or `"egress"`, which filters local callers' tokens to this host's public address. `"egress"` doesn't cover remote machines, and on a dual-stack host the probe's address family may differ from the one the client tool uses, so the `/32` or `/128` filter that `"egress"` sets refuses the token. Use CIDRs that cover both families. Reordering the CIDRs ends live per-change tokens (see the [changelog](../../CHANGELOG.md)).
+
+The `[cloudflare]` section also takes `change_default` (2h) and `change_max` (12h) in whole hours, `stored_default` (90d) and `stored_max` (365d at most) in whole days, `stored_tags`, and `deny`, a list of extra permission-group names to refuse.
+
+Enrol the minter's token the way you enrol a service-account token. It needs a page approval that names the minter, and in PRF-only mode a passkey with a PRF wrap:
+
+```bash
+opgate-admin enroll-cf-minter main
+```
+
+It prints `minter saved` and `status: <result>`. opgate verifies the minter at enrolment and at each daily arm, and the page shows its kind, status and expiry. The token is saved even when verification fails.
+
+### Roll out
+
+1. Enrol one `account` minter, approve one project's scope, and deploy with it in daily mode.
+2. Move the remaining projects over.
+3. On the host, run `wrangler logout` and `cf auth logout`, and delete any Cloudflare API token kept in a plain file. Both CLIs keep their own OAuth login, which bypasses opgate. Both read `CLOUDFLARE_API_TOKEN`, so `opgate cf run` works with either.
+
+### Stored mode
+
+Stored mode writes a longer-lived token to a project vault. The owner picks it, a project vault and a lifetime on the approval page. The vault must be one that a single account's `project` service-account token reaches and no `shared` or `sensitive` token does. Enrol that account's `project` token first (step 4).
+
+- opgate writes an API Credential item with the token in `credential`, the project and minter in the notes and the `stored_tags` tags. The project lists the ref the page shows, `op://<vault>/<item>/credential`, in `secrets` and runs `opgate run`.
+- opgate refreshes the token while the daily arm is on, when less than 20% of its lifetime is left. It writes the new token into the same item and then deletes the old one.
+- Revoking the approval on the page deletes the token and then the item. If an item delete fails, the page lists the item under approved scopes, and opgate retries whenever the seal is open.
+- Failed or unclear 1Password writes can leave extra live tokens, a duplicate item or a stored-named token at Cloudflare (listed as `opgate <host-label> <project> stored <date>`). [How opgate works](../../docs/how-it-works.md#stored-mode) has the details.
+
+### Before first use, verify
+
+Some Cloudflare and 1Password details were taken from documentation and could not be tested against a live account. Before you rely on a minter, run one project mint and one per-change mint against a real account, and check these:
+
+- The Workers permission group names: opgate uses `Workers Editor`, `Workers Routes Write` and `Workers Admin`. Compare them with the groups the minter lists. If they differ, scopes naming them answer `scope_unsupported`.
+- The resource key for one Worker. opgate nests a per-Worker grant under the account's Workers resource; confirm that Cloudflare accepts it and that the token can't touch a second Worker. If Cloudflare rejects it, the mint fails with an error; opgate doesn't widen the grant.
+- The deny-list groups in the minter's `permission_groups` listing. An account minter must list `Account API Tokens Write`, `Account API Tokens Read`, `Account Settings Write`, `Billing Write` and `Billing Read`; a user minter must also list `API Tokens Write`, `API Tokens Read`, `Memberships Write` and `User Details Write`. If one is missing or renamed, verification fails and the minter mints nothing. opgate treats the user-level groups as absent from an account minter's listing; if your account minter does list them, it still denies them.
+- The IP-refusal error code, 9109. opgate reads it to tell a minter blocked by its IP filter from other refusals.
+- The text of Cloudflare's refusal of a resource it can't scope. opgate answers `scope_unsupported` by recognising that message; if the wording differs, the refusal shows as `mint_failed`.
+- The client IP condition. opgate sends `request.ip` and reads either that or `request_ip`. With `minted_ip = "egress"`, it learns the host's address from the `ip=` line of `https://www.cloudflare.com/cdn-cgi/trace`; confirm the format.
+- The 1Password API Credential template: category `API_CREDENTIAL`, with the field IDs `credential` and `notesPlain`. Run `op item create` with a piped template, then `op item edit` the same way, and check that the item holds the token.
+
 ## Day-to-day changes
 
 ### Install a new build
@@ -385,6 +452,7 @@ The owner runs `opgate-admin` as root, or an agent runs it through `ssh deploy@<
 - `restart`
 - `reload`
 - `enroll-token <account> <set>`, with the token on stdin. `<set>` is `project`, `sensitive` or `shared`. The account name must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` and also pass the SSH character filter, so an account whose name has uppercase letters, dots or underscores, or starts with a hyphen, cannot be enrolled over SSH; enrol it as root on a terminal. `opgate-admin` reads the token before it queues the request, then waits for the page approval as for any other enrolment.
+- `enroll-cf-minter <name>`, with a Cloudflare minting token on stdin. `<name>` is a minter configured under `[cloudflare.minter.<name>]` in `items.toml`; the daemon refuses any other name before it writes anything. The page approval names the minter, and the token is sealed like an account token and verified against Cloudflare. The command prints `minter saved` and the verification status.
 
 Every approval request made through `deploy` is labelled on the page: its title ends in "· via deploy SSH" and its summary shows "Requested via deploy SSH" (the label is part of the signed payload). A request without the label was started as root on the host.
 
@@ -430,15 +498,16 @@ Installs and config updates share a lock. The install reads `build_source` after
 | `reload [--kind opgate\|items --sha256 <64hex>]` | | Applies the installed config and returns the result. When a digest is supplied, prints it only after applying those exact bytes. If the PRF-only marker exists, the reload first completes the transition and confirms that `machine.key` and `wraps/machine.bin` are gone. |
 | `enroll-code [--request <id> --token-file <f>]` | | Prints a one-time passkey enrolment code. |
 | `enroll-token <account> <set> --request <id> --token-file <f>` | token on stdin | Prints `token saved`, then any pending setup. Once the token is saved, the operation succeeds. If vault discovery fails or another sensitive token is missing, the operation reports it as pending and does not fail. Enrol the tokens in any order. |
+| `enroll-cf-minter <name> --request <id> --token-file <f>` | token on stdin | Prints `minter saved` and `status: <result>`. The token is saved even when verification fails; the status then reads `failed: <reason>`. An unknown minter name is refused before anything is written. |
 | `enroll-pushover --request <id> --token-file <f>` | token on stdin | |
 | `ssh-import <SSH group or git-sign item> --request <id> --token-file <f>` | PEM key, a newline, then the passphrase, on stdin | |
 | `ssh-new <SSH group or git-sign item> --request <id> --token-file <f>` | | |
 
 The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes encoded as unpadded base64url (43 characters). The admin tool displays only the ID and passes the credential to the CLI through a private mode-0600 file. The daemon matches the ID and token to the original approval payload and consumes the grant atomically. The client attempts `cancel <id>` on exit or a trapped signal if redemption has not succeeded. The daemon expires unredeemed requests 10 minutes after creation, including approved requests left behind by a disconnected client.
 
-`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-pushover`, `ssh-import` or `ssh-new`. Supply the destination account and set for `enroll-token` and the SSH group or git-sign item for `ssh-import` and `ssh-new` as positional target arguments when requesting approval. The enrollment operation checks the destination, input, and key availability before redeeming the credential. It redeems the credential before changing sealed state. Only the first `enroll-code` can receive `not-required`, before any passkey is registered.
+`<name>` is `restart`, `reload`, `enroll-code`, `enroll-token`, `enroll-cf-minter`, `enroll-pushover`, `ssh-import` or `ssh-new`. Supply the destination account and set for `enroll-token` and the SSH group or git-sign item for `ssh-import` and `ssh-new` as positional target arguments when requesting approval. The enrollment operation checks the destination, input, and key availability before redeeming the credential. It redeems the credential before changing sealed state. Only the first `enroll-code` can receive `not-required`, before any passkey is registered.
 
-`enroll-token`, `ssh-import` and `ssh-new` write sealed data. When no unlock or grant holds the seal open, the operation opens it for itself and closes it afterwards; the audit log records `seal` `open-for <operation> <arguments>`. In PRF-only mode the page asks for PRF output when you approve one of these requests, and the broker opens the seal with that output. If the approval carries no PRF output, or the output does not open the approving passkey's wrap, the page refuses the approval with that cause and the request stays pending; approve it with a passkey that has a PRF wrap. If the seal was open when you approved and has closed since, the operation fails with the cause and writes nothing. When no registered passkey has a PRF wrap and the seal is closed, the request is refused before it is queued.
+`enroll-token`, `enroll-cf-minter`, `ssh-import` and `ssh-new` write sealed data. When no unlock or grant holds the seal open, the operation opens it for itself and closes it afterwards; the audit log records `seal` `open-for <operation> <arguments>`. In PRF-only mode the page asks for PRF output when you approve one of these requests, and the broker opens the seal with that output. If the approval carries no PRF output, or the output does not open the approving passkey's wrap, the page refuses the approval with that cause and the request stays pending; approve it with a passkey that has a PRF wrap. If the seal was open when you approved and has closed since, the operation fails with the cause and writes nothing. When no registered passkey has a PRF wrap and the seal is closed, the request is refused before it is queued.
 
 ## Vault discovery and references
 

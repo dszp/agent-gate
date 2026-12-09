@@ -309,3 +309,47 @@ func TestRefStringCanonical(t *testing.T) {
 		}
 	}
 }
+
+// A manifest may ask only for Cloudflare access. The entry is kept as written
+// for the broker to parse; the manifest package does not interpret it.
+func TestManifestCloudflareOnly(t *testing.T) {
+	p, err := loadBody(t, `{"cloudflare":{"minter":"main","workers":{"api":["Workers Editor"]}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Refs) != 0 {
+		t.Errorf("refs = %v, want none", p.Refs)
+	}
+	if !strings.Contains(string(p.Cloudflare), `"minter":"main"`) {
+		t.Errorf("cloudflare entry = %s", p.Cloudflare)
+	}
+	both, err := loadBody(t, `{"secrets":["op://V/I/F"],"cloudflare":{"minter":"main"}}`)
+	if err != nil || len(both.Refs) != 1 || len(both.Cloudflare) == 0 {
+		t.Errorf("both: %+v %v", both, err)
+	}
+	plain, err := loadBody(t, `{"secrets":[]}`)
+	if err != nil || plain.Cloudflare != nil {
+		t.Errorf("secrets only: cloudflare = %s, %v", plain.Cloudflare, err)
+	}
+}
+
+// A manifest with neither secrets nor a cloudflare entry asks for nothing.
+func TestManifestNeitherRefused(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":           `{}`,
+		"null cloudflare": `{"cloudflare":null}`,
+		"other keys":      `{"future":1}`,
+	} {
+		_, err := loadBody(t, body)
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if w := wordOf(t, err); w != "unsupported" {
+			t.Errorf("%s: word %q", name, w)
+		}
+		if !strings.Contains(err.Error(), `"secrets"`) || !strings.Contains(err.Error(), `"cloudflare"`) {
+			t.Errorf("%s: error should name both keys: %v", name, err)
+		}
+	}
+}

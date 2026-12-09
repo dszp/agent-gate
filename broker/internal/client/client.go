@@ -36,7 +36,7 @@ const (
 	defaultSocket  = relay.DefaultSocket
 	connectTimeout = 2 * time.Second
 	maxResponse    = relay.MaxResponse
-	usage          = "usage: opgate read|inject|run|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass|git-sign ..."
+	usage          = "usage: opgate read|inject|run|cf|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass|git-sign ..."
 )
 
 // baseDeadline is the overall budget for one exchange; --wait adds to it.
@@ -173,9 +173,13 @@ func (s *session) dispatch(args []string) error {
 		return fail("unsupported", "%s", usage)
 	}
 	verb, rest := args[0], args[1:]
-	if verb == "git-sign" {
+	switch verb {
+	case "git-sign":
 		// ssh-keygen's argument syntax, not opgate's flags.
 		return s.gitSign(rest)
+	case "cf":
+		// Subcommands, each with its own flags.
+		return s.cf(rest)
 	}
 	var o opts
 	fs := s.flagSet(verb, &o)
@@ -236,7 +240,7 @@ func (s *session) dispatch(args []string) error {
 			if *asJSON || r.Status == nil {
 				return s.printOut(r)
 			}
-			out := FormatStatus(*r.Status, r.ItemKinds, r.ItemModes, time.Now())
+			out := FormatStatus(*r.Status, r.ItemKinds, r.ItemModes, r.CFConfigured, r.CF, time.Now())
 			if r.PageURL != "" {
 				out += "Page: " + clean(r.PageURL) + "\n"
 			}
@@ -377,9 +381,6 @@ func (s *session) dispatch(args []string) error {
 		}
 		req.Env = refs
 		return s.simple(req, o, true, func(r rpc.Resp) error {
-			// execve does not dedupe and getenv takes the first match, so an
-			// inherited MYVAR would shadow the resolved secret: drop every
-			// inherited entry whose name is being set.
 			set := make(map[string]string, len(plain)+len(refs))
 			for k, v := range plain {
 				set[k] = v
@@ -391,25 +392,41 @@ func (s *session) dispatch(args []string) error {
 				}
 				set[k] = v
 			}
-			env := make([]string, 0, len(s.Environ)+len(set))
-			for _, kv := range s.Environ {
-				if name, _, _ := strings.Cut(kv, "="); name != "" {
-					if _, shadowed := set[name]; shadowed {
-						continue
-					}
-				}
-				env = append(env, kv)
-			}
-			for k, v := range set {
-				env = append(env, k+"="+v)
-			}
-			if err := s.Exec(path, pos, env); err != nil {
+			if err := s.Exec(path, pos, childEnv(s.Environ, set)); err != nil {
 				return fail("internal", "cannot exec %s: %v", pos[0], err)
 			}
 			return nil
 		})
 	}
 	return fail("unsupported", "unknown verb %q; %s", verb, usage)
+}
+
+// childEnv is environ with set added. execve does not dedupe and getenv
+// takes the first match, so an inherited entry would shadow a value being
+// set: every inherited entry whose name is in set or in drop is left out.
+func childEnv(environ []string, set map[string]string, drop ...string) []string {
+	env := make([]string, 0, len(environ)+len(set))
+	for _, kv := range environ {
+		if name, _, _ := strings.Cut(kv, "="); name != "" {
+			if _, shadowed := set[name]; shadowed || slices.Contains(drop, name) {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	for k, v := range set {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// reason is the caller's reason for a request: OPGATE_REASON, or the older
+// SESAM_REASON.
+func (s *session) reason() string {
+	if r := s.Getenv("OPGATE_REASON"); r != "" {
+		return r
+	}
+	return s.Getenv("SESAM_REASON")
 }
 
 // simple runs one request and hands a successful response to onOK.
@@ -421,10 +438,7 @@ func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Re
 		req.Wait = rpc.WaitServerMax
 	}
 	req.CwdLabel = s.Cwd
-	req.Reason = s.Getenv("OPGATE_REASON")
-	if req.Reason == "" {
-		req.Reason = s.Getenv("SESAM_REASON")
-	}
+	req.Reason = s.reason()
 
 	mf, root, err := s.openManifest(needProject)
 	if err != nil {

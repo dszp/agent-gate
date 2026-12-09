@@ -200,7 +200,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		res = failure("unsupported", "not available to remote callers")
 	}
 	switch req.Op {
-	case "read", "inject", "run", "check", "vault-pass":
+	case "read", "inject", "run", "check", "vault-pass", "cf-token", "cf-request":
 		if res.Word != "" {
 			break
 		}
@@ -211,6 +211,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		project = p.Root
 	}
 	event := audit.Event{Caller: &caller, Project: project}
+	if req.Op == "cf-token" || req.Op == "cf-request" {
+		// Logged as refused, so it stays out of decisions.jsonl (ruling F24).
+		event.Type = "cf-refused"
+	}
 	if utf8.RuneCountInString(req.Reason) <= 300 {
 		event.Reason = req.Reason
 	}
@@ -255,7 +259,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			page = b.cfg.Origins[0].Origin
 		}
 		b.mu.Unlock()
-		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}, nil
+		resp := rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}
+		// Reads the store and the clock only: no network, no b.mu.
+		resp.CFConfigured, resp.CF = b.cfStatus(caller.Remote)
+		return resp, nil
 	case "request-unlock":
 		defer b.mu.Unlock()
 		if b.remoteRevoked(entry) {
@@ -278,6 +285,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			what = req.Args[0]
 		}
 		target := grants.LockTarget(what)
+		if target.Kind == "cf" {
+			// Network calls: not under b.mu (ruling F14).
+			b.mu.Unlock()
+			return b.cfLockOp(caller), nil
+		}
 		if target == grants.Tier("open") {
 			// "open" names the caller's own window; a remote machine
 			// cannot end this host's open access by that name.
@@ -307,6 +319,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	}
 	switch req.Op {
 	case "read", "vault-pass", "run", "inject", "check":
+	case "cf-token":
+		return b.cfTokenOp(ctx, caller, entry, req, p), nil
+	case "cf-request":
+		return b.cfRequestOp(caller, entry, req, p), nil
 	case "ref-id":
 		return b.refIDOp(ctx, caller, req), nil
 	default:
@@ -739,6 +755,9 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	if row.Action != "" {
 		what = row.Action
 	}
+	if row.Kind == store.KindCFScope {
+		what = "Cloudflare deploy token scope (minter " + row.CFMinter + ")"
+	}
 	for _, f := range row.Facts {
 		what += " · " + f.Label + " " + f.Value
 	}
@@ -768,12 +787,21 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 // event; one that changed nothing costs no approval, so it goes through the
 // caller's rate-limited window and never reaches decisions.jsonl.
 func (b *broker) lock(target grants.Target, caller *audit.Caller) error {
+	if target.Kind == "cf" {
+		// Deleting Cloudflare tokens is network work, never under b.mu:
+		// clients use cfLockOp, the page its own path.
+		return fmt.Errorf("unknown lock target")
+	}
 	if target.Kind == "item" {
 		if _, ok := b.items.Items[target.Name]; !ok {
 			return fmt.Errorf("unknown lock target")
 		}
 	}
 	changed := b.grants.Lock(target)
+	if target.Kind != "item" {
+		// A tier or all lock may end daily tokens: delete them now (F15).
+		b.kickCF()
+	}
 	b.cancelOpenIfChanged()
 	discarded := 0
 	if target.Kind == "item" {

@@ -42,3 +42,21 @@ storage = "sealed"
 # [preset.deploy]
 # label = "Deploy (example SSH + vault password)"
 # items = ["ssh-example", "ansible-vault"]
+
+# Minted Cloudflare tokens. Cloudflare stays off until a minter is configured.
+# Enrol each minter's token with: opgate-admin enroll-cf-minter <name>
+# The item name "cf" is reserved.
+# [cloudflare]
+# host_label = "host-a"           # in every token name; 1 to 32 characters of a-z, 0-9 and -
+# change_default = "2h"           # per-change tokens, whole hours
+# change_max = "12h"
+# deny = ["Example Group Name"]   # adds to the built-in deny list; never removes from it
+# stored_default = "90d"          # stored mode, whole days
+# stored_max = "365d"             # at most 365d
+# stored_tags = ["opgate", "cloudflare"]
+#
+# [cloudflare.minter.main]
+# kind = "account"                # or "user"
+# label = "Cloudflare: main account"
+# account_id = "<account-id>"        # kind = "account" only; your Cloudflare account ID
+# minted_ip = "none"              # "none", "egress", or CIDRs such as ["192.0.2.0/24", "2001:db8::/32"]

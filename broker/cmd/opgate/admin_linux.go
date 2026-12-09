@@ -101,7 +101,7 @@ func adminRequest(args []string, stdin io.Reader) (daemon.AdminRequest, error) {
 		req.Args = []string{args[0], tok}
 		return req, nil
 	default:
-		count, ok := map[string]int{"status": 0, "cancel": 1, "enroll-code": 0, "enroll-token": 2, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
+		count, ok := map[string]int{"status": 0, "cancel": 1, "enroll-code": 0, "enroll-token": 2, "enroll-cf-minter": 1, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
 		if !ok || len(args) < count {
 			return req, errors.New("invalid admin operation or arguments")
 		}
@@ -121,7 +121,7 @@ func adminRequest(args []string, stdin io.Reader) (daemon.AdminRequest, error) {
 			}
 		}
 		switch op {
-		case "enroll-token", "enroll-pushover", "ssh-import":
+		case "enroll-token", "enroll-cf-minter", "enroll-pushover", "ssh-import":
 			var err error
 			req.Input, err = daemon.ReadInput(stdin, 64<<10)
 			return req, err

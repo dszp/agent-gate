@@ -42,6 +42,10 @@ type AdminRequest struct {
 	Input            []byte
 	Payload          approve.Payload
 	RequestID, Token string
+	// after, set by handleAdmin and ignored on the wire, lets an operation
+	// queue work to run once b.mu is released. The work's output is appended
+	// to a successful response; it always runs.
+	after *func() string
 }
 
 type AdminResponse struct {
@@ -167,7 +171,7 @@ func (b *broker) adminConn(c *net.UnixConn, peerUID func(*net.UnixConn) (int, er
 	_ = json.NewEncoder(c).Encode(resp)
 }
 
-func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
+func (b *broker) handleAdmin(req AdminRequest) (resp AdminResponse) {
 	if req.Op == "reload" {
 		if len(req.Args) != 0 && (len(req.Args) != 2 || !configKind(req.Args[0]) || !hash64.MatchString(req.Args[1])) {
 			return adminError(64, "reload takes an optional config kind and digest")
@@ -181,8 +185,17 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 		}
 		return AdminResponse{}
 	}
+	var after func() string
+	req.after = &after
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	defer func() {
+		b.mu.Unlock()
+		if after != nil {
+			if out := after(); resp.Code == 0 {
+				resp.Out += out
+			}
+		}
+	}()
 	if b.ctx.Err() != nil {
 		return adminError(71, "broker shutting down")
 	}
@@ -235,7 +248,7 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 			b.dropAdmin(id)
 		}
 		return AdminResponse{}
-	case "enroll-code", "enroll-token", "enroll-pushover", "ssh-import", "ssh-new":
+	case "enroll-code", "enroll-token", "enroll-cf-minter", "enroll-pushover", "ssh-import", "ssh-new":
 		target, ok := enrollmentTarget(req.Op, req.Args)
 		if !ok || len(req.Input) > adminMaxSecret {
 			return adminError(64, "invalid enrollment arguments")
@@ -256,7 +269,7 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 }
 
 func validAdminPayload(p approve.Payload) bool {
-	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce) != 0 ||
+	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce)+len(p.CF)+len(p.CFRevoke) != 0 ||
 		p.Unlock != nil || p.NewPasskey != nil || p.PRFRequested || !p.Exp.IsZero() {
 		return false
 	}
@@ -405,7 +418,7 @@ func adminDetail(p approve.Payload, id string) string {
 }
 
 func enrollmentTarget(op string, args []string) (string, bool) {
-	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
+	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-cf-minter": 1, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
 	if !ok || len(args) != count || slices.ContainsFunc(args, func(s string) bool { return !enrollmentName.MatchString(s) }) {
 		return "", false
 	}
@@ -549,6 +562,12 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 				}
 			}
 		}
+	case "enroll-cf-minter":
+		var refused *AdminResponse
+		out, refused, err = b.enrollCFMinter(req, redeem)
+		if refused != nil {
+			return *refused
+		}
 	case "ssh-import", "ssh-new":
 		out, err = b.enrollSSH(req, func() error {
 			r := redeem()
@@ -639,6 +658,7 @@ func (b *broker) enrollmentKey(req AdminRequest) error {
 		passkey = a.prfPasskey
 	}
 	b.log(audit.Event{Type: "seal", Passkey: passkey, Result: "ok", Detail: "open-for " + target})
+	b.cfSealOpened()
 	return nil
 }
 

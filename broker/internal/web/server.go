@@ -43,6 +43,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
@@ -133,6 +134,19 @@ type Deps struct {
 	AdminPayload func(id string) (approve.Payload, bool)
 	// Lock serializes locking with authorization and secret release.
 	Lock func(what grants.Target) error
+	// Cloudflare reports the live minted tokens and the minters' state for the
+	// page. It reads state only: no network call, no broker lock. Nil, or no
+	// configured minter, leaves Cloudflare off the page.
+	Cloudflare func() cfmint.Snapshot
+	// CFLock deletes one Cloudflare token record, or every one when recordID
+	// is "", and stops further mints until the next daily arm. It runs the
+	// Cloudflare calls itself and must not take the broker lock (ruling F14);
+	// a *cfmint.Error with word "not_found" names an unknown record.
+	CFLock func(recordID string) error
+	// CFLockChange ends an approved per-change request by its ID, minted or
+	// not, so it is never minted. Like CFLock it must not take the broker
+	// lock; a *cfmint.Error with word "not_found" names an unknown change.
+	CFLockChange func(changeID string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -816,6 +830,8 @@ type pendingView struct {
 	// Facts are the broker's labelled description of an action, such as a
 	// git tag to sign. Each renders on its own, apart from the reason.
 	Facts []factView `json:"facts,omitempty"`
+	// CF is a Cloudflare request's scope, group by group.
+	CF *cfPendingView `json:"cf,omitempty"`
 }
 
 type factView struct {
@@ -997,6 +1013,11 @@ type stateView struct {
 	// Activity lists at most activityMax of them.
 	ActivityCount int           `json:"activityCount"`
 	Passkeys      []passkeyView `json:"passkeys"`
+	// Cloudflare is nil, and absent from the JSON, when no minter is configured.
+	Cloudflare *CFStateView `json:"cloudflare,omitempty"`
+	// CFMissingMinters is outside Cloudflare so it shows when the config
+	// has no minter left at all.
+	CFMissingMinters []cfMissingMinterView `json:"cfMissingMinters,omitempty"`
 }
 
 // sortedPending lists sensitive requests first, newest first within each.
@@ -1062,14 +1083,18 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		}
 		fields, cut := refText(p.Project, p.Ref, display)
 		title, admin := pendingTitle(p, s.d.Items)
-		v.Pending = append(v.Pending, pendingView{
+		pv := pendingView{
 			refFields: fields, Title: title, Admin: admin,
 			ID: p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive, Facts: factViews(p.Facts),
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
 			Origin: p.Origin, Path: remotePath(fields.Project),
-		})
+		}
+		if p.Kind == store.KindCFScope || p.Kind == store.KindCFChange {
+			pv.CF = s.cfPending(p)
+		}
+		v.Pending = append(v.Pending, pv)
 	}
 
 	for _, n := range sortedKeys(s.d.Items.Items) {
@@ -1115,6 +1140,9 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			v.Activity = append(v.Activity, eventViewOf(events[i]))
 		}
 	}
+
+	v.Cloudflare = s.cfState()
+	v.CFMissingMinters = s.cfMissingMinters()
 
 	pks := s.d.Store.Passkeys()
 	v.Enroll = len(pks) == 0
@@ -1229,6 +1257,8 @@ func adminTitleOf(a approve.Payload, items *config.Items) string {
 	switch {
 	case op == "enroll-token" && len(args) == 2:
 		return "Enrol token · " + args[0] + " / " + args[1]
+	case op == "enroll-cf-minter" && len(args) == 1:
+		return "Enrol Cloudflare minter · " + args[0]
 	case op == "enroll-pushover":
 		return "Enrol Pushover token"
 	case (op == "ssh-import" || op == "ssh-new") && len(args) == 1:
@@ -1300,6 +1330,10 @@ type selection struct {
 	Revoke        []string            `json:"revoke"`
 	AddPasskey    string              `json:"addPasskey"`
 	RemovePasskey string              `json:"removePasskey"`
+	// CF approves Cloudflare rows, each with its mode and the digest the
+	// page showed. CFRevoke removes projects' approved Cloudflare scopes.
+	CF       map[string]cfSel `json:"cf"`
+	CFRevoke []string         `json:"cfRevoke"`
 }
 
 // line is one entry of the confirmation shown before the passkey prompt.
@@ -1316,6 +1350,8 @@ type line struct {
 	Facts      []factView `json:"facts,omitempty"`
 	// Origin is the label of the remote machine that asked, "" for this host.
 	Origin string `json:"origin,omitempty"`
+	// CF is the Cloudflare scope a line approves or revokes.
+	CF *CFView `json:"cf,omitempty"`
 }
 
 // adminView is a signed admin payload, field by field, every value passed
@@ -1356,7 +1392,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rate := &s.beginRate
-	if len(sel.Revoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
+	if len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
 		rate = &s.actionRate
 	}
 	if !rate.allow(s.d.Clock.Now()) {
@@ -1411,14 +1447,26 @@ type buildExtra struct {
 	pending map[string]store.Pending
 	newKey  *store.Passkey
 	oldKey  *store.Passkey
+	// cf and cfRevoke are the views of the Cloudflare rows approved, by row
+	// ID, and of the scopes revoked, by project.
+	cf       map[string]*CFView
+	cfRevoke map[string]*CFView
 }
 
 // needsSealed: unlocking tiers or items, serving a sensitive request,
 // verifying a deferred reference and an enrolment that writes sealed data
 // need the seal open, so the assertion should carry PRF output.
 func needsSealed(p approve.Payload, x buildExtra) bool {
-	if p.Unlock != nil || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
+	// A Cloudflare approval reads the sealed minter to resolve its scope.
+	if p.Unlock != nil || len(p.CF) > 0 || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
 		return true
+	}
+	// Revoking a stored-mode scope deletes its item with the vault's
+	// service account, read through the seal.
+	for _, v := range x.cfRevoke {
+		if v != nil && v.Mode == "stored" {
+			return true
+		}
 	}
 	for _, id := range append(append([]string{}, p.Pending...), p.Once...) {
 		if row := x.pending[id]; row.Sensitive || (row.Ref != "" && !row.VerifiedRef) {
@@ -1429,11 +1477,12 @@ func needsSealed(p approve.Payload, x buildExtra) bool {
 }
 
 func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
-	x := buildExtra{pending: map[string]store.Pending{}}
+	x := buildExtra{pending: map[string]store.Pending{}, cf: map[string]*CFView{}, cfRevoke: map[string]*CFView{}}
 	now := s.d.Clock.Now()
-	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil
+	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0
+	revoke := len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0
 	groups := 0
-	for _, on := range []bool{general, len(sel.Revoke) > 0, sel.AddPasskey != "", sel.RemovePasskey != ""} {
+	for _, on := range []bool{general, revoke, sel.AddPasskey != "", sel.RemovePasskey != ""} {
 		if on {
 			groups++
 		}
@@ -1446,7 +1495,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 	}
 
 	switch {
-	case len(sel.Revoke) > 0:
+	case revoke:
 		if err := uniq(sel.Revoke, "approval"); err != nil {
 			return approve.Payload{}, x, err
 		}
@@ -1461,6 +1510,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 				return approve.Payload{}, x, bad("an approval no longer exists; reload")
 			}
 			p.Approvals = append(p.Approvals, a)
+		}
+		if err := s.buildCFRevoke(sel.CFRevoke, &p, &x); err != nil {
+			return approve.Payload{}, x, err
 		}
 		return p, x, nil
 
@@ -1503,6 +1555,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		if !ok {
 			return approve.Payload{}, x, bad("a request is no longer pending; reload")
 		}
+		if pe.Kind == store.KindCFScope || pe.Kind == store.KindCFChange {
+			return approve.Payload{}, x, bad("approve a Cloudflare request with its mode or hours")
+		}
 		if pe.Admin != nil {
 			if s.d.AdminPayload == nil {
 				return approve.Payload{}, x, bad("admin request unavailable")
@@ -1511,7 +1566,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			if !ok {
 				return approve.Payload{}, x, bad("admin request is no longer pending")
 			}
-			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil {
+			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0 {
 				return approve.Payload{}, x, bad("approve an admin request on its own")
 			}
 			admin.Once = []string{id}
@@ -1548,13 +1603,16 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		p.Pending = append(p.Pending, id)
 	}
 
+	if err := s.buildCF(sel.CF, &p, &x); err != nil {
+		return approve.Payload{}, x, err
+	}
 	u, err := s.buildUnlock(sel, requested)
 	if err != nil {
 		return approve.Payload{}, x, err
 	}
 	p.Unlock = u
 	switch {
-	case len(p.Approvals) > 0:
+	case len(p.Approvals) > 0 || len(p.CF) > 0:
 		p.Action = "approve"
 	case len(p.Once) > 0:
 		p.Action = "once"
@@ -1795,6 +1853,19 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			// A one-time signature names what it signs here too, not only
 			// on the row: the owner confirms the tag, not just the item.
 			row.Facts = factViews(pe.Facts)
+		}
+	}
+	for _, d := range p.CF {
+		pe := x.pending[d.ID]
+		if row := add("Approve", true, pe.Project, "", ""); row != nil {
+			row.Origin = s.originLabel(pe.Origin)
+			row.CF = x.cf[d.ID]
+		}
+	}
+	for _, project := range p.CFRevoke {
+		if row := add("Revoke", true, project, "", ""); row != nil {
+			row.Origin = s.originLabel(config.RemoteOfProject(project))
+			row.CF = x.cfRevoke[project]
 		}
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {
@@ -2119,6 +2190,12 @@ func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ev.Item = target.Name
+	case "cf":
+		s.lockCF(w, target.Name)
+		return
+	case "cf-change":
+		s.lockCFChange(w, target.Name)
+		return
 	default:
 		apiError(w, http.StatusBadRequest, "unknown lock target")
 		return

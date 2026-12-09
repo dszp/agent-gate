@@ -100,6 +100,7 @@ Your agents need to know how to work with opgate, and they learn it from [`broke
 - to give you the request's link, or the page address, on a line of its own whenever it needs you to approve or unlock something
 - what each failure word means and what to do about it
 - when to suggest moving a settled project's secrets into the `project` vault
+- how to get Cloudflare tokens with `opgate cf`, instead of `wrangler login`
 
 The file is a Claude Code skill. For Claude Code, link it as `~/.claude/skills/opgate/SKILL.md`, so it stays current when you update the checkout. For another agent, add its contents to that agent's instructions.
 
@@ -145,6 +146,50 @@ What differs for a remote caller:
 - **Some things are not available.** `vault-pass` returns `unsupported`, "not available to remote callers". SSH groups can't be reached at all: their agent sockets are on this host, and the machine's key is `restrict`ed, so it can't forward one. `ssh` on the Mac reports that it has no agent. A remote `opgate request-unlock <group>` is allowed, and an approval unlocks the group for this host.
 
 [`broker/deploy/README.md`](../broker/deploy/README.md#10-add-a-remote-machine-optional) has the setup and the revocation steps. [Remote clients](security-model.md#remote-clients) covers the trust model.
+
+## Cloudflare tokens
+
+Owners who deploy Workers with `wrangler login` leave a long-lived OAuth login in their home directory. It carries broad OAuth scopes, and any agent running as the owner can read it. opgate replaces that login with tokens it mints for one job at a time, so an agent that deploys one Worker can't edit DNS or touch another project's Workers.
+
+opgate holds a **minter**: a Cloudflare token whose only permission is creating other tokens. It keeps the minter sealed like a service-account token and never serves it. Cloudflare refuses a token that has more permission than the token that created it, so the minter's own permissions bound everything opgate can grant. Cloudflare support stays off until you configure a minter.
+
+Agents get tokens through `opgate cf` in two ways:
+
+- **A project's deploy token.** The project declares the access it wants under a `cloudflare` key in `.agents/vault.json`: permission groups, and the Workers or zones each applies to. The first time a project asks, and whenever that entry changes, opgate queues a request. The page lists every permission group and resource by name and marks broad ones, such as all zones, all Workers, any Access or Zero Trust permission and account-level writes. You approve it with a passkey and choose the mode. From then on, `opgate cf run -- wrangler deploy` mints a token for the approved scope, as long as the daily arm is on. The token ends when the arm ends, or when you lock. If the manifest stops matching the approved scope, opgate answers `scope_changed` and queues a new request.
+- **A token for one change.** For wider work, the agent runs `opgate cf request --minter <name> --hours <n> -i scope.json`. The page shows the reason, the scope and the lifetime. You can shorten the lifetime but not widen the scope. After you approve, opgate mints the token and only callers in the requesting project can use it, with `opgate cf run --change <id>`. The lifetime defaults to 2 hours and is at most 12; the token has its own Lock button. The daily arm ending doesn't end it. If the mint fails, Status lists the change with the error and a Lock that ends it.
+
+`opgate cf draft` reads the project's `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and prints a proposed `cloudflare` entry, so the agent doesn't have to guess permission group names. It grants nothing.
+
+A built-in deny list refuses permission groups for API tokens, account membership and roles, billing and user identity, in every scope and mode. If a deny entry matches no group in Cloudflare's current list, opgate refuses to mint for that minter until you look into it. A scope that names a denied group is refused with `scope_denied` before anything is queued. opgate checks again at every mint, so a deny entry you add later stops the next mint for a scope you approved before it. A token already minted runs until it ends; lock or revoke it to stop it sooner. If the minter check at arm fails, even on a timeout, opgate mints nothing for that minter until you arm again.
+
+Every minted token is named `opgate <host-label> <project> daily <date>`, `opgate <host-label> change <request-id>` or, for stored mode, `opgate <host-label> <project> stored <date>`, so you can spot it in the Cloudflare dashboard. Every mint, expiry change, delete and serve is in the audit log, which never holds a token value.
+
+### Choose where tokens may be used
+
+Each minter's `minted_ip` setting puts a client IP filter on the tokens it mints. `"none"` (the default) sets no filter. A list of CIDRs is always applied. `"egress"` filters to this host's public address, which opgate learns from Cloudflare's trace endpoint and re-checks every 5 minutes: a daily token is replaced when the address changes, and a per-change token is deleted and answers `mint_failed`, so the agent requests a new change. Callers on a remote machine leave from another address, so `"egress"` doesn't filter their tokens; configure CIDRs for them.
+
+On a host with both IPv4 and IPv6, the address the probe sees may belong to the other family from the one the client tool uses. A `/128` filter then refuses a token that a `/32` would accept. Use CIDRs that cover both families.
+
+### Locking and restarts
+
+`opgate lock cf` and `opgate lock all` delete every daily and per-change token at Cloudflare before they return. Restarting opgate also ends them: it keeps no unlock in memory, so it deletes the leftover tokens as soon as the sealed store can open. Under `require_prf` the store opens only with a passkey, so the tokens wait for the next arm, unlock or approval, and Cloudflare's own expiry ends them first if that comes sooner. The page shows "N Cloudflare tokens awaiting cleanup" until they are gone. opgate also sweeps expired tokens every hour.
+
+opgate deletes tokens through the minter that minted them, so it refuses a config reload that removes a minter, or changes its kind or account, while an approval, an unlocked change, a token or a stored item still uses it. Revoke or lock those first.
+
+opgate still starts when `items.toml` already lacks such a minter, or gives it another kind or account, because refusing to start would block every secret. It keeps the records, mints nothing for an approval or change made for the minter's old account (`mint_failed`), and sends no delete for a token made under the old kind or account: the new one would answer "not found", which opgate would take as deleted. It logs one `cf-minter-missing` event per minter and shows the minter on the page. To clear it, restore the minter in `items.toml` and reload; a reload that moves the minter back is allowed. When no token is left, revoking what uses it also clears it. A token record that no configured minter reaches is dropped, with no delete sent, once its expiry has passed, because Cloudflare has ended the token.
+
+### Stored mode
+
+Stored mode is for a project that needs a Cloudflare token longer than a day, such as a scheduled job. You choose it per project when you approve the scope. You pick a project vault and a lifetime in whole days: 90 by default, up to `stored_max` (at most 365).
+
+opgate mints the token and writes it as an API Credential item in that vault, with the token in `credential`, the project and minter in the notes and the `stored_tags` tags. The page shows the item's ref, `op://<vault>/<item>/credential`. The project lists that ref in `secrets` and runs `opgate run`. `opgate cf run` and `opgate cf token` answer `unsupported` for a stored project. Locking doesn't delete stored tokens; that is what you trade for the longer life.
+
+- **Refresh.** While the daily arm is on and less than 20% of the token's lifetime is left, opgate mints a replacement with the minter's current `minted_ip` filter and the approved scope. It writes the replacement into the same item, then deletes the old token. Refresh needs the seal open, so a project that never sees an arm runs out at the end of the token. If the item update fails, opgate deletes the new token, keeps the old one and tries again in an hour; the page's "Last failure" shows why.
+- **Revoke.** Revoking the approval on the page deletes the token first and then the item. The audit log records `cf-scope-revoke` when you decide and again when both are gone. Moving a project to daily mode or to another vault does the same for the old token and item. A new approval into the same vault keeps the item and writes the new token into it. If the new approval shortens the lifetime, the old token is deleted at once. A stored mint that fails or stops, at approval or after a restart, is retried by the next armed pass while the seal is open; until it lands the page says the token is not written yet.
+- **Items not yet deleted.** If an item delete fails, the page lists "1Password item <ref> is not deleted yet" under the approved scopes. opgate retries whenever the seal is open, at most hourly after a failure. You can also delete the item in 1Password; the entry clears at the next retry.
+- **Unclear writes.** When `op` times out, opgate can't tell whether it wrote the item, so it keeps the new token and records it. Each hour that `op` keeps timing out leaves one more live stored token, all recorded, and the first successful write retires every one. An unclear item create can leave a duplicate item that holds a dead token; delete it by hand. A crash can leave a stored-named token at Cloudflare until it expires.
+
+The audit log records a failed stored mint as `cf-mint failed` with a fixed detail. 1Password errors appear only as a class, such as `op timed out` or `item not found`, never as `op`'s output.
 
 ## One request, start to finish
 
@@ -283,5 +328,6 @@ You set opgate up once per host, as root, from a login that does not come from y
 9. Set up projects: the agent writes each project's `.agents/vault.json` manifest, and you approve its refs once.
 10. Give your agents the opgate skill, [`broker/skill/opgate.md`](../broker/skill/opgate.md), as described in [The agent skill](#the-agent-skill).
 11. Optionally, [add a remote machine](#remote-machines).
+12. Optionally, [add Cloudflare minters](../broker/deploy/README.md#11-add-cloudflare-minters-optional) (see [Cloudflare tokens](#cloudflare-tokens)), so agents deploy with minted tokens instead of `wrangler login`.
 
 Before you point opgate at an agent you don't fully trust, read [`docs/security-model.md`](security-model.md). It covers what opgate protects, what it needs from the host, and what it can't stop.

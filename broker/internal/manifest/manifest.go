@@ -16,9 +16,12 @@ const (
 )
 
 // Project is a loaded manifest. Root is the label supplied by the client.
+// Cloudflare is the manifest's "cloudflare" entry as written, nil when absent;
+// the broker parses it (cfscope), so this package never interprets it.
 type Project struct {
-	Root string
-	Refs []Ref
+	Root       string
+	Refs       []Ref
+	Cloudflare json.RawMessage
 }
 
 // LoadFD validates and parses a manifest from a descriptor passed by the
@@ -53,15 +56,24 @@ func LoadFD(f *os.File, rootLabel string, callerUID int) (Project, error) {
 	if err := json.Unmarshal(data, &top); err != nil {
 		return Project{}, unsupported("manifest is not valid JSON: %v", err)
 	}
-	raw, ok := top["secrets"]
-	if !ok {
-		return Project{}, unsupported(`manifest has no "secrets" array`)
+	raw, hasSecrets := top["secrets"]
+	cf, hasCF := top["cloudflare"]
+	if hasCF && string(cf) == "null" {
+		hasCF = false
+	}
+	if !hasSecrets && !hasCF {
+		return Project{}, unsupported(`manifest has neither a "secrets" array nor a "cloudflare" entry`)
 	}
 	var entries []string
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return Project{}, unsupported(`manifest "secrets" must be an array of strings`)
+	if hasSecrets {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return Project{}, unsupported(`manifest "secrets" must be an array of strings`)
+		}
 	}
 	p := Project{Root: rootLabel, Refs: make([]Ref, 0, len(entries))}
+	if hasCF {
+		p.Cloudflare = append(json.RawMessage(nil), cf...)
+	}
 	for _, e := range entries {
 		r, err := ParseRef(e)
 		if err != nil {

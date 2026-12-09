@@ -73,6 +73,13 @@ func TestRemoteProjectKey(t *testing.T) {
 func remoteFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := newFixture(t)
+	mapRemote(t, f)
+	return f
+}
+
+// mapRemote maps the test process's own UID to remote "mac-dev" in f.
+func mapRemote(t *testing.T, f *fixture) {
+	t.Helper()
 	oldUID, oldLookup := daemonUID, lookupUser
 	t.Cleanup(func() { daemonUID, lookupUser = oldUID, oldLookup })
 	daemonUID = func() int { return os.Getuid() + 1 }
@@ -87,7 +94,6 @@ func remoteFixture(t *testing.T) *fixture {
 	if err := f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	return f
 }
 
 func TestRemoteCallerNamespacesProject(t *testing.T) {

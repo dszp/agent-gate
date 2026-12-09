@@ -51,6 +51,32 @@ function facts(list) {
   return el('dl', { class: 'facts' }, ...list.flatMap((f) => [field('dt', null, f.label), field('dd', 'fact', f.value)]));
 }
 
+const CF_MODES = { daily: 'Daily', stored: 'Stored' };
+
+// cfScope renders a Cloudflare scope: the minter and account, then one entry
+// per permission group with every resource it covers and its broad marks.
+function cfScope(v) {
+  if (!v) return null;
+  const minter = v.minterLabel ? `${v.minterLabel} (${v.minter})` : v.minter;
+  return el('div', { class: 'cf' },
+    el('div', {}, 'Minter ', field('code', 'minter', minter), v.account ? ' · Account ' : null, field('code', 'account', v.account)),
+    v.mode && el('div', {}, 'Mode ', field('span', 'mode', CF_MODES[v.mode] || v.mode)),
+    v.vault && el('div', {}, 'Vault ', field('span', 'vault', v.vault)),
+    v.lifetime && el('div', {}, 'Lifetime ', field('span', 'lifetime', v.lifetime)),
+    cfLines(v));
+}
+
+// cfLines is the list of permission groups: each with every resource it
+// covers, broad marks as badges, and a group the minter does not report
+// flagged. The same rendering serves pending rows and approved scopes.
+function cfLines(v) {
+  return el('ul', { class: 'cf-lines' }, ...(v.lines || []).map((l) => el('li', { class: l.broad && l.broad.length ? 'broad' : '' },
+    ...(l.broad || []).map((b) => el('span', { class: 'badge' }, b)),
+    field('span', 'title', l.group),
+    l.unresolved && el('span', { class: 'bad' }, ' Not reported by the minter'),
+    el('div', { class: 'meta' }, (l.resources || []).join(' · ')))));
+}
+
 async function api(path, body, signal) {
   const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin', signal });
@@ -118,6 +144,10 @@ const sel = {
   open: {},    // origin ('' = this host, else remote name) -> { on, dur, sets }
   items: {},   // name -> { on, dur }
   presets: {}, // name -> { on, dur }
+  cfMode: {},  // Cloudflare pending ID -> chosen mode
+  cfHours: {}, // Cloudflare change request ID -> chosen hours
+  cfVault: {}, // Cloudflare pending ID -> chosen vault ID, stored mode
+  cfDays: {},  // Cloudflare pending ID -> chosen lifetime in days, stored mode
 };
 
 // --- origins: a tab per machine ---
@@ -136,7 +166,9 @@ const rowsOf = (name) => (S ? S.pending.filter((p) => tabOf(p) === name) : []);
 const originLine = (p) => (configured(p.origin) ? `from ${originLabel(p.origin)} (remote)` : `from ${p.origin} (remote, not configured)`);
 // The bar acts on what the active tab shows and nothing else: ticks on other
 // tabs are kept but inert until their tab is active.
-const activeRows = () => rowsOf(activeOrigin).filter((p) => !p.truncated);
+// A row that cannot be approved as shown is never part of the selection.
+const canApprove = (p) => !p.truncated && !(p.cf && p.cf.problem);
+const activeRows = () => rowsOf(activeOrigin).filter(canApprove);
 const activeTicked = () => activeRows().filter((p) => sel.approve.has(p.id));
 function otherTicks() {
   const own = new Set(activeRows().map((p) => p.id));
@@ -158,7 +190,7 @@ function chooseOrigin(name) {
   render();
 }
 
-const approvable = () => (S ? S.pending.filter((p) => !p.truncated) : []);
+const approvable = () => (S ? S.pending.filter(canApprove) : []);
 
 // autoTick is what the page ticks by itself: the newest admin request while
 // any is pending, otherwise every request.
@@ -227,6 +259,7 @@ function render() {
   renderPending();
   renderUnlock();
   renderApproved();
+  renderCloudflare();
   renderActivity();
   renderPasskeys();
   selectionChanged();
@@ -284,7 +317,11 @@ function renderStatus() {
       rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), 'item', it.name]);
     }
   }
-  if (!rows.length) {
+  const cf = S.cloudflare;
+  const cfTokens = cf ? cf.tokens.filter((t) => tabOf(t) === activeOrigin) : [];
+  const cfChanges = cf ? (cf.changes || []).filter((c) => tabOf(c) === activeOrigin) : [];
+  const cfWaiting = cf && !activeOrigin ? cf.awaitingCleanup : 0;
+  if (!rows.length && !cfTokens.length && !cfChanges.length && !cfWaiting) {
     b.append(el('p', { class: 'empty' }, activeOrigin ? 'Open access is locked.' : 'Everything is locked.'));
     return;
   }
@@ -293,7 +330,40 @@ function renderStatus() {
       el('div', {}, el('div', { class: 'title' }, name), el('div', { class: 'meta' }, text)),
       el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
   }
+  if (cfTokens.length || cfChanges.length || cfWaiting) b.append(cfStatus(cfTokens, cfChanges, cfWaiting));
   if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
+}
+
+const CF_DAILY_LOCKED = 'Locked. Cloudflare minting resumes at the next daily arm.';
+const CF_CHANGE_LOCKED = 'Locked. The change token is deleted and is not minted again.';
+const CF_UNMINTED_LOCKED = 'Locked. The change is not minted.';
+
+// cfStatus is the Cloudflare group of Status: one row per live token with its
+// own Lock, one per approved change with no token yet (locked by its ID), and
+// the count of tokens opgate could not yet delete.
+function cfStatus(tokens, changes, waiting) {
+  const g = el('div', {}, el('h3', {}, 'Cloudflare'));
+  for (const t of tokens) {
+    const change = t.kind === 'change';
+    g.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, `${change ? 'Change ' : ''}${t.title} · ${t.minterLabel || t.minter} · ${until(t.expires)}`),
+        // Same marker a pending row gets: it shows here only because its remote is gone.
+        t.origin && !configured(t.origin) && el('div', { class: 'meta' }, `from ${t.origin} (remote, not configured)`)),
+      el('button', { type: 'button', onclick: () => lock('cf', t.id, change ? CF_CHANGE_LOCKED : CF_DAILY_LOCKED) }, 'Lock')));
+  }
+  for (const c of changes) {
+    g.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, `Change ${c.id} · ${c.minterLabel || c.minter} · ${until(c.until)}`),
+        el('div', { class: c.error ? 'bad' : 'meta' }, c.error ? `Not minted: ${c.error}` : 'Not minted yet.'),
+        c.origin && !configured(c.origin) && el('div', { class: 'meta' }, `from ${c.origin} (remote, not configured)`)),
+      el('button', { type: 'button', onclick: () => lock('cf-change', c.id, CF_UNMINTED_LOCKED) }, 'Lock')));
+  }
+  // A locked daily token is minted again after the next arm; a locked
+  // change token never is (ruling F16).
+  if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'A locked project token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
+  if (tokens.some((t) => t.kind === 'change')) g.append(el('p', { class: 'hint' }, 'A locked change token is deleted at Cloudflare and is not minted again.'));
+  if (waiting) g.append(el('p', { class: 'hint' }, `${waiting} Cloudflare ${waiting === 1 ? 'token' : 'tokens'} awaiting cleanup`));
+  return g;
 }
 
 const rowName = (p) => (p.title || p.path || p.project || 'an unnamed request') + (p.origin ? ` (${originLabel(p.origin)})` : '');
@@ -305,7 +375,7 @@ function renderPending() {
     b.append(el('p', { class: 'empty' }, 'No pending requests.'));
     return;
   }
-  const ids = mine.filter((p) => !p.truncated).map((p) => p.id);
+  const ids = mine.filter(canApprove).map((p) => p.id);
   const controls = el('div', { class: 'row' });
   if (ids.some((id) => sel.approve.has(id))) {
     controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) tick(id, false); render(); } }, 'Untick all'));
@@ -333,15 +403,16 @@ function renderPending() {
   if (controls.childElementCount) b.append(controls);
   for (const p of mine) {
     const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
-    box.disabled = !!p.truncated;
+    box.disabled = !!p.truncated || !!(p.cf && p.cf.problem);
     box.checked = sel.approve.has(p.id);
     box.addEventListener('change', () => { tick(p.id, box.checked); renderPending(); selectionChanged(); });
     const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}`
-      : p.kind === 'unlock' ? 'Unlock request' : 'Ref access';
+      : p.kind === 'unlock' ? 'Unlock request' : p.cf ? (p.cf.change ? 'Cloudflare change token' : 'Cloudflare token scope') : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
     if (p.kind === 'unlock') meta.push('unlocks for the default time unless you pick one under Unlock');
     if (p.unverified) meta.push('not yet verified');
     if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
+    if (p.cf && p.cf.problem) meta.push('Cannot approve: ' + p.cf.problem);
     if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);
     if (p.waiting > 0) meta.push(p.waiting === 1 ? 'an agent is waiting' : `${p.waiting} agents waiting`);
     b.append(el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
@@ -352,9 +423,58 @@ function renderPending() {
           field('div', 'display', p.display),
           field('code', 'ref', p.ref),
           facts(p.facts),
+          cfScope(p.cf),
           p.admin ? null : el('div', { class: 'reason' }, p.reason || '(no reason given)'),
-          el('div', { class: 'meta' }, meta.join(' · '))))));
+          el('div', { class: 'meta' }, meta.join(' · ')))),
+      p.cf && (p.cf.change ? cfHoursRow(p) : cfModeRow(p))));
   }
+}
+
+// cfHours is the lifetime chosen for a change row: the owner's pick, or the
+// lifetime asked for.
+function cfHours(p) {
+  const chips = p.cf.hours || [];
+  const d = chips.find((c) => c.default) || chips[chips.length - 1];
+  return sel.cfHours[p.id] || (d ? d.hours : 0);
+}
+
+// cfHoursRow is the lifetime choice for a change row: whole hours up to the
+// lifetime asked. The owner can shorten a request, never lengthen it.
+function cfHoursRow(p) {
+  const cur = cfHours(p);
+  return el('div', { class: 'chips', role: 'group', 'aria-label': 'Token lifetime' },
+    ...(p.cf.hours || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.hours === cur),
+      onclick: () => { sel.cfHours[p.id] = c.hours; renderPending(); selectionChanged(); } }, c.label)));
+}
+
+// cfModeRow is the mode choice for a Cloudflare row. Stored mode adds the
+// vault the token is written to and its lifetime in days.
+function cfModeRow(p) {
+  const cur = cfModeOf(p);
+  const pick = (key, v) => () => { sel[key][p.id] = v; renderPending(); selectionChanged(); };
+  const row = el('div', {}, el('div', { class: 'chips', role: 'group', 'aria-label': 'Token mode' },
+    ...p.cf.modes.map((m) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(m === cur),
+      onclick: pick('cfMode', m) }, CF_MODES[m] || m))));
+  if (cur !== 'stored') return row;
+  const vault = cfVaultOf(p), days = cfDaysOf(p);
+  row.append(
+    el('div', { class: 'chips', role: 'group', 'aria-label': 'Vault for the stored token' },
+      ...(p.cf.projectVaults || []).map((v) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(v.id === vault),
+        onclick: pick('cfVault', v.id) }, v.label))),
+    el('div', { class: 'chips', role: 'group', 'aria-label': 'Stored token lifetime' },
+      ...(p.cf.days || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.days === days),
+        onclick: pick('cfDays', c.days) }, c.label))),
+    el('p', { class: 'hint' }, 'opgate writes the token to an item in this vault; locking does not delete it.'));
+  return row;
+}
+
+// The owner's stored-mode choices for row p, or the defaults the page shows.
+const cfModeOf = (p) => sel.cfMode[p.id] || p.cf.modes[0];
+const cfVaultOf = (p) => sel.cfVault[p.id] || (p.cf.projectVaults && p.cf.projectVaults[0] ? p.cf.projectVaults[0].id : '');
+function cfDaysOf(p) {
+  const chips = p.cf.days || [];
+  const d = chips.find((c) => c.default) || chips[0];
+  return sel.cfDays[p.id] || (d ? d.days : 0);
 }
 
 function unlockRow(title, sub, state, chips, extra) {
@@ -439,6 +559,62 @@ function renderApproved() {
   }
 }
 
+// renderCloudflare fills the approved-scope and minter sections; both stay
+// hidden when no minter is configured. The minter section also shows a
+// minter that records still need but the config no longer gives, even with
+// no minter configured at all (the [cloudflare] section removed).
+function renderCloudflare() {
+  const cf = S.cloudflare;
+  const missing = S.cfMissingMinters || [];
+  $('cf-scopes').hidden = !cf;
+  $('cf-minters').hidden = !cf && !missing.length;
+  const mb = section('cf-minters');
+  for (const m of missing) {
+    // The records are kept: a missing minter's deletes wait for it, and a
+    // changed one's are not sent (they would answer not found). A token
+    // record goes only through the minter or at its expiry, so revoking is
+    // offered only when no token is left.
+    const fix = m.tokens ? 'restore it there and reload.' : 'restore it there and reload, or revoke what uses it.';
+    const text = m.problem === 'missing'
+      ? `Minter ${m.minter} is missing from items.toml: ${fix}`
+      : `Minter ${m.minter} has another kind or account_id in items.toml than what uses it was made with: ${fix}`;
+    mb.append(el('div', { class: 'card' }, el('div', { class: 'bad' }, text), el('div', { class: 'meta' }, `Used by ${m.uses}`)));
+  }
+  if (!cf) return;
+  const sb = section('cf-scopes');
+  if (!cf.scopes.length) sb.append(el('p', { class: 'empty' }, 'No Cloudflare scopes are approved.'));
+  for (const sc of cf.scopes) {
+    const where = sc.origin ? `${originLabel(sc.origin)}${configured(sc.origin) ? '' : ' (remote, not configured)'}: ${sc.title}` : sc.title;
+    const day = (iso) => new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+    sb.append(el('div', { class: 'card' },
+      el('div', { class: 'spread' },
+        el('div', { class: 'title' }, `${where} · ${sc.minterLabel || sc.minter} · ${CF_MODES[sc.mode] || sc.mode}`),
+        // sc.project is the key the server revokes by; it is never shown.
+        el('button', { type: 'button', class: 'danger', onclick: () => runAction({ cfRevoke: [sc.project] }, 'Revoked.') }, 'Revoke')),
+      sc.mode === 'stored' && el('div', { class: 'meta' }, [sc.vault && `Vault ${sc.vault}`, sc.lifetime, sc.expires && `ends ${day(sc.expires)}`].filter(Boolean).join(' · ')),
+      sc.item && el('div', {}, 'Ref ', field('code', 'ref', sc.item)),
+      sc.item && el('p', { class: 'hint' }, "List this ref in the project's secrets to use the token."),
+      // A first mint that stopped (a restart) is retried by the next armed pass.
+      sc.mode === 'stored' && !sc.item && el('p', { class: 'hint' }, 'The token is not written to the vault yet.'),
+      sc.storedError && el('div', { class: 'bad' }, `Last failure: ${sc.storedError}`),
+      sc.filterMismatch && el('p', { class: 'hint' }, "The minter's IP filter changed since this token was minted."),
+      el('div', { class: 'cf' }, cfLines(sc))));
+  }
+  for (const it of cf.itemsLeft || []) {
+    sb.append(el('div', { class: 'card' },
+      // A pass retries the delete while the seal is open (after the token's own delete).
+      el('div', { class: 'bad' }, '1Password item ', field('code', 'ref', it.ref), ' is not deleted yet. opgate retries while the seal is open, or you can delete it by hand.'),
+      el('div', { class: 'meta' }, [it.title, it.error].filter(Boolean).join(' · '))));
+  }
+  for (const m of cf.minters) {
+    const failed = m.status === 'failed' || !!m.lastError; // an unverified minter is not a failure
+    const day = (iso) => new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+    mb.append(el('div', { class: 'card' },
+      el('div', { class: failed ? 'bad' : '' }, [m.label || m.name, m.kind, m.status, m.expires && `expires ${day(m.expires)}`].filter(Boolean).join(' · ')),
+      m.lastError && el('div', { class: 'meta' }, `Last failure: ${m.lastError}`)));
+  }
+}
+
 function eventItem(e) {
   const parts = [e.type, e.result || e.word, e.project, e.account, e.ref || e.item || e.tier, e.duration, e.reason, e.detail].filter(Boolean);
   return el('li', {}, el('span', { class: 'meta' }, when(e.time) + '  '), parts.join(' · '));
@@ -483,8 +659,18 @@ function renderPasskeys() {
 // --- selection to request ---
 function selection() {
   const out = {};
-  const ids = activeTicked().map((p) => p.id);
+  // A Cloudflare row is approved with the digest shown here: a scope with
+  // its mode, a change with its hours.
+  const ticked = activeTicked();
+  const ids = ticked.filter((p) => !p.cf).map((p) => p.id);
   if (ids.length) out.approve = ids.sort();
+  const cf = {};
+  for (const p of ticked.filter((p) => p.cf)) {
+    if (p.cf.change) cf[p.id] = { hours: cfHours(p), digest: p.cf.digest };
+    else if (cfModeOf(p) === 'stored') cf[p.id] = { mode: 'stored', vault: cfVaultOf(p), days: cfDaysOf(p), digest: p.cf.digest };
+    else cf[p.id] = { mode: cfModeOf(p), digest: p.cf.digest };
+  }
+  if (Object.keys(cf).length) out.cf = cf;
   const o = sel.open[activeOrigin];
   if (activeOrigin) {
     // A remote tab holds only that machine's open window.
@@ -612,7 +798,7 @@ function noteShown(lines, isAction) {
   if (isAction) return false;
   // Displayed fields only: a re-request bumping count or time must not hold
   // Approve off indefinitely.
-  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts]);
+  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts, p.cf]);
   const rows = new Map(activeTicked().map((p) => [p.id, rowKey(p)]));
   const keys = lines.map(lineKey);
   const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
@@ -753,6 +939,7 @@ function renderSummary(list, summary, isNew = () => false) {
       l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
       l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
       l.admin && adminFields(l.admin),
+      cfScope(l.cf),
     ));
   }
 }
@@ -902,10 +1089,10 @@ async function deny(rows) {
 }
 const DENY_BATCH = 50;
 
-async function lock(kind, what = '') {
+async function lock(kind, what = '', done = '') {
   try {
     await api('/api/lock', { kind, what });
-    notice('ok', kind === 'all' ? 'Everything locked.' : 'Locked.');
+    notice('ok', done || (kind === 'all' ? 'Everything locked.' : 'Locked.'));
   } catch (e) { notice('bad', e.message); }
   refresh();
 }

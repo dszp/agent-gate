@@ -95,3 +95,9 @@ button:disabled { opacity: .45; cursor: default; }
 .tab.has-pending::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%;
   background: var(--warn-line); margin-right: .4rem; vertical-align: .1rem; }
 .origin { color: var(--muted); }
+
+/* A Cloudflare scope: one entry per permission group; broad grants are marked. */
+.cf { margin: .35rem 0; font-size: .9rem; }
+.cf-lines { margin: .25rem 0; padding-left: 1.1rem; }
+.cf-lines li { margin: .2rem 0; }
+.cf-lines li.broad .title { color: var(--warn-text); }

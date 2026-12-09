@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
 // FormatStatus renders a status answer as plain lines in local time, one
@@ -16,7 +17,7 @@ import (
 // get their own line; an item of unknown kind is listed under Items. modes
 // maps every configured item to its mode: locked window and budget items
 // are listed as requestable, per-use items on a line of their own.
-func FormatStatus(st grants.Status, kinds, modes map[string]string, now time.Time) string {
+func FormatStatus(st grants.Status, kinds, modes map[string]string, cfOn bool, cf []rpc.CFStatus, now time.Time) string {
 	at := func(t time.Time) string {
 		t, now := t.Local(), now.Local()
 		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
@@ -81,6 +82,25 @@ func FormatStatus(st grants.Status, kinds, modes map[string]string, now time.Tim
 	}
 	if len(perUse) > 0 {
 		fmt.Fprintf(&b, "Per-use, queued for approval on each use: %s\n", strings.Join(perUse, ", "))
+	}
+	if cfOn {
+		// Same place in the output as the other unlock kinds, after the
+		// per-use list; with no minter configured there is no line at all.
+		switch len(cf) {
+		case 0:
+			b.WriteString("Cloudflare: off\n")
+		case 1:
+			b.WriteString("Cloudflare: 1 token\n")
+		default:
+			fmt.Fprintf(&b, "Cloudflare: %d tokens\n", len(cf))
+		}
+		for _, t := range cf {
+			name := t.Project
+			if t.Kind == "change" {
+				name = t.Change
+			}
+			fmt.Fprintf(&b, "  %s %s\n", clean(name), at(t.Expires))
+		}
 	}
 	return b.String()
 }

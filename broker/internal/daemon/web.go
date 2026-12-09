@@ -40,8 +40,9 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 			Config: cfg, Items: items, Store: b.store, Grants: b.grants, Audit: b.audit,
 			Challenges: approve.NewChallenges(clock{}), Verifier: v, PRFSalt: b.salt, Clock: clock{}, WhoIs: b.whoIs,
 			Apply: b.apply, Deny: b.deny, AddPasskey: b.addPasskey, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
-			Events: b.events,
-			Lock:   func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what, nil) },
+			Events:     b.events,
+			Cloudflare: b.cf.Snapshot, CFLock: b.cfPageLock, CFLockChange: b.cfPageLockChange,
+			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what, nil) },
 		})
 	}
 	if len(pages) == 0 {
@@ -177,15 +178,21 @@ type applyPlan struct {
 	requirePRF bool
 	// committed is set once commitApply starts recording decisions.
 	committed bool
+	// cf holds the Cloudflare decisions prepareCF checked and resolved.
+	cf []cfApproved
 }
 
 type rowIdentity struct {
 	ID, Kind, Project, Ref, Action, Account, Digest, Origin string
 	Sensitive                                               bool
+	// CFMinter pins a Cloudflare row's minter; its scope is pinned by
+	// Digest (ruling F7).
+	CFMinter string
 }
 
 func pendingIdentity(p store.Pending) rowIdentity {
-	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive}
+	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive,
+		CFMinter: p.CFMinter}
 }
 
 // apply holds b.mu for the whole decision (Ruling AS): lookups, routing,
@@ -282,13 +289,31 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	b.expireAdmin()
 	switch p.Action {
 	case "revoke":
+		// Cloudflare revokes are checked here and applied in commitCF
+		// (ruling F8), so a stale one refuses before anything changes.
+		if err := b.checkCFRevoke(p.CFRevoke); err != nil {
+			return nil, err
+		}
 		if err := b.store.RevokeApprovals(p.Approvals); err != nil {
 			return nil, err
 		}
 		for _, a := range p.Approvals {
 			b.log(audit.Event{Type: "revoke", Passkey: pk.ID, Project: a.Project, Ref: a.Ref, Account: a.Account, Result: "ok"})
 		}
-		return nil, nil
+		if len(p.CFRevoke) == 0 {
+			return nil, nil
+		}
+		plan := &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, outcomes: map[string]refOutcome{}}
+		if b.revokesStored(p.CFRevoke) && !b.seal.Unlocked() {
+			// Deleting a stored token's item needs its vault's service
+			// account, and its token the minter. The revoke stands without
+			// them: the token is marked at once, and an item that cannot
+			// be deleted is shown for the owner to delete by hand.
+			if _, err := b.unlockVerified(pk, prf, platform); err != nil {
+				b.log(audit.Event{Type: "seal", Result: "failed", Passkey: pk.ID, Detail: "open-for stored Cloudflare revoke: " + err.Error()})
+			}
+		}
+		return plan, nil
 	case "admin":
 		if id, ok := strings.CutPrefix(p.Admin, "remove-passkey "); ok {
 			return nil, b.removePasskey(pk, id)
@@ -308,10 +333,19 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		plan.rows[row.ID] = row
 	}
 	unverified := false
+	decided := map[string]bool{}
+	for _, d := range p.CF {
+		decided[d.ID] = true
+	}
 	for _, id := range plan.ids {
 		row := plan.rows[id]
 		if row.ID == "" || b.admin[id] != nil {
 			return nil, errors.New("a request is no longer pending")
+		}
+		// A Cloudflare row is approved only through its decision, which
+		// carries the digest the owner saw.
+		if (row.Kind == store.KindCFScope || row.Kind == store.KindCFChange) != decided[id] {
+			return nil, errCFChanged
 		}
 		if row.Ref != "" && row.VerifiedRef {
 			ref, err := manifest.ParseRef(row.Ref)
@@ -327,7 +361,8 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	}
 	// Verifying a deferred row needs its token, so the assertion loads the
 	// key when the seal is closed. lockIdle re-seals afterwards.
-	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked())
+	// A Cloudflare decision reads the sealed minter.
+	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked()) || len(p.CF) > 0
 	for _, id := range p.Once {
 		row := plan.rows[id]
 		if row.Account != "" && p.OnceTargets[id] != (store.Approval{Project: row.Project, Ref: row.Ref, Account: row.Account}) {
@@ -381,6 +416,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0 || len(p.Unlock.RemoteOpen) > 0) && len(b.names.SensitiveUnknown) > 0 {
 			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds. To re-enrol the sensitive token, run opgate-admin enroll-token; its approval opens the seal for the enrolment", strings.Join(b.names.SensitiveUnknown, ", "))
 		}
+	}
+	if err := b.prepareCF(ctx, plan); err != nil {
+		return nil, err
 	}
 	b.planLookups(plan)
 	return plan, nil
@@ -499,6 +537,10 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	if b.ctx.Err() != nil {
 		return errors.New("broker shutting down")
 	}
+	if plan.p.Action == "revoke" {
+		plan.committed = true
+		return b.commitCF(plan)
+	}
 	if plan.requirePRF {
 		// Ruling AR: the transition is resumable; a failure here leaves the
 		// marker for startup or reload to complete.
@@ -508,6 +550,11 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		b.log(audit.Event{Type: "require-prf", Passkey: pk.ID, Result: "ok", Detail: "switched to PRF-only on approval"})
 	}
 	plan.committed = true
+	if plan.needKey && b.seal.Unlocked() {
+		// The seal is open: a chance to clean up what an earlier run left
+		// at Cloudflare (deferred under require_prf until now).
+		b.cfSealOpened()
+	}
 	var verified, absent, unchecked, noncanonical []string
 	for _, id := range plan.ids {
 		row := plan.rows[id]
@@ -532,10 +579,16 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		return err
 	}
 	failed := len(absent)+len(unchecked)+len(noncanonical) > 0
+	// cfErr is a Cloudflare record that could not be written after the rows
+	// were resolved. The rest of the commit still runs (unlock, ref
+	// approvals, waiters), so only the Cloudflare decisions fail.
+	var cfErr error
 	if !failed {
 		if err := b.store.ResolvePending(plan.ids, p.Approvals, 0); err != nil {
 			return err
 		}
+		// Before the waiters are answered, so a woken agent finds the scope.
+		cfErr = b.commitCF(plan)
 	}
 	if p.Unlock != nil {
 		if err := b.grants.Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
@@ -548,6 +601,9 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			answered = append(answered, "arm")
 		}
 		b.clearUnlockRequests(answered, pk.ID)
+		if p.Unlock.Arm > 0 {
+			b.cfVerifyAtArm()
+		}
 	}
 	if failed {
 		if p.Unlock != nil {
@@ -556,7 +612,19 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		}
 		return &web.RefVerificationError{IDs: absent, Unchecked: unchecked, NonCanonical: noncanonical, Unlocked: p.Unlock != nil}
 	}
+	cfFailed := map[string]bool{}
+	if cfErr != nil {
+		for _, d := range p.CF {
+			cfFailed[d.ID] = true
+			b.log(audit.Event{Type: "cf-scope-approve", Result: "failed", Passkey: pk.ID, Project: d.Project,
+				Detail: d.ID + ": the approval could not be recorded", CF: &audit.CF{Minter: d.Minter, Mode: d.Mode}})
+		}
+	}
 	for _, id := range p.Pending {
+		if cfFailed[id] {
+			b.answer(id, "internal", false)
+			continue
+		}
 		b.answer(id, "", false)
 	}
 	for _, id := range p.Once {
@@ -577,7 +645,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		b.scheduleDisplay(true)
 	}
 	b.wake()
-	return nil
+	return cfErr
 }
 
 // checkRemoteOpen refuses an open window for a machine the current config

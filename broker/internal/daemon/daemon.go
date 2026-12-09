@@ -20,10 +20,13 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/cfapi"
+	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
@@ -75,6 +78,11 @@ type broker struct {
 	grants             *grants.State
 	audit              *audit.Log
 	writeAudit         func(audit.Event) error
+	// bg tracks the goroutines the broker starts for Cloudflare work
+	// (verify at arm, change and stored mints, item deletes, cleanup). Run
+	// waits for it, outside b.mu, before the audit log closes; each one
+	// runs under b.ctx, so it ends soon after cancel.
+	bg                 sync.WaitGroup
 	salt               []byte
 	stateDir           string
 	pinOpBin           bool
@@ -112,6 +120,14 @@ type broker struct {
 	refusals map[int]*refusalWindow
 	// discoveryPending explains routing a token enrolment could not finish.
 	discoveryPending string
+	// cf manages Cloudflare minting tokens. cfAPI is the client it calls,
+	// read at call time so a test can replace it. cfCfg is the [cloudflare]
+	// section, republished on every reload so goroutines read it without b.mu.
+	cf    *cfmint.Manager
+	cfAPI cfapi.Client
+	cfCfg atomic.Pointer[config.Cloudflare]
+	// cfKick wakes cfWorker for a pass.
+	cfKick chan struct{}
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -195,6 +211,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		return nil, err
 	}
 	b.pusher = b.newPusher(cfg)
+	b.initCF(items)
 	go b.displayWorker()
 	return b, nil
 }
@@ -208,6 +225,7 @@ func validateOpBin(path string) error {
 }
 
 func (b *broker) wake() {
+	b.kickCF()
 	b.events.Notify()
 	select {
 	case b.changed <- struct{}{}:
@@ -231,6 +249,10 @@ func (b *broker) maintenance() {
 	for {
 		b.mu.Lock()
 		for _, target := range b.grants.Sweep() {
+			if target == grants.Tier("arm") {
+				// The arm's daily tokens go now, not at the hourly pass.
+				b.kickCF()
+			}
 			e := audit.Event{Type: "grant-expire", Result: "expired"}
 			if target.Kind == "tier" {
 				e.Tier = target.Name
@@ -442,12 +464,17 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	defer restoreLog()
 	b.log(audit.Event{Type: "startup", Result: "ok"})
 	defer b.log(audit.Event{Type: "shutdown", Result: "ok"})
+	// Before the worker and the listeners: the backfill gives legacy token
+	// records their minter's kind and account before anything can delete
+	// one, and the check flags what the config no longer reaches.
+	b.cfFlagMinters()
 	var wg sync.WaitGroup
 	results := make(chan error, 3)
 	start := func(fn func() error) {
 		wg.Go(func() { results <- fn() })
 	}
 	wg.Go(b.maintenance)
+	wg.Go(b.cfWorker)
 	start(func() error {
 		return rpc.Serve(ctx, client, b, rpc.Limits{WaitMax: maxRPCWait, MaxConns: 64, MaxPerUID: 16})
 	})
@@ -456,6 +483,8 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	}
 	httpServer := &http.Server{Handler: http.HandlerFunc(b.servePage), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second}
 	start(func() error { return httpServer.Serve(pageListener) })
+	// The listeners are up: deal with what the last run left at Cloudflare.
+	b.cfStartupCleanup()
 	defer func() {
 		cancel()
 		if admin != nil {
@@ -463,15 +492,31 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		}
 		b.events.Close()
 		httpServer.Close()
+		// Outside b.mu: a background goroutine may need it to finish.
+		b.bg.Wait()
 		b.webMu.Lock()
 		defer b.webMu.Unlock()
 		b.mu.Lock()
 		b.grants.Lock(grants.All())
 		b.cancelOpenIfChanged()
 		b.clearOnce()
+		if b.cfCfg.Load().Active() {
+			// Minted tokens end with the broker. The minters are already
+			// in memory, so this needs no seal; it runs without b.mu (a
+			// network call) and after the lock above, so a mint still in
+			// flight is discarded rather than recorded. A host with no
+			// minter keeps b.mu from the lock to the seal, as before.
+			b.mu.Unlock()
+			cfCtx, cfCancel := context.WithTimeout(context.Background(), cfShutdownTimeout)
+			_ = b.cf.Lock(cfCtx, "")
+			cfCancel()
+			b.mu.Lock()
+		}
 		b.seal.Lock()
 		b.mu.Unlock()
 		wg.Wait()
+		// A request served before its listener stopped may have started one.
+		b.bg.Wait()
 	}()
 	for {
 		select {
@@ -649,6 +694,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	b.clearOnce()
 	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
+	b.cfCfg.Store(items.Cloudflare)
 	b.userNames = nil
 	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are
@@ -668,6 +714,9 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 		return err
 	}
 	if err := validateRemotes(cfg, items); err != nil {
+		return err
+	}
+	if err := checkCFMinters(b.items.Cloudflare, items.Cloudflare, b.store.CF(), time.Now()); err != nil {
 		return err
 	}
 	for _, item := range items.Items {
