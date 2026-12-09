@@ -21,12 +21,16 @@ var Builtin = func() []DenyEntry {
 	return out
 }()
 
-// builtinNames is a private snapshot, so DeniedByName holds even if the
-// exported slices are changed after start-up.
+// builtinSnap is a private snapshot of the built-in names, so DeniedByName
+// and NewDenier hold even if the exported slices are changed after start-up.
+var builtinSnap = func() []string {
+	return append([]string(nil), cfapi.BuiltinDenyNames...)
+}()
+
 var builtinNames = func() []string {
-	out := make([]string, 0, len(Builtin))
-	for _, e := range Builtin {
-		out = append(out, Normalize(e.Name))
+	out := make([]string, 0, len(builtinSnap))
+	for _, n := range builtinSnap {
+		out = append(out, Normalize(n))
 	}
 	return out
 }()
@@ -101,9 +105,17 @@ func NewDenier(groups []cfapi.PermissionGroup, extra []string) (*Denier, error) 
 		}
 		return nil
 	}
-	for _, e := range Builtin {
-		if err := match(e.Name, e.Name, e.ID); err != nil {
+	for _, n := range builtinSnap {
+		if err := match(n, n, ""); err != nil {
 			return nil, err
+		}
+	}
+	// IDs recorded in Builtin only add; shrinking Builtin removes nothing.
+	for _, e := range Builtin {
+		if e.ID != "" {
+			if err := match(e.ID, "", e.ID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, x := range extra {

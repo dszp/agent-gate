@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 )
+
+// A zone ID goes straight into a resource key, so a wildcard must not pass.
+var zoneIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 const (
 	scopeAccount = "com.cloudflare.api.account"
@@ -22,36 +26,53 @@ func WorkerResource(accountID, worker string) (key string, nested map[string]any
 	return cfapi.WorkerResource(accountID, worker)
 }
 
-// Line is one permission group of a scope, as displayed to the owner.
+// Line is one permission group of a scope, as displayed to the owner. Group
+// is the real group name when the reference resolves; an unresolved reference
+// is shown as written, with Unresolved set.
 type Line struct {
-	Group     string
-	Resources []string
-	Broad     []string
+	Group      string
+	Resources  []string
+	Broad      []string
+	Unresolved bool
 }
 
 // Lines describes a scope for display, without any network call. Each group
-// in each account is one line; Broad marks the grants wider than they look.
-func Lines(s Scope) []Line {
+// in each account is one line, named from groups whether the scope spelled
+// it by name or by ID, so broad grants are marked however they were written.
+// Every resource names its account.
+func Lines(s Scope, groups []cfapi.PermissionGroup) []Line {
 	type acc struct {
-		line              Line
-		key               string
-		account, allZones bool
-		res               map[string]bool
-		sortKey           string
+		line       Line
+		account    bool
+		allZones   bool
+		res        map[string]bool
+		sortKey    string
+		normalized string
 	}
 	var order []*acc
 	for _, a := range s.canon().Accounts {
-		prefix := ""
-		if len(s.Accounts) > 1 {
-			prefix = a.AccountID + " "
+		label := a.AccountID
+		if label == "" {
+			label = "(minter's account)"
 		}
 		m := map[string]*acc{}
-		get := func(g string) *acc {
-			k := Normalize(g)
+		get := func(ref string) *acc {
+			name, unresolved := ref, true
+			if c := find(groups, ref); len(c) > 0 {
+				name, unresolved = c[0].Name, false
+			}
+			k := Normalize(name)
+			if unresolved {
+				k = "?" + k
+			}
 			if x, ok := m[k]; ok {
 				return x
 			}
-			x := &acc{line: Line{Group: g}, res: map[string]bool{}, sortKey: a.AccountID + "\x00" + k}
+			disp := name
+			if unresolved {
+				disp = name + " (unresolved)"
+			}
+			x := &acc{line: Line{Group: disp, Unresolved: unresolved}, res: map[string]bool{}, sortKey: label + "\x00" + k, normalized: Normalize(name)}
 			m[k] = x
 			order = append(order, x)
 			return x
@@ -59,21 +80,21 @@ func Lines(s Scope) []Line {
 		for _, g := range a.Account {
 			x := get(g)
 			x.account = true
-			x.res[prefix+"account"] = true
+			x.res[label+" account"] = true
 		}
 		for _, g := range a.AllZones {
 			x := get(g)
 			x.allZones = true
-			x.res[prefix+"all zones"] = true
+			x.res[label+" all zones"] = true
 		}
 		for w, gs := range a.Workers {
 			for _, g := range gs {
-				get(g).res[prefix+"worker "+w] = true
+				get(g).res[label+" worker "+w] = true
 			}
 		}
 		for z, gs := range a.Zones {
 			for _, g := range gs {
-				get(g).res[prefix+"zone "+z] = true
+				get(g).res[label+" zone "+z] = true
 			}
 		}
 	}
@@ -85,7 +106,7 @@ func Lines(s Scope) []Line {
 			l.Resources = append(l.Resources, r)
 		}
 		sort.Strings(l.Resources)
-		n := Normalize(l.Group)
+		n := x.normalized
 		if x.allZones {
 			l.Broad = append(l.Broad, "all zones")
 		}
@@ -96,7 +117,7 @@ func Lines(s Scope) []Line {
 			l.Broad = append(l.Broad, "Access or Zero Trust")
 		}
 		if x.account && (strings.HasSuffix(n, " write") || strings.HasSuffix(n, " edit") ||
-			n == Normalize(cfapi.GroupWorkersEditor) || n == "workers admin") {
+			n == Normalize(cfapi.GroupWorkersEditor) || n == Normalize(cfapi.GroupWorkersAdmin)) {
 			l.Broad = append(l.Broad, "account-level write")
 		}
 		out = append(out, l)
@@ -152,14 +173,24 @@ func kindWord(scope string) string {
 	return "account or Worker"
 }
 
+// workerRoles are the only groups that may sit on one Worker: the Workers
+// script roles. Anything else would be a broad grant on a narrow-looking line.
+var workerRoles = map[string]bool{
+	Normalize(cfapi.GroupWorkersEditor): true,
+	Normalize(cfapi.GroupWorkersAdmin):  true,
+}
+
 // groupSet resolves refs to a sorted, de-duplicated list of group IDs.
-func groupSet(groups []cfapi.PermissionGroup, refs []string, want string) ([]string, error) {
+func groupSet(groups []cfapi.PermissionGroup, refs []string, want string, only map[string]bool) ([]string, error) {
 	seen := map[string]bool{}
 	var ids []string
 	for _, r := range refs {
 		g, err := pick(groups, r, want)
 		if err != nil {
 			return nil, err
+		}
+		if only != nil && !only[Normalize(g.Name)] {
+			return nil, &Error{Word: WordUnsupported, Detail: fmt.Sprintf("permission group %q can't be held on a single Worker", g.Name)}
 		}
 		if !seen[g.ID] {
 			seen[g.ID] = true
@@ -246,14 +277,14 @@ func Resolve(ctx context.Context, s Scope, groups []cfapi.PermissionGroup, d *De
 	for _, a := range c.Accounts {
 		acctKey := scopeAccount + "." + a.AccountID
 		if len(a.Account) > 0 {
-			ids, err := groupSet(groups, a.Account, scopeAccount)
+			ids, err := groupSet(groups, a.Account, scopeAccount, nil)
 			if err != nil {
 				return nil, err
 			}
 			add(ids, map[string]any{acctKey: "*"})
 		}
 		if len(a.AllZones) > 0 {
-			ids, err := groupSet(groups, a.AllZones, scopeZone)
+			ids, err := groupSet(groups, a.AllZones, scopeZone, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -262,7 +293,7 @@ func Resolve(ctx context.Context, s Scope, groups []cfapi.PermissionGroup, d *De
 		byWorkerSet := map[string]map[string]any{}
 		workerIDs := map[string][]string{}
 		for w, gs := range a.Workers {
-			ids, err := groupSet(groups, gs, scopeAccount)
+			ids, err := groupSet(groups, gs, scopeAccount, workerRoles)
 			if err != nil {
 				return nil, err
 			}
@@ -285,7 +316,7 @@ func Resolve(ctx context.Context, s Scope, groups []cfapi.PermissionGroup, d *De
 			add(workerIDs[k], res)
 		}
 		for zn, gs := range a.Zones {
-			ids, err := groupSet(groups, gs, scopeZone)
+			ids, err := groupSet(groups, gs, scopeZone, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -308,8 +339,8 @@ func Resolve(ctx context.Context, s Scope, groups []cfapi.PermissionGroup, d *De
 		if err != nil {
 			return nil, fmt.Errorf("resolve zone %q: %w", j.zone, err)
 		}
-		if id == "" {
-			return nil, &Error{Word: WordUnsupported, Detail: fmt.Sprintf("no zone named %q in the account", j.zone)}
+		if !zoneIDRe.MatchString(id) {
+			return nil, &Error{Word: WordUnsupported, Detail: fmt.Sprintf("no valid zone id for %q", j.zone)}
 		}
 		k := j.account + "|" + strings.Join(j.ids, ",")
 		if zsets[k] == nil {

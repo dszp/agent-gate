@@ -41,6 +41,7 @@ const (
 const (
 	GroupWorkersEditor      = "Workers Editor"       // owner probe 1
 	GroupWorkersRoutesWrite = "Workers Routes Write" // owner probe 1
+	GroupWorkersAdmin       = "Workers Admin"        // owner probe 1
 	GroupZoneRead           = "Zone Read"
 	GroupDNSWrite           = "DNS Write"
 	GroupAccessAppsWrite    = "Access: Apps and Policies Write"

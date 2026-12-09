@@ -144,3 +144,26 @@ func TestDenyExtraCannotRemove(t *testing.T) {
 		t.Fatalf("extra by ID: %v", err)
 	}
 }
+
+func TestDenierSurvivesBuiltinMutation(t *testing.T) {
+	saved := cfscope.Builtin
+	defer func() { cfscope.Builtin = saved }()
+	groups := cffake.DefaultGroups()
+	for name, mut := range map[string][]cfscope.DenyEntry{"truncated": nil, "renamed": {{Name: "Something Harmless"}}} {
+		cfscope.Builtin = mut
+		d, err := cfscope.NewDenier(groups, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, n := range cfapi.BuiltinDenyNames {
+			for _, g := range groups {
+				if g.Name == n && !d.Denied(g) {
+					t.Errorf("%s: %q no longer denied", name, n)
+				}
+			}
+		}
+		if !cfscope.DeniedByName("API Tokens Write", nil) {
+			t.Errorf("%s: DeniedByName followed the mutation", name)
+		}
+	}
+}

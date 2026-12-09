@@ -37,7 +37,18 @@ func lineFor(t *testing.T, lines []cfscope.Line, group string) cfscope.Line {
 	return cfscope.Line{}
 }
 
+func fakeGroups() []cfapi.PermissionGroup {
+	acct := []string{"com.cloudflare.api.account"}
+	zone := []string{"com.cloudflare.api.account.zone"}
+	gs := cffake.DefaultGroups()
+	for _, n := range []string{"Workers Routes Read", "Zero Trust Reporting Read", "D1 Write", "Page Rules Edit", cfapi.GroupWorkersAdmin, "Account Settings Read", "Access: Apps and Policies Read"} {
+		gs = append(gs, cfapi.PermissionGroup{ID: "pg-" + strings.ReplaceAll(strings.ToLower(n), " ", "-"), Name: n, Scopes: acct})
+	}
+	return append(gs, cfapi.PermissionGroup{ID: "pg-zone-read-x", Name: "Zone Read X", Scopes: zone})
+}
+
 func TestLinesBroadMarks(t *testing.T) {
+	gs := fakeGroups()
 	cases := []struct {
 		name  string
 		scope string
@@ -45,45 +56,88 @@ func TestLinesBroadMarks(t *testing.T) {
 		broad []string
 		res   []string
 	}{
-		{"all zones", `{"all_zones":["Zone Read"]}`, "Zone Read", []string{"all zones"}, []string{"all zones"}},
-		{"all Workers", `{"account":["Workers Routes Read"]}`, "Workers Routes Read", []string{"all Workers"}, []string{"account"}},
-		{"Access", `{"account":["Access: Apps and Policies Read"]}`, "Access: Apps and Policies Read", []string{"Access or Zero Trust"}, []string{"account"}},
-		{"Zero Trust", `{"account":["Zero Trust Reporting Read"]}`, "Zero Trust Reporting Read", []string{"Access or Zero Trust"}, []string{"account"}},
-		{"account write", `{"account":["D1 Write"]}`, "D1 Write", []string{"account-level write"}, []string{"account"}},
-		{"account edit", `{"account":["Page Rules Edit"]}`, "Page Rules Edit", []string{"account-level write"}, []string{"account"}},
-		{"workers editor role", `{"account":["Workers Editor"]}`, "Workers Editor", []string{"all Workers", "account-level write"}, []string{"account"}},
-		{"workers admin role", `{"account":["workers  admin"]}`, "workers admin", []string{"all Workers", "account-level write"}, []string{"account"}},
-		{"access write", `{"account":["Access: Apps and Policies Write"]}`, "Access: Apps and Policies Write", []string{"Access or Zero Trust", "account-level write"}, []string{"account"}},
+		{"all zones", `{"all_zones":["Zone Read"]}`, "Zone Read", []string{"all zones"}, []string{"(minter's account) all zones"}},
+		{"all Workers", `{"account":["Workers Routes Read"]}`, "Workers Routes Read", []string{"all Workers"}, []string{"(minter's account) account"}},
+		{"Access", `{"account":["Access: Apps and Policies Read"]}`, "Access: Apps and Policies Read", []string{"Access or Zero Trust"}, []string{"(minter's account) account"}},
+		{"Zero Trust", `{"account":["Zero Trust Reporting Read"]}`, "Zero Trust Reporting Read", []string{"Access or Zero Trust"}, []string{"(minter's account) account"}},
+		{"account write", `{"account":["D1 Write"]}`, "D1 Write", []string{"account-level write"}, []string{"(minter's account) account"}},
+		{"account edit", `{"account":["Page Rules Edit"]}`, "Page Rules Edit", []string{"account-level write"}, []string{"(minter's account) account"}},
+		{"workers editor role", `{"account":["Workers Editor"]}`, "Workers Editor", []string{"all Workers", "account-level write"}, []string{"(minter's account) account"}},
+		{"workers admin role", `{"account":["workers  admin"]}`, "Workers Admin", []string{"all Workers", "account-level write"}, []string{"(minter's account) account"}},
+		{"access write", `{"account":["Access: Apps and Policies Write"]}`, "Access: Apps and Policies Write", []string{"Access or Zero Trust", "account-level write"}, []string{"(minter's account) account"}},
 		// Narrow grants carry no mark.
-		{"one worker", `{"workers":{"api":["Workers Editor"]}}`, "Workers Editor", nil, []string{"worker api"}},
-		{"one zone write", `{"zones":{"a.example":["DNS Write"]}}`, "DNS Write", nil, []string{"zone a.example"}},
-		{"account read", `{"account":["Account Settings Read"]}`, "Account Settings Read", nil, []string{"account"}},
+		{"one worker", `{"account_id":"` + acct + `","workers":{"api":["Workers Editor"]}}`, "Workers Editor", nil, []string{acct + " worker api"}},
+		{"one zone write", `{"zones":{"a.example":["DNS Write"]}}`, "DNS Write", nil, []string{"(minter's account) zone a.example"}},
+		{"account read", `{"account":["Account Settings Read"]}`, "Account Settings Read", nil, []string{"(minter's account) account"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			l := lineFor(t, cfscope.Lines(mustParse(t, c.scope)), c.group)
+			ls := cfscope.Lines(mustParse(t, c.scope), gs)
+			l := lineFor(t, ls, c.group)
 			if !reflect.DeepEqual(l.Broad, c.broad) {
 				t.Errorf("Broad = %v, want %v", l.Broad, c.broad)
 			}
 			if !reflect.DeepEqual(l.Resources, c.res) {
 				t.Errorf("Resources = %v, want %v", l.Resources, c.res)
 			}
+			if l.Unresolved {
+				t.Error("marked unresolved")
+			}
 		})
 	}
 	// One group over several resources is one line, resources sorted.
-	ls := cfscope.Lines(mustParse(t, `{"workers":{"b":["Workers Editor"],"a":["Workers Editor"]},"zones":{"z.example":["Zone Read"]},"all_zones":["Zone Read"]}`))
+	ls := cfscope.Lines(mustParse(t, `{"account_id":"`+acct+`","workers":{"b":["Workers Editor"],"a":["Workers Editor"]},"zones":{"z.example":["Zone Read"]},"all_zones":["Zone Read"]}`), gs)
 	if len(ls) != 2 {
 		t.Fatalf("want 2 lines, got %+v", ls)
 	}
-	if got := lineFor(t, ls, "Workers Editor").Resources; !reflect.DeepEqual(got, []string{"worker a", "worker b"}) {
+	if got := lineFor(t, ls, "Workers Editor").Resources; !reflect.DeepEqual(got, []string{acct + " worker a", acct + " worker b"}) {
 		t.Fatalf("resources = %v", got)
 	}
 	zr := lineFor(t, ls, "Zone Read")
-	if !reflect.DeepEqual(zr.Resources, []string{"all zones", "zone z.example"}) || !reflect.DeepEqual(zr.Broad, []string{"all zones"}) {
+	if !reflect.DeepEqual(zr.Resources, []string{acct + " all zones", acct + " zone z.example"}) || !reflect.DeepEqual(zr.Broad, []string{"all zones"}) {
 		t.Fatalf("Zone Read line = %+v", zr)
 	}
 }
 
+func TestLinesNameGroupsGivenByID(t *testing.T) {
+	gs := fakeGroups()
+	id := map[string]string{}
+	for _, g := range gs {
+		id[g.Name] = g.ID
+	}
+	for group, broad := range map[string][]string{
+		"D1 Write":                        {"account-level write"},
+		"Access: Apps and Policies Write": {"Access or Zero Trust", "account-level write"},
+		"Workers Editor":                  {"all Workers", "account-level write"},
+	} {
+		raw := `{"account_id":"` + acct + `","account":["` + id[group] + `"]}`
+		ls := cfscope.Lines(mustParse(t, raw), gs)
+		if len(ls) != 1 || ls[0].Group != group || ls[0].Unresolved {
+			t.Fatalf("%s by ID shown as %+v", group, ls)
+		}
+		if !reflect.DeepEqual(ls[0].Broad, broad) {
+			t.Errorf("%s by ID: Broad = %v, want %v", group, ls[0].Broad, broad)
+		}
+		// By name and by ID is one line, not two.
+		both := cfscope.Lines(mustParse(t, `{"account_id":"`+acct+`","account":["`+id[group]+`","`+strings.ToLower(group)+`"]}`), gs)
+		if len(both) != 1 {
+			t.Errorf("%s by ID and name made %d lines", group, len(both))
+		}
+	}
+	// A reference that resolves to nothing is shown as written and marked.
+	ls := cfscope.Lines(mustParse(t, `{"account_id":"`+acct+`","account":["deadbeef"]}`), gs)
+	if len(ls) != 1 || !ls[0].Unresolved || !strings.Contains(ls[0].Group, "deadbeef") || !strings.Contains(ls[0].Group, "unresolved") {
+		t.Fatalf("unresolved ref shown as %+v", ls)
+	}
+	// With no groups at all nothing resolves, and nothing silently looks narrow.
+	ls = cfscope.Lines(mustParse(t, `{"account":["D1 Write"]}`), nil)
+	if len(ls) != 1 || !ls[0].Unresolved {
+		t.Fatalf("no group list: %+v", ls)
+	}
+}
+
+const zoneA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const zoneB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 const zoneKey = "com.cloudflare.api.account.zone."
 
 func setup(t *testing.T) ([]cfapi.PermissionGroup, *cfscope.Denier, map[string]string) {
@@ -104,7 +158,7 @@ func ctx() context.Context { return context.Background() }
 
 func TestResolve(t *testing.T) {
 	gs, d, id := setup(t)
-	z := &fakeZones{ids: map[string]string{"a.example": "zone-a", "b.example": "zone-b"}}
+	z := &fakeZones{ids: map[string]string{"a.example": zoneA, "b.example": zoneB}}
 	s := mustParse(t, `{"account_id":"`+acct+`",
 		"workers":{"api":["Workers Editor"],"web":["Workers Editor"]},
 		"zones":{"a.example":["Zone Read","Workers Routes Write"],"b.example":["Zone Read","Workers Routes Write"]},
@@ -131,7 +185,7 @@ func TestResolve(t *testing.T) {
 		{Effect: "allow", PermissionGroups: []cfapi.GroupRef{{ID: id["Workers Editor"]}},
 			Resources: map[string]any{wk: merged}},
 		{Effect: "allow", PermissionGroups: sortedRefs(id["Zone Read"], id["Workers Routes Write"]),
-			Resources: map[string]any{zoneKey + "zone-a": "*", zoneKey + "zone-b": "*"}},
+			Resources: map[string]any{zoneKey + zoneA: "*", zoneKey + zoneB: "*"}},
 	}
 	if !samePolicies(ps, want) {
 		gj, _ := json.MarshalIndent(ps, "", " ")
@@ -208,7 +262,7 @@ func TestResolveAccountPolicy(t *testing.T) {
 
 func TestResolveByIDAndOddName(t *testing.T) {
 	gs, d, id := setup(t)
-	z := &fakeZones{ids: map[string]string{"a.example": "zone-a"}}
+	z := &fakeZones{ids: map[string]string{"a.example": zoneA}}
 	s := mustParse(t, `{"account_id":"`+acct+`","zones":{"a.example":["`+id["Zone Read"]+`","  zone   READ"]}}`)
 	ps, err := cfscope.Resolve(ctx(), s, gs, d, z)
 	if err != nil {
@@ -221,7 +275,7 @@ func TestResolveByIDAndOddName(t *testing.T) {
 
 func TestResolveUnknownGroup(t *testing.T) {
 	gs, d, _ := setup(t)
-	z := &fakeZones{ids: map[string]string{"a.example": "zone-a"}}
+	z := &fakeZones{ids: map[string]string{"a.example": zoneA}}
 	s := mustParse(t, `{"account_id":"`+acct+`","zones":{"a.example":["Zone Read"]},"account":["Nonexistent Group"]}`)
 	_, err := cfscope.Resolve(ctx(), s, gs, d, z)
 	e := wantWord(t, err, "scope_unsupported")
@@ -241,7 +295,7 @@ func TestResolveDeniedBeforeResolver(t *testing.T) {
 		"by id":        id["API Tokens Write"],
 		"billing read": "billing read",
 	} {
-		z := &fakeZones{ids: map[string]string{"a.example": "zone-a"}}
+		z := &fakeZones{ids: map[string]string{"a.example": zoneA}}
 		// The denied group sits under the account; a zone comes first in document order.
 		s := mustParse(t, `{"account_id":"`+acct+`","zones":{"a.example":["Zone Read"]},"account":["`+grp+`"]}`)
 		ps, err := cfscope.Resolve(ctx(), s, gs, d, z)
@@ -268,7 +322,7 @@ func TestResolveDeniedBeforeResolver(t *testing.T) {
 
 func TestResolveGroupScopeKinds(t *testing.T) {
 	gs, d, _ := setup(t)
-	z := &fakeZones{ids: map[string]string{"a.example": "zone-a"}}
+	z := &fakeZones{ids: map[string]string{"a.example": zoneA}}
 	// Workers Editor is an account-scoped group: not usable on a zone.
 	_, err := cfscope.Resolve(ctx(), mustParse(t, `{"account_id":"`+acct+`","zones":{"a.example":["Workers Editor"]}}`), gs, d, z)
 	wantWord(t, err, "scope_unsupported")
@@ -344,5 +398,41 @@ func TestResolveZoneErrors(t *testing.T) {
 	_, err := cfscope.Resolve(ctx(), s, gs, d, &fakeZones{})
 	if err == nil || !strings.Contains(err.Error(), "gone.example") {
 		t.Fatalf("want an error naming the zone, got %v", err)
+	}
+}
+
+func TestResolveWorkerAllowlist(t *testing.T) {
+	gs, d, id := setup(t)
+	gs = append(gs, cfapi.PermissionGroup{ID: "pg-workers-admin", Name: cfapi.GroupWorkersAdmin, Scopes: []string{"com.cloudflare.api.account"}},
+		cfapi.PermissionGroup{ID: "pg-d1-write", Name: "D1 Write", Scopes: []string{"com.cloudflare.api.account"}})
+	for _, grp := range []string{"D1 Write", "Access: Apps and Policies Write", "pg-d1-write", id["Access: Apps and Policies Write"]} {
+		z := &fakeZones{}
+		_, err := cfscope.Resolve(ctx(), mustParse(t, `{"account_id":"`+acct+`","workers":{"api":["Workers Editor","`+grp+`"]}}`), gs, d, z)
+		e := wantWord(t, err, "scope_unsupported")
+		if !strings.Contains(e.Detail, "single Worker") {
+			t.Errorf("%s: detail %q", grp, e.Detail)
+		}
+	}
+	// The Workers roles themselves are fine, by name or ID.
+	for _, grp := range []string{"Workers Editor", cfapi.GroupWorkersAdmin, "pg-workers-admin", id["Workers Editor"]} {
+		if _, err := cfscope.Resolve(ctx(), mustParse(t, `{"account_id":"`+acct+`","workers":{"api":["`+grp+`"]}}`), gs, d, &fakeZones{}); err != nil {
+			t.Errorf("%s refused on a Worker: %v", grp, err)
+		}
+	}
+	// The same group at account level is still allowed: it is shown as broad there.
+	if _, err := cfscope.Resolve(ctx(), mustParse(t, `{"account_id":"`+acct+`","account":["D1 Write"]}`), gs, d, &fakeZones{}); err != nil {
+		t.Fatalf("account-level D1 Write: %v", err)
+	}
+}
+
+func TestResolveZoneIDValidated(t *testing.T) {
+	gs, d, _ := setup(t)
+	for _, bad := range []string{"*", "", "zone-a", strings.ToUpper(zoneA), zoneA + "0", "a.b"} {
+		z := &fakeZones{ids: map[string]string{"a.example": bad}}
+		ps, err := cfscope.Resolve(ctx(), mustParse(t, `{"account_id":"`+acct+`","zones":{"a.example":["Zone Read"]}}`), gs, d, z)
+		if ps != nil {
+			t.Errorf("zone id %q: policies returned", bad)
+		}
+		wantWord(t, err, "scope_unsupported")
 	}
 }
