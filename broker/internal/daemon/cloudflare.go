@@ -336,6 +336,48 @@ func (b *broker) checkCFScope(s cfscope.Scope) rpc.Resp {
 	return rpc.Resp{}
 }
 
+// checkCFMinters refuses a config that removes a minter, or changes its
+// kind or account, while anything opgate keeps names it: an approved scope,
+// a per-change request that has not ended, a token record or a stored item
+// still to delete. Those tokens are deleted through the minter as
+// configured: without it they would never be, and through a minter moved to
+// another account a delete would answer not found, which counts as done.
+func checkCFMinters(old, next *config.Cloudflare, st store.CFState, now time.Time) error {
+	if old == nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(old.Minters)) {
+		o := old.Minters[name]
+		var n config.CFMinter
+		ok := false
+		if next != nil {
+			n, ok = next.Minters[name]
+		}
+		if ok && n.Kind == o.Kind && n.AccountID == o.AccountID {
+			continue
+		}
+		var use string
+		switch {
+		case slices.ContainsFunc(st.Tokens, func(t store.CFToken) bool { return t.Minter == name }):
+			use = "a Cloudflare token"
+		case slices.ContainsFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Minter == name }):
+			use = "an approved Cloudflare scope"
+		case slices.ContainsFunc(st.Changes, func(c store.CFChange) bool { return c.Minter == name && now.Before(c.Until) }):
+			use = "an approved Cloudflare change"
+		case slices.ContainsFunc(st.ItemsLeft, func(l store.CFItemLeft) bool { return l.Minter == name }):
+			use = "a stored token's 1Password item awaiting deletion"
+		default:
+			continue
+		}
+		verb := "removes"
+		if ok {
+			verb = "changes the kind or account of"
+		}
+		return fmt.Errorf("the config %s Cloudflare minter %q while %s uses it; revoke or lock what uses it first", verb, name, use)
+	}
+	return nil
+}
+
 // cfApproval returns the project's approved scope, if any. Needs b.mu.
 func (b *broker) cfApproval(project string) (store.CFScopeApproval, bool) {
 	for _, a := range b.store.CF().Scopes {

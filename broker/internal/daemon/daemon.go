@@ -700,6 +700,9 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 	if err := validateRemotes(cfg, items); err != nil {
 		return err
 	}
+	if err := checkCFMinters(b.items.Cloudflare, items.Cloudflare, b.store.CF(), time.Now()); err != nil {
+		return err
+	}
 	for _, item := range items.Items {
 		if item.Kind != "op-ref" && (item.Kind != "ssh-group" || item.Storage != "vault") {
 			continue

@@ -1442,3 +1442,63 @@ func TestLockCFFailureLoggedFailed(t *testing.T) {
 		t.Fatal("no lock event with tier cf")
 	}
 }
+
+// cfItems is cfFixture's items.toml with main's account and the minters
+// given; other is the user minter.
+func cfItems(mainAccount string, withMain, withOther bool) string {
+	out := "[cloudflare]\nhost_label = \"host-a\"\n"
+	if withMain {
+		out += "[cloudflare.minter.main]\nkind = \"account\"\nlabel = \"Cloudflare: main\"\naccount_id = \"" + mainAccount + "\"\n"
+	}
+	if withOther {
+		out += "[cloudflare.minter.other]\nkind = \"user\"\nlabel = \"Cloudflare: user\"\n"
+	}
+	return out
+}
+
+func reloadCF(f *fixture) error {
+	return f.b.reloadChecked(f.cfg, f.items, func(string) error { return nil })
+}
+
+// A reload may not take away or re-point a minter that a token record, an
+// approval, a change or a stored item still names: those are deleted
+// through it. The broker keeps the old config.
+func TestReloadRefusesMinterInUse(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	for name, items := range map[string]string{
+		"removed":         cfItems(cfTestAccount, false, true),
+		"account changed": cfItems("fedcba9876543210fedcba9876543210", true, true),
+	} {
+		putFile(t, f.items, items, 0600)
+		err := reloadCF(f)
+		if err == nil || !strings.Contains(err.Error(), `"main"`) || !strings.Contains(err.Error(), "revoke or lock") {
+			t.Fatalf("%s: reload = %v", name, err)
+		}
+		f.b.mu.Lock()
+		mc := f.b.items.Cloudflare.Minters["main"]
+		f.b.mu.Unlock()
+		if mc.AccountID != cfTestAccount || f.b.cfCfg.Load().Minters["main"].AccountID != cfTestAccount {
+			t.Fatalf("%s: the new config was taken: %+v", name, mc)
+		}
+	}
+	// The token is still served and deleted through the old minter.
+	wantOK(t, cfToken(f))
+	wantOK(t, lockOp(f, "cf"))
+	wantCFDeleted(t, f, fake, id)
+	// With the token gone the approval still names main: still refused.
+	putFile(t, f.items, cfItems(cfTestAccount, false, true), 0600)
+	if err := reloadCF(f); err == nil {
+		t.Fatal("reload removed a minter an approval names")
+	}
+}
+
+func TestReloadRemovesUnusedMinter(t *testing.T) {
+	f, _, _ := cfFixture(t)
+	putFile(t, f.items, cfItems(cfTestAccount, true, false), 0600)
+	if err := reloadCF(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.b.cfCfg.Load().Minters["other"]; ok {
+		t.Fatal("the removed minter is still configured")
+	}
+}
