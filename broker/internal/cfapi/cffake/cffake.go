@@ -98,7 +98,7 @@ func DefaultGroups() []cfapi.PermissionGroup {
 	acct := []string{"com.cloudflare.api.account"}
 	zone := []string{"com.cloudflare.api.account.zone"}
 	var gs []cfapi.PermissionGroup
-	user := []string{"com.cloudflare.api.user"}
+	user := []string{cfapi.ScopeUser}
 	for _, n := range cfapi.BuiltinDenyNames {
 		scopes := acct
 		if cfapi.BuiltinUserLevel(n) {
@@ -562,7 +562,7 @@ func (s *Server) handleTokens(w http.ResponseWriter, req *http.Request, caller *
 		gs := s.groups
 		if caller.kind == cfapi.KindAccount {
 			gs = slices.DeleteFunc(slices.Clone(gs), func(g cfapi.PermissionGroup) bool {
-				return slices.Equal(g.Scopes, []string{"com.cloudflare.api.user"})
+				return slices.Equal(g.Scopes, []string{cfapi.ScopeUser})
 			})
 		}
 		reply(w, 200, gs, nil)

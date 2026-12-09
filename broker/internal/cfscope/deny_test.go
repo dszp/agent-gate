@@ -206,3 +206,34 @@ func TestDenierAccountMinterListing(t *testing.T) {
 		t.Fatal("an unmatched extra was accepted")
 	}
 }
+
+// An account listing that does offer user-level groups gets no leniency: a
+// renamed user-level built-in there fails closed.
+func TestDenierAccountListingWithUserGroupsStaysStrict(t *testing.T) {
+	var gs []cfapi.PermissionGroup
+	for _, g := range cffake.DefaultGroups() {
+		if g.Name == "API Tokens Write" {
+			g.Name = "API Tokens Edit"
+		}
+		gs = append(gs, g)
+	}
+	if _, err := cfscope.NewDenier(gs, nil, cfapi.KindAccount); err == nil || !strings.Contains(err.Error(), "API Tokens Write") {
+		t.Fatalf("renamed user-level built-in in a listing with user groups: %v", err)
+	}
+}
+
+// A user-level built-in's recorded ID gets the same leniency as its name in
+// an account listing with no user-level groups.
+func TestDenierRecordedUserLevelIDAccountMinter(t *testing.T) {
+	i := slices.IndexFunc(cfscope.Builtin, func(e cfscope.DenyEntry) bool { return e.Name == "API Tokens Write" })
+	saved := cfscope.Builtin[i]
+	cfscope.Builtin[i].ID = "pg-api-tokens-write"
+	t.Cleanup(func() { cfscope.Builtin[i] = saved })
+	acct := slices.DeleteFunc(cffake.DefaultGroups(), func(g cfapi.PermissionGroup) bool { return cfapi.BuiltinUserLevel(g.Name) })
+	if _, err := cfscope.NewDenier(acct, nil, cfapi.KindAccount); err != nil {
+		t.Fatalf("account listing with a recorded user-level ID: %v", err)
+	}
+	if _, err := cfscope.NewDenier(acct, nil, cfapi.KindUser); err == nil {
+		t.Fatal("a user minter's listing without the group was accepted")
+	}
+}

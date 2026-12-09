@@ -2,6 +2,7 @@ package cfscope
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
@@ -73,9 +74,10 @@ type Denier struct {
 // kind, and every extra entry, must match a group, by name or ID; one that
 // does not is an error naming it, because a deny entry that matches nothing
 // can't be trusted to catch anything. A user-level built-in is not in an
-// account minter's listing, and Cloudflare cannot put a group the listing
-// does not offer on its tokens: for an account minter it needs no match,
-// and stays denied by name.
+// account minter's listing, and (an assumption pending the owner probe)
+// Cloudflare cannot put a group the listing does not offer on its tokens:
+// for an account minter whose listing offers no user-level group at all, it
+// needs no match, and stays denied by name.
 func NewDenier(groups []cfapi.PermissionGroup, extra []string, kind cfapi.Kind) (*Denier, error) {
 	d := &Denier{ids: map[string]bool{}, names: map[string]bool{}}
 	byName := map[string][]cfapi.PermissionGroup{}
@@ -109,15 +111,21 @@ func NewDenier(groups []cfapi.PermissionGroup, extra []string, kind cfapi.Kind) 
 		}
 		return nil
 	}
+	// The leniency holds only for a listing with no user-level group at
+	// all: one that offers any is checked strictly, so a renamed user-level
+	// built-in there fails closed instead of slipping past by ID.
+	lenient := kind == cfapi.KindAccount && !slices.ContainsFunc(groups, func(g cfapi.PermissionGroup) bool {
+		return slices.Contains(g.Scopes, cfapi.ScopeUser)
+	})
 	for _, n := range builtinSnap {
-		if err := match(n, n, ""); err != nil && (kind != cfapi.KindAccount || !cfapi.BuiltinUserLevel(n)) {
+		if err := match(n, n, ""); err != nil && !(lenient && cfapi.BuiltinUserLevel(n)) {
 			return nil, err
 		}
 	}
 	// IDs recorded in Builtin only add; shrinking Builtin removes nothing.
 	for _, e := range Builtin {
 		if e.ID != "" {
-			if err := match(e.ID, "", e.ID); err != nil {
+			if err := match(e.ID, "", e.ID); err != nil && !(lenient && cfapi.BuiltinUserLevel(e.Name)) {
 				return nil, err
 			}
 		}

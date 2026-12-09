@@ -61,10 +61,14 @@ var BuiltinDenyNames = []string{
 	"User Details Write",
 }
 
+// ScopeUser is the resource scope of a user-level permission group.
+const ScopeUser = "com.cloudflare.api.user"
+
 // builtinUserLevel are the built-ins that are user-level permission groups.
-// An account minter's permission_groups listing (under /accounts/{id})
-// does not offer them, and Cloudflare cannot put a group the listing does
-// not offer on a token that minter creates. owner probe: verify the list.
+// An account minter's permission_groups listing (under /accounts/{id}) is
+// expected not to offer them. That Cloudflare cannot put a group the
+// listing does not offer on a token the minter creates is an assumption,
+// pending the owner probe; so is this list.
 var builtinUserLevel = map[string]bool{
 	"API Tokens Write":   true,
 	"API Tokens Read":    true,
