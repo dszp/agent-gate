@@ -431,6 +431,7 @@ func TestIPRefusedNeedsLocationMessage(t *testing.T) {
 	}{
 		"location refusal":             {403, "Cannot use the access token from location: 192.0.2.10", true},
 		"location refusal, any case":   {403, "CANNOT USE THE ACCESS TOKEN FROM LOCATION: 192.0.2.10", true},
+		"location refusal, 401":        {401, "Cannot use the access token from location: 192.0.2.10", true},
 		"invalid token, 401":           {401, "Invalid access token", false},
 		"invalid token, 403":           {403, "Invalid access token", false},
 		"location message, wrong code": {403, "", false},

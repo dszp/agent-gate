@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 )
 
@@ -76,15 +75,15 @@ func Retryable(err error) bool {
 }
 
 // IPRefused reports that Cloudflare refused the call because the caller's
-// address is outside the token's IP condition: a 403 with an IP-refusal code
-// and a message naming the location. A 9109 without that message is an
+// address is outside the token's IP condition: an IP-refusal code and a
+// message naming the location. A 9109 without that message is an
 // invalid or revoked token.
 func IPRefused(err error) bool {
 	var ae *APIError
-	// Cloudflare reuses the code for "Invalid access token" (401); only a 403
-	// whose message names the location is an IP refusal.
-	if !errors.As(err, &ae) || ae.Status != http.StatusForbidden ||
-		!strings.Contains(strings.ToLower(ae.Message), ipRefusedMessage) {
+	// Cloudflare reuses the code for "Invalid access token"; only a message
+	// naming the location is an IP refusal. The live HTTP status of an IP
+	// refusal is unconfirmed, so the status is not checked.
+	if !errors.As(err, &ae) || !strings.Contains(strings.ToLower(ae.Message), ipRefusedMessage) {
 		return false
 	}
 	for _, c := range ae.Codes {
