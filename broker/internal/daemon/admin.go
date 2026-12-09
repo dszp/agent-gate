@@ -235,7 +235,7 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 			b.dropAdmin(id)
 		}
 		return AdminResponse{}
-	case "enroll-code", "enroll-token", "enroll-pushover", "ssh-import", "ssh-new":
+	case "enroll-code", "enroll-token", "enroll-cf-minter", "enroll-pushover", "ssh-import", "ssh-new":
 		target, ok := enrollmentTarget(req.Op, req.Args)
 		if !ok || len(req.Input) > adminMaxSecret {
 			return adminError(64, "invalid enrollment arguments")
@@ -405,7 +405,7 @@ func adminDetail(p approve.Payload, id string) string {
 }
 
 func enrollmentTarget(op string, args []string) (string, bool) {
-	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
+	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-cf-minter": 1, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
 	if !ok || len(args) != count || slices.ContainsFunc(args, func(s string) bool { return !enrollmentName.MatchString(s) }) {
 		return "", false
 	}
@@ -548,6 +548,12 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 					out += line + "\n"
 				}
 			}
+		}
+	case "enroll-cf-minter":
+		var refused *AdminResponse
+		out, refused, err = b.enrollCFMinter(req, redeem)
+		if refused != nil {
+			return *refused
 		}
 	case "ssh-import", "ssh-new":
 		out, err = b.enrollSSH(req, func() error {

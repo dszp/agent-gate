@@ -20,10 +20,13 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/cfapi"
+	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
@@ -112,6 +115,12 @@ type broker struct {
 	refusals map[int]*refusalWindow
 	// discoveryPending explains routing a token enrolment could not finish.
 	discoveryPending string
+	// cf manages Cloudflare minting tokens. cfAPI is the client it calls,
+	// read at call time so a test can replace it. cfCfg is the [cloudflare]
+	// section, republished on every reload so goroutines read it without b.mu.
+	cf    *cfmint.Manager
+	cfAPI cfapi.Client
+	cfCfg atomic.Pointer[config.Cloudflare]
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -195,6 +204,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 		return nil, err
 	}
 	b.pusher = b.newPusher(cfg)
+	b.initCF(items)
 	go b.displayWorker()
 	return b, nil
 }
@@ -649,6 +659,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	}
 	b.clearOnce()
 	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
+	b.cfCfg.Store(items.Cloudflare)
 	b.userNames = nil
 	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are

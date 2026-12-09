@@ -60,11 +60,11 @@ type Install struct{ Commit, Subject, DiffStat, SHA256 string }
 type ConfigChange struct{ File, Diff, NewSHA256 string }
 
 // AdminNeedsSeal reports whether an admin operation writes sealed data (an
-// account token or an SSH key). Approving one requests PRF output so the
+// account token, a Cloudflare minter or an SSH key). Approving one requests PRF output so the
 // broker can open the seal for that operation alone.
 func AdminNeedsSeal(target string) bool {
 	op, _, _ := strings.Cut(target, " ")
-	return op == "enroll-token" || op == "ssh-import" || op == "ssh-new"
+	return op == "enroll-token" || op == "enroll-cf-minter" || op == "ssh-import" || op == "ssh-new"
 }
 
 // ViaDeploySSH marks an admin request made through the deploy SSH forced

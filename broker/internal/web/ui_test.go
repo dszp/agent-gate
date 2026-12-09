@@ -48,6 +48,7 @@ func TestPendingTitlesFromOperation(t *testing.T) {
 	})
 	want := map[string]string{}
 	for p, title := range map[*approve.Payload]string{
+		{Action: "admin", Admin: "enroll-cf-minter main"}:                                                     "Enrol Cloudflare minter · main",
 		{Action: "admin", Admin: "enroll-token example project"}:                                              "Enrol token · example / project",
 		{Action: "admin", Admin: "enroll-token example project", Via: approve.ViaDeploySSH}:                   "Enrol token · example / project · via deploy SSH",
 		{Action: "admin", Admin: "enroll-pushover"}:                                                           "Enrol Pushover token",

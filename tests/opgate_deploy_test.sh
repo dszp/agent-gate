@@ -211,7 +211,8 @@ test_ssh_refuses() {
              'config opgate items' $'status\nreboot' "install \$(id)" 'enroll-token a b' \
              'ssh-new example' 'enroll-pushover' "install ${C1^^}" 'Status' '--ssh' 'restart now' \
              'enroll-token acct' 'enroll-token acct project extra' 'enroll-token acct other' \
-             'enroll-token -acct project' 'enroll-token Acct project' 'enroll-token acct.x project'; do
+             'enroll-token -acct project' 'enroll-token Acct project' 'enroll-token acct.x project' \
+             'enroll-cf-minter -x' 'enroll-cf-minter' 'enroll-cf-minter main extra' 'enroll-cf-minter Main' 'enroll-cf-minter ma.in'; do
         rc=0; out="$(ssh_run "$c")" || rc=$?
         assert_exit "ssh refuses [$c]" "$rc" "2"
         assert_contains "ssh refuses msg [$c]" "$out" "refused"
@@ -244,6 +245,10 @@ test_ssh_allows() {
     assert_exit "ssh enroll-token allowed" "$rc" "0"
     assert_contains "ssh enroll-token re-execs sudo" "$(stub_log)" "sudo -n /usr/local/sbin/opgate-admin enroll-token acct project"
     assert_eq "ssh enroll-token stdin reaches sudo" "$(cat "$TMP/sudo_stdin")" "tok-ssh"
+    rc=0; out="$(printf 'tok-cf\n' | SSH_ORIGINAL_COMMAND='enroll-cf-minter main' bash "$ADMIN" --ssh 2>&1)" || rc=$?
+    assert_exit "ssh enroll-cf-minter allowed" "$rc" "0"
+    assert_contains "ssh enroll-cf-minter re-execs sudo" "$(stub_log)" "sudo -n /usr/local/sbin/opgate-admin enroll-cf-minter main"
+    assert_eq "ssh enroll-cf-minter stdin reaches sudo" "$(cat "$TMP/sudo_stdin")" "tok-cf"
     teardown
 }
 
@@ -290,6 +295,26 @@ test_deploy_enroll_token() {
     assert_contains "deploy enrol ran" "$(stub_log)" "opgate admin enroll-token acct project --request req-42 --token-file"
     assert_not_contains "deploy token never in argv" "$(stub_log)" "tok-deploy"
     assert_eq "deploy token on stdin" "$(cat "$TMP/admin_stdin.enroll-token" 2>/dev/null)" "tok-deploy"
+    teardown
+}
+
+# enroll-cf-minter through deploy: same shape as enroll-token. The token is
+# read from stdin before the approval wait and never reaches argv.
+test_deploy_enroll_cf_minter() {
+    dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
+    local out rc
+    rc=0; out="$(SUDO_USER=deploy bash "$ADMIN" enroll-cf-minter main </dev/null 2>&1)" || rc=$?
+    assert_exit "deploy enroll-cf-minter needs a token" "$rc" "2"
+    assert_not_contains "no request without a token" "$(stub_log)" "admin request"
+    rc=0; out="$(printf 'tok-cf\n' | SUDO_USER=deploy bash "$ADMIN" enroll-cf-minter -x 2>&1)" || rc=$?
+    assert_exit "deploy enroll-cf-minter refuses a bad name" "$rc" "2"
+    assert_not_contains "no request for a bad name" "$(stub_log)" "admin request"
+    rc=0; out="$(printf 'tok-cf\n' | SUDO_USER=deploy bash "$ADMIN" enroll-cf-minter main 2>&1)" || rc=$?
+    assert_exit "deploy enroll-cf-minter ok" "$rc" "0"
+    assert_contains "deploy minter enrol requests approval, labelled" "$(stub_log)" "admin request admin --via deploy-ssh --op enroll-cf-minter main"
+    assert_contains "deploy minter enrol ran" "$(stub_log)" "opgate admin enroll-cf-minter main --request req-42 --token-file"
+    assert_not_contains "deploy minter token never in argv" "$(stub_log)" "tok-cf"
+    assert_eq "deploy minter token on stdin" "$(cat "$TMP/admin_stdin.enroll-cf-minter" 2>/dev/null)" "tok-cf"
     teardown
 }
 
@@ -1198,6 +1223,7 @@ test_ssh_allows
 test_test_mode_guards
 test_deploy_sudo_allowlist
 test_deploy_enroll_token
+test_deploy_enroll_cf_minter
 test_install_bad_commit
 test_build_source_rejected
 test_install_consume_refuses

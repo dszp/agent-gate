@@ -548,6 +548,9 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			answered = append(answered, "arm")
 		}
 		b.clearUnlockRequests(answered, pk.ID)
+		if p.Unlock.Arm > 0 {
+			b.cfVerifyAtArm()
+		}
 	}
 	if failed {
 		if p.Unlock != nil {

@@ -1229,6 +1229,8 @@ func adminTitleOf(a approve.Payload, items *config.Items) string {
 	switch {
 	case op == "enroll-token" && len(args) == 2:
 		return "Enrol token · " + args[0] + " / " + args[1]
+	case op == "enroll-cf-minter" && len(args) == 1:
+		return "Enrol Cloudflare minter · " + args[0]
 	case op == "enroll-pushover":
 		return "Enrol Pushover token"
 	case (op == "ssh-import" || op == "ssh-new") && len(args) == 1:
