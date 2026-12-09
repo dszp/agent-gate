@@ -20,11 +20,12 @@ Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag
 - See [`docs/how-it-works.md`](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).
 
 **Before upgrading:**
+- `opgate-admin install <commit>` replaces only the Go binary. This release adds the admin verb `enroll-cf-minter`, so after you install it, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout. Until you do, the admin tool answers `unknown command: enroll-cf-minter`.
 - The item name `cf` is now reserved. If `items.toml` has an item named `cf`, rename it, or opgate does not load the items.
 - Per-change tokens record the IP filter they were minted with. A per-change token minted by a build from before this check has no recorded filter, so its first use after the upgrade ends it; request a new change. Changing a minter's `minted_ip`, including reordering its CIDRs, also ends live per-change tokens, and daily tokens mint again.
 - With `minted_ip = "egress"`, the probe's address family can differ from the one the client tool uses, and the `/32` or `/128` filter then refuses the token. Use CIDRs that cover both families. `"egress"` doesn't cover remote machines.
 - Cloudflare's own `cf` CLI keeps an OAuth login besides wrangler's. Run both `wrangler logout` and `cf auth logout`; both read `CLOUDFLARE_API_TOKEN`.
-- Some Cloudflare details were written from documentation and are unverified against a live account: the Workers permission group names, the per-Worker resource nesting, the IP-refusal code (9109), the text of a refused resource, and the 1Password API Credential field IDs. [Before first use, verify](broker/deploy/README.md#before-first-use-verify) lists them.
+- Some Cloudflare details were written from documentation and are unverified against a live account: the Workers permission group names, the per-Worker resource nesting, the text of a refused resource, and the 1Password API Credential field IDs. A live account confirmed that the deny-list groups appear in an account minter's listing and that code 9109 is the IP-refusal code. Cloudflare also returns 9109 for a bad or revoked token, so opgate reads the message as well: only "Cannot use the access token from location" is an IP refusal. [Before first use, verify](broker/deploy/README.md#before-first-use-verify) lists them.
 
 ## 0.1.0 — 2026-12-05
 

@@ -420,3 +420,43 @@ func TestMinterNeverPrintsToken(t *testing.T) {
 		t.Fatalf("json leaked: %s %v", b, err)
 	}
 }
+
+// Cloudflare answers code 9109 both for a caller outside the token's IP
+// condition and for a bad or revoked token. Only the message tells them apart.
+func TestIPRefusedNeedsLocationMessage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		msg    string
+		want   bool
+	}{
+		"location refusal":             {403, "Cannot use the access token from location: 192.0.2.10", true},
+		"location refusal, any case":   {403, "CANNOT USE THE ACCESS TOKEN FROM LOCATION: 192.0.2.10", true},
+		"invalid token, 401":           {401, "Invalid access token", false},
+		"invalid token, 403":           {403, "Invalid access token", false},
+		"location message, wrong code": {403, "", false},
+	} {
+		ae := &cfapi.APIError{Status: tc.status, Codes: []int{9109}, Message: tc.msg}
+		if name == "location message, wrong code" {
+			ae = &cfapi.APIError{Status: 403, Codes: []int{7003}, Message: "Cannot use the access token from location: 192.0.2.10"}
+		}
+		if got := cfapi.IPRefused(ae); got != tc.want {
+			t.Errorf("%s: IPRefused = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// A revoked minter must not read as an IP refusal, or the owner is told to
+// edit a filter that is not the problem.
+func TestRevokedMinterIsNotIPRefused(t *testing.T) {
+	s := cffake.New(t)
+	c := cfapi.NewHTTP(s.URL(), nil)
+	gone := cfapi.Minter{Kind: cfapi.KindAccount, AccountID: acct, Token: []byte("revoked-minter-value")}
+	_, err := c.Verify(context.Background(), gone)
+	var ae *cfapi.APIError
+	if !asAPI(err, &ae) || ae.Status != 401 || len(ae.Codes) != 1 || ae.Codes[0] != 9109 || ae.Message != "Invalid access token" {
+		t.Fatalf("want 401 code 9109 Invalid access token, got %v", err)
+	}
+	if cfapi.IPRefused(err) {
+		t.Error("an invalid token is classed as an IP refusal")
+	}
+}
