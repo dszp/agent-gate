@@ -57,6 +57,10 @@ var cfAccountID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 const cfLabelMax = 64
 
+// Active reports whether any minter is configured. A [cloudflare] section
+// with none leaves Cloudflare off everywhere: status, the page and lock cf.
+func (c *Cloudflare) Active() bool { return c != nil && len(c.Minters) > 0 }
+
 func loadCloudflare(r *rawCloudflare) (*Cloudflare, error) {
 	if r == nil {
 		return nil, nil

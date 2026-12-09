@@ -402,8 +402,8 @@ func (m *Manager) dropIdle() {
 // records are marked Deleting first. A delete Cloudflare refuses is kept
 // and retried by the next pass; Lock then returns an error naming how many.
 func (m *Manager) Lock(ctx context.Context, recordID string) error {
-	if m.d.Config() == nil {
-		// Cloudflare is not configured: nothing to lock, nothing written.
+	if !m.d.Config().Active() {
+		// No minter is configured: nothing to lock, nothing written.
 		return nil
 	}
 	arm := m.d.Arm()

@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -19,12 +20,14 @@ type cfLive struct {
 	snap   cfmint.Snapshot
 	locked []string
 	lockFn func(id string) error
+	items  *config.Items
 }
 
 func newCFLive(t *testing.T) *cfLive {
 	t.Helper()
 	l := &cfLive{}
 	l.env = newEnvWith(t, func(d *Deps) {
+		l.items = d.Items
 		d.Items.Cloudflare = &config.Cloudflare{HostLabel: "host-a", Minters: map[string]config.CFMinter{
 			"main":  {Name: "main", Kind: "account", Label: "Cloudflare: main", AccountID: cfAccount},
 			"other": {Name: "other", Kind: "user", Label: "Cloudflare: user"},
@@ -131,11 +134,21 @@ func TestStateCloudflareView(t *testing.T) {
 	if sc.Project != "/work/site" || sc.Mode != "daily" || sc.MinterLabel != "Cloudflare: main" || sc.Account != cfAccount {
 		t.Fatalf("scope = %+v", sc)
 	}
-	lineFor(t, sc.Lines, "Workers Editor")
-	// The approved scope shows what the pending row shows: the same lines.
-	if len(sc.Lines) != 2 {
-		t.Fatalf("scope lines = %+v", sc.Lines)
+	// The approved scope shows what the pending row shows: the same lines,
+	// each with the same group, resources and broad marks.
+	var pend cfStateJSON
+	l.json(l.do(http.MethodGet, "/api/state", nil), http.StatusOK, &pend)
+	if len(pend.Pending) != 1 || pend.Pending[0].CF == nil || len(sc.Lines) != len(pend.Pending[0].CF.Lines) || len(sc.Lines) != 2 {
+		t.Fatalf("scope lines = %+v, pending = %+v", sc.Lines, pend.Pending)
 	}
+	for i, got := range sc.Lines {
+		want := pend.Pending[0].CF.Lines[i]
+		if got.Group != want.Group || strings.Join(got.Resources, "|") != strings.Join(want.Resources, "|") ||
+			strings.Join(got.Broad, "|") != strings.Join(want.Broad, "|") || got.Unresolved != want.Unresolved {
+			t.Errorf("line %d (%s): approved %+v, pending %+v", i, want.Group, got, want)
+		}
+	}
+	lineFor(t, sc.Lines, "Workers Editor")
 	// No token value or minter secret exists in the state to leak, but the
 	// state must not carry anything shaped like one either.
 	for _, bad := range []string{"CLOUDFLARE_API_TOKEN", "Bearer"} {
@@ -205,6 +218,14 @@ func TestLockCFUnknownRecord(t *testing.T) {
 	// A broker that says not_found (the record ended meanwhile) is also 400.
 	l.lockFn = func(string) error { return &cfmint.Error{Word: "not_found", Detail: "no Cloudflare token rec-1"} }
 	l.json(l.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf", "what": "rec-1"}), http.StatusBadRequest, &out)
+	// A [cloudflare] section with no minter refuses the kind too, and
+	// CFLock is never called.
+	none := newCFLive(t)
+	none.items.Cloudflare = &config.Cloudflare{}
+	none.json(none.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf"}), http.StatusBadRequest, &out)
+	if len(none.locked) != 0 {
+		t.Fatalf("CFLock called with no minter: %v", none.locked)
+	}
 	// A page with no Cloudflare refuses the kind.
 	e := newEnv(t)
 	e.json(e.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf"}), http.StatusBadRequest, &out)
@@ -230,5 +251,26 @@ func TestChangeChipsWholeHours(t *testing.T) {
 		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 			t.Errorf("changeChips(%v, %v) = %v, want %v", tc.def, tc.max, got, tc.want)
 		}
+	}
+}
+
+// A lock that fails is audited as failed, whatever the error type.
+func TestLockCFFailureAudited(t *testing.T) {
+	l := newCFLive(t)
+	l.snap = cfmint.Snapshot{Tokens: []store.CFToken{{ID: "rec-1", Minter: "main", Project: "/a", Mode: "daily"}}}
+	var out struct{ Error string }
+	for _, err := range []error{errors.New("boom"), &cfmint.Error{Word: "unavailable", Detail: "1 token not deleted yet"}} {
+		l.lockFn = func(string) error { return err }
+		l.json(l.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf", "what": "rec-1"}), http.StatusBadGateway, &out)
+	}
+	events, _ := l.au.DecisionsSince(t0.Add(-time.Hour))
+	failed := 0
+	for _, e := range events {
+		if e.Type == "web-lock" && e.Tier == "cf" && e.Result == "failed" {
+			failed++
+		}
+	}
+	if failed != 2 {
+		t.Fatalf("%d failed web-lock events, want 2", failed)
 	}
 }

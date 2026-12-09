@@ -332,7 +332,9 @@ function cfStatus(tokens, waiting) {
   const g = el('div', {}, el('h3', {}, 'Cloudflare'));
   for (const t of tokens) {
     g.append(el('div', { class: 'card spread' },
-      el('div', {}, el('div', { class: 'title' }, `${t.title} · ${t.minterLabel || t.minter} · ${until(t.expires)}`)),
+      el('div', {}, el('div', { class: 'title' }, `${t.title} · ${t.minterLabel || t.minter} · ${until(t.expires)}`),
+        // Same marker a pending row gets: it shows here only because its remote is gone.
+        t.origin && !configured(t.origin) && el('div', { class: 'meta' }, `from ${t.origin} (remote, not configured)`)),
       el('button', { type: 'button', onclick: () => lock('cf', t.id) }, 'Lock')));
   }
   if (tokens.length) g.append(el('p', { class: 'hint' }, 'A locked token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
@@ -505,7 +507,7 @@ function renderCloudflare() {
   const sb = section('cf-scopes');
   if (!cf.scopes.length) sb.append(el('p', { class: 'empty' }, 'No Cloudflare scopes are approved.'));
   for (const sc of cf.scopes) {
-    const where = sc.origin ? `${originLabel(sc.origin)}: ${sc.title}` : sc.title;
+    const where = sc.origin ? `${originLabel(sc.origin)}${configured(sc.origin) ? '' : ' (remote, not configured)'}: ${sc.title}` : sc.title;
     sb.append(el('div', { class: 'card' },
       el('div', { class: 'spread' },
         el('div', { class: 'title' }, `${where} · ${sc.minterLabel || sc.minter} · ${sc.mode === 'daily' ? 'Daily' : sc.mode}`),
@@ -515,7 +517,7 @@ function renderCloudflare() {
   }
   const mb = section('cf-minters');
   for (const m of cf.minters) {
-    const failed = m.status !== 'active';
+    const failed = m.status === 'failed' || !!m.lastError; // an unverified minter is not a failure
     const day = (iso) => new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
     mb.append(el('div', { class: 'card' },
       el('div', { class: failed ? 'bad' : '' }, [m.label || m.name, m.kind, m.status, m.expires && `expires ${day(m.expires)}`].filter(Boolean).join(' · ')),

@@ -1319,8 +1319,8 @@ func TestCleanupDeferredUnderPRF(t *testing.T) {
 	wantCFDeleted(t, f, fake, id)
 }
 
-// statusAs sends "status" as the local caller, or as the remote mapRemote
-// set up when remote is true.
+// statusAs sends "status" as the remote caller mapRemote set up (the test
+// process's UID, mapped to a remote by the daemon's UID).
 func statusAs(t *testing.T, f *fixture) rpc.Resp {
 	t.Helper()
 	mf, err := os.Open(f.manifest)
@@ -1338,6 +1338,19 @@ func TestStatusCFOrigin(t *testing.T) {
 	f := newFixture(t)
 	if r := f.send(rpc.Req{Op: "status"}); r.CFConfigured || len(r.CF) != 0 {
 		t.Fatalf("no minter configured: %+v", r)
+	}
+	// A [cloudflare] section with no minter is the same as none: no status
+	// line, and "lock cf" is an unknown target that sets no lock.
+	putFile(t, f.items, "[cloudflare]\nhost_label = \"host-a\"\n", 0600)
+	f.stop()
+	f.start()
+	if r := f.send(rpc.Req{Op: "status"}); r.CFConfigured || len(r.CF) != 0 {
+		t.Fatalf("section without minters: %+v", r)
+	}
+	f.arm()
+	wantWord(t, lockOp(f, "cf"), "not_found")
+	if n := len(eventsOf(t, f, "lock")) + len(eventsOfAll(t, f, "lock-noop")); n != 0 {
+		t.Fatalf("%d lock events for lock cf with no minter", n)
 	}
 	f, _, _ = cfFixture(t)
 	if r := f.send(rpc.Req{Op: "status"}); !r.CFConfigured || len(r.CF) != 0 {

@@ -241,7 +241,7 @@ type cfScopeView struct {
 // the daemon wired nothing.
 func (s *server) cfState() *CFStateView {
 	cfg := s.d.Items.Cloudflare
-	if cfg == nil || len(cfg.Minters) == 0 || s.d.Cloudflare == nil {
+	if !cfg.Active() || s.d.Cloudflare == nil {
 		return nil
 	}
 	snap := s.d.Cloudflare()
@@ -289,7 +289,7 @@ func (s *server) cfState() *CFStateView {
 // empty record ID. The record must be one the page shows as live. The
 // Cloudflare calls run outside every broker lock.
 func (s *server) lockCF(w http.ResponseWriter, recordID string) {
-	if s.d.CFLock == nil || s.d.Cloudflare == nil {
+	if s.d.CFLock == nil || s.d.Cloudflare == nil || !s.d.Items.Cloudflare.Active() {
 		apiError(w, http.StatusBadRequest, "unknown lock target")
 		return
 	}
@@ -306,10 +306,12 @@ func (s *server) lockCF(w http.ResponseWriter, recordID string) {
 			apiError(w, http.StatusBadRequest, "unknown Cloudflare token")
 		case errors.As(err, &ce):
 			// Serving has stopped; the delete is retried by the broker.
-			ev.Result, ev.Detail = "error", strings.TrimSpace(recordID+" "+ce.Detail)
+			ev.Result, ev.Detail = "failed", strings.TrimSpace(recordID+" "+ce.Detail)
 			s.audit(ev)
 			apiError(w, http.StatusBadGateway, ce.Detail)
 		default:
+			ev.Result = "failed"
+			s.audit(ev)
 			apiError(w, http.StatusBadGateway, "the Cloudflare lock did not finish")
 		}
 		return

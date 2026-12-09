@@ -727,7 +727,7 @@ func (b *broker) cfStartupCleanup() {
 // name, "" for this host): a caller sees its own, never another's. Values
 // are never in the records. configured is false when no minter is set up.
 func (b *broker) cfStatus(origin string) (configured bool, out []rpc.CFStatus) {
-	if b.cfCfg.Load() == nil {
+	if !b.cfCfg.Load().Active() {
 		return false, nil
 	}
 	for _, t := range b.cf.Snapshot().Tokens {
@@ -751,7 +751,7 @@ func (b *broker) cfPageLock(recordID string) error {
 // cfLockOp is "lock cf": every daily and per-change token is deleted at
 // Cloudflare before the answer. It runs without b.mu (ruling F14).
 func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
-	if b.cfCfg.Load() == nil {
+	if !b.cfCfg.Load().Active() {
 		return failure("not_found", "unknown lock target")
 	}
 	had := slices.ContainsFunc(b.store.CF().Tokens, func(t store.CFToken) bool { return t.Mode == "daily" || t.Mode == "change" })
