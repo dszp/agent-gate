@@ -400,6 +400,16 @@ type CFStateView struct {
 	// AwaitingCleanup counts tokens opgate stopped serving but could not yet
 	// delete at Cloudflare.
 	AwaitingCleanup int `json:"awaitingCleanup"`
+	// ItemsLeft are stored-mode 1Password items opgate could not delete.
+	ItemsLeft []cfItemLeftView `json:"itemsLeft,omitempty"`
+}
+
+// cfItemLeftView is a stored token's item the owner must delete by hand:
+// Ref names it, Error is opgate's fixed classification of the failure.
+type cfItemLeftView struct {
+	Title string `json:"title"`
+	Ref   string `json:"ref"`
+	Error string `json:"error"`
 }
 
 // cfTokenView is one live token: Title is the project path or the change ID.
@@ -496,6 +506,13 @@ func (s *server) cfState() *CFStateView {
 			}
 		}
 		out.Scopes = append(out.Scopes, sv)
+	}
+	for _, l := range cfState.ItemsLeft {
+		title := l.Project
+		if p := remotePath(l.Project); p != "" {
+			title = p
+		}
+		out.ItemsLeft = append(out.ItemsLeft, cfItemLeftView{Title: visible(title), Ref: cfmint.StoredRef(l.Vault, l.Item), Error: visible(l.Error)})
 	}
 	return out
 }

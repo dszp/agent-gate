@@ -42,13 +42,36 @@ type StoredWriter interface {
 // to update no longer exists; Stored then creates a new one.
 var ErrItemNotFound = errors.New("the 1Password item was not found")
 
+// WriteFailure is a StoredWriter error whose text is a fixed classification
+// such as "op exit 1". It never carries op's output: that output is cut to a
+// line length before it is scrubbed, so an exact-match scrub of a value
+// could miss a truncated copy of it.
+type WriteFailure struct{ Class string }
+
+func (e *WriteFailure) Error() string { return e.Class }
+
+// writeClass is the only part of a writer error opgate records or logs.
+func writeClass(err error) string {
+	var wf *WriteFailure
+	switch {
+	case errors.Is(err, ErrItemNotFound):
+		return "item not found"
+	case errors.As(err, &wf):
+		return wf.Class
+	}
+	return "the write failed"
+}
+
 // StoredJob is one stored-mode mint. The caller opens the seal, loads the
 // approval's minter under Hold and reads the vault's project service-account
 // token into SAToken, all before it lets the seal close; Stored needs no
 // seal of its own. Stored releases Hold and zeroes SAToken when it returns.
+// ApprovedAt and Vault name the approval the job was started for: a job
+// whose approval has since been replaced or revoked does nothing.
 type StoredJob struct {
-	Project, Minter, Hold string
-	SAToken               []byte
+	Project, Minter, Hold, Vault string
+	ApprovedAt                   time.Time
+	SAToken                      []byte
 }
 
 // StoredName is "opgate <host-label> <label> stored <UTC date>", with the
@@ -89,16 +112,18 @@ func (m *Manager) Stored(ctx context.Context, job StoredJob) error {
 func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToken, error) {
 	st := m.d.Store.CF()
 	i := slices.IndexFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Project == job.Project })
-	if i < 0 || st.Scopes[i].Mode != "stored" {
-		return nil, &Error{"not_found", "no stored-mode Cloudflare approval for this project"}
+	if i < 0 {
+		return nil, nil
 	}
 	a := st.Scopes[i]
+	if a.Mode != "stored" || !a.ApprovedAt.Equal(job.ApprovedAt) || a.Vault != job.Vault || a.Minter != job.Minter {
+		// Replaced or revoked since the job started: the approval that
+		// replaced it has a job of its own, with its own vault's token.
+		return nil, nil
+	}
 	fail := func(me *Error) ([]store.CFToken, error) {
 		m.setStoredError(a, me)
 		return nil, me
-	}
-	if a.Minter != job.Minter {
-		return fail(&Error{"scope_changed", "the approval's minter changed before the mint"})
 	}
 	cfg := m.d.Config()
 	var mc config.CFMinter
@@ -168,7 +193,7 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToke
 	}
 	item.Credential = ""
 	if werr != nil {
-		detail := "the 1Password item could not be written: " + scrub(scrub(scrub(werr.Error(), tok), []byte(created.Value)), job.SAToken)
+		detail := "the 1Password item could not be written (" + writeClass(werr) + ")"
 		m.discard(ctx, am, rec, summary, "the 1Password item write failed")
 		return logFail(&Error{"mint_failed", detail})
 	}
@@ -203,7 +228,7 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToke
 		if made {
 			// An item this mint created holds a token that no longer
 			// exists; nothing else knows its ID.
-			_ = w.Delete(context.WithoutCancel(ctx), a.Vault, itemID)
+			m.deleteItem(context.WithoutCancel(ctx), w, a.Project, a.Minter, a.Vault, itemID)
 		}
 		return logFail(me)
 	}
@@ -248,3 +273,55 @@ func StoredFilterMatches(mc config.CFMinter, t store.CFToken) bool {
 
 // errStoredDaily is Daily's answer for a stored-mode approval.
 var errStoredDaily = &Error{"unsupported", "stored mode: list the token's ref in secrets and use opgate run"}
+
+// StoredItemJob deletes the item of a stored token opgate no longer keeps:
+// its approval was revoked, left stored mode, or moved to another vault.
+// Like StoredJob, the caller reads the item's vault's project
+// service-account token while the seal is open; DeleteStoredItem zeroes it.
+// Item is the ID opgate recorded, never one a caller named.
+type StoredItemJob struct {
+	Project, Minter, Vault, Item string
+	SAToken                      []byte
+}
+
+// DeleteStoredItem deletes job's item. A failure is audited and recorded
+// in ItemsLeft for the page.
+func (m *Manager) DeleteStoredItem(ctx context.Context, job StoredItemJob) {
+	defer zero(job.SAToken)
+	if m.d.Vault == nil {
+		m.itemLeft(job.Project, job.Minter, job.Vault, job.Item, "no 1Password writer")
+		return
+	}
+	m.deleteItem(ctx, m.d.Vault(job.SAToken), job.Project, job.Minter, job.Vault, job.Item)
+}
+
+// ItemLeft records, for the page and the audit log, a stored item that
+// could not be deleted, with why as a fixed classification.
+func (m *Manager) ItemLeft(project, minter, vault, item, why string) {
+	m.itemLeft(project, minter, vault, item, why)
+}
+
+func (m *Manager) deleteItem(ctx context.Context, w StoredWriter, project, minter, vault, item string) {
+	err := w.Delete(ctx, vault, item)
+	if err != nil && !errors.Is(err, ErrItemNotFound) {
+		m.itemLeft(project, minter, vault, item, writeClass(err))
+		return
+	}
+	m.d.Log(audit.Event{Type: "cf-delete", Result: "ok", Project: project, Detail: "the stored token's 1Password item",
+		CF: &audit.CF{Minter: minter, Mode: "stored", Vault: vault, Item: item}})
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		s.ItemsLeft = slices.DeleteFunc(s.ItemsLeft, func(l store.CFItemLeft) bool { return l.Vault == vault && l.Item == item })
+		return nil
+	})
+}
+
+func (m *Manager) itemLeft(project, minter, vault, item, why string) {
+	m.d.Log(audit.Event{Type: "cf-delete", Result: "failed", Project: project,
+		Detail: "the stored token's 1Password item could not be deleted (" + why + ")",
+		CF:     &audit.CF{Minter: minter, Mode: "stored", Vault: vault, Item: item}})
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		s.ItemsLeft = slices.DeleteFunc(s.ItemsLeft, func(l store.CFItemLeft) bool { return l.Vault == vault && l.Item == item })
+		s.ItemsLeft = append(s.ItemsLeft, store.CFItemLeft{Project: project, Vault: vault, Item: item, Error: why, At: m.d.Now().UTC()})
+		return nil
+	})
+}

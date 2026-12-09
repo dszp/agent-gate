@@ -303,7 +303,17 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if len(p.CFRevoke) == 0 {
 			return nil, nil
 		}
-		return &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, outcomes: map[string]refOutcome{}}, nil
+		plan := &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, outcomes: map[string]refOutcome{}}
+		if b.revokesStored(p.CFRevoke) && !b.seal.Unlocked() {
+			// Deleting a stored token's item needs its vault's service
+			// account, and its token the minter. The revoke stands without
+			// them: the token is marked at once, and an item that cannot
+			// be deleted is shown for the owner to delete by hand.
+			if _, err := b.unlockVerified(pk, prf, platform); err != nil {
+				b.log(audit.Event{Type: "seal", Result: "failed", Passkey: pk.ID, Detail: "open-for stored Cloudflare revoke: " + err.Error()})
+			}
+		}
+		return plan, nil
 	case "admin":
 		if id, ok := strings.CutPrefix(p.Admin, "remove-passkey "); ok {
 			return nil, b.removePasskey(pk, id)

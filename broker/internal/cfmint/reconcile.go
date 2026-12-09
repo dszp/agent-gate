@@ -234,6 +234,8 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 // deleteWhy names, for the audit log, why a pass deletes t.
 func deleteWhy(t store.CFToken, arm ArmState, now time.Time) string {
 	switch {
+	case t.Mode == "stored":
+		return "its stored approval was revoked or replaced"
 	case t.Mode == "daily" && arm.Until.IsZero():
 		return "the daily arm is off"
 	case t.Mode == "daily" && t.ArmEpoch != arm.Epoch, t.AllEpoch != arm.AllEpoch:

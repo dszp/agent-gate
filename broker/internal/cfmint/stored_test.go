@@ -119,7 +119,9 @@ func (r *rig) stored(project string) ([]byte, error) {
 		r.t.Fatal(err)
 	}
 	sa := []byte("ops_example-service-account")
-	return sa, r.m.Stored(context.Background(), cfmint.StoredJob{Project: project, Minter: "main", Hold: hold, SAToken: sa})
+	a := r.st.CF().Scopes[0]
+	return sa, r.m.Stored(context.Background(), cfmint.StoredJob{Project: project, Minter: "main", Hold: hold, SAToken: sa,
+		ApprovedAt: a.ApprovedAt, Vault: a.Vault})
 }
 
 func TestStoredApproveCreatesItem(t *testing.T) {
@@ -200,9 +202,9 @@ func TestStoredApproveCreatesItem(t *testing.T) {
 func TestStoredItemWriteFailureDeletesToken(t *testing.T) {
 	r := newRig(t, allGroups...)
 	r.storedApproval("/home/x/proj", "", 30)
-	r.vault.failAll = errors.New("op item create: ops_example-service-account was refused")
+	r.vault.failAll = &cfmint.WriteFailure{Class: "op exit 1"}
 	_, err := r.stored("/home/x/proj")
-	wantMintErr(t, err, "mint_failed", "1Password")
+	wantMintErr(t, err, "mint_failed", "1Password item could not be written (op exit 1)")
 	if live := r.fake.Live(); len(live) != 0 {
 		t.Fatalf("live = %+v", live)
 	}
@@ -218,6 +220,14 @@ func TestStoredItemWriteFailureDeletesToken(t *testing.T) {
 	}
 	if r.m.Held("main") {
 		t.Fatal("the minter is still held")
+	}
+	// A writer error of any other kind is reported by a fixed text, never
+	// its own.
+	r.vault.failAll = errors.New("op item create: ops_example-service-account was refused")
+	_, err = r.stored("/home/x/proj")
+	wantMintErr(t, err, "mint_failed", "1Password item could not be written (the write failed)")
+	if strings.Contains(err.Error(), "ops_example") || strings.Contains(r.allEvents(), "ops_example") {
+		t.Fatal("the writer's error text was repeated")
 	}
 }
 
@@ -262,11 +272,37 @@ func TestStoredNeedsNoSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.locked = true
-	err := r.m.Stored(context.Background(), cfmint.StoredJob{Project: "/home/x/proj", Minter: "main", Hold: "commit", SAToken: []byte("ops_x")})
+	a := r.st.CF().Scopes[0]
+	err := r.m.Stored(context.Background(), cfmint.StoredJob{Project: "/home/x/proj", Minter: "main", Hold: "commit", SAToken: []byte("ops_x"),
+		ApprovedAt: a.ApprovedAt, Vault: a.Vault})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(r.fake.Live()) != 1 || r.m.Held("main") {
 		t.Fatalf("live %d, held %v", len(r.fake.Live()), r.m.Held("main"))
+	}
+}
+
+// A job for an approval that has since been replaced does nothing: no mint,
+// no write, and no failure recorded on the approval that replaced it.
+func TestStoredStaleJobNoop(t *testing.T) {
+	r := newRig(t, allGroups...)
+	old := r.storedApproval("/home/x/proj", "", 90)
+	r.storedApproval("/home/x/proj", "", 30) // a second approval, later
+	if err := r.m.Load("main", "stale"); err != nil {
+		t.Fatal(err)
+	}
+	sa := []byte("ops_old-approval")
+	err := r.m.Stored(context.Background(), cfmint.StoredJob{Project: "/home/x/proj", Minter: "main", Hold: "stale", SAToken: sa,
+		ApprovedAt: old.ApprovedAt.Add(-time.Minute), Vault: old.Vault})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, calls := r.vault.snapshot()
+	if r.posts() != 0 || len(calls) != 0 || r.st.CF().Scopes[0].StoredError != "" || len(r.eventsOf("cf-mint")) != 0 {
+		t.Fatalf("a stale job acted: posts %d, calls %v, approval %+v", r.posts(), calls, r.st.CF().Scopes[0])
+	}
+	if r.m.Held("main") || strings.Trim(string(sa), "\x00") != "" {
+		t.Fatal("a stale job kept its hold or its token")
 	}
 }

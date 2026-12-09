@@ -1,7 +1,10 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +16,11 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
-const storedItemID = "ssssssssssssssssssssssssss"
+const (
+	storedItemID = "ssssssssssssssssssssssssss"
+	// secondVault is a second project vault the recording fake lists.
+	secondVault = "eeeeeeeeeeeeeeeeeeeeeeeeee"
+)
 
 // useRecordingOp installs testdata/fake-op as the broker's op binary and
 // returns the path of the log it writes.
@@ -181,7 +188,7 @@ func TestStoredVaultMustBeProject(t *testing.T) {
 			Mode: "stored", Vault: vault, Lifetime: lifetime}
 		return f.b.apply(time.Now(), approve.Payload{Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{d}}, f.key().pk, nil, "")
 	}
-	for name, vault := range map[string]string{"sensitive": testSensitive, "shared": sharedVault, "unknown": "eeeeeeeeeeeeeeeeeeeeeeeeee", "none": ""} {
+	for name, vault := range map[string]string{"sensitive": testSensitive, "shared": sharedVault, "unknown": "ffffffffffffffffffffffffff", "none": ""} {
 		if err := try(vault, 30*24*time.Hour); err == nil || !strings.Contains(err.Error(), "project vault") {
 			t.Errorf("%s vault: err = %v", name, err)
 		}
@@ -198,5 +205,164 @@ func TestStoredVaultMustBeProject(t *testing.T) {
 	d := approve.CFDecision{ID: row.ID, Kind: "scope", Project: row.Project, Minter: row.CFMinter, Digest: row.Digest, Mode: "daily", Vault: testVault}
 	if err := f.b.apply(time.Now(), approve.Payload{Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{d}}, f.key().pk, nil, ""); err == nil {
 		t.Error("a daily decision with a vault was accepted")
+	}
+}
+
+// opCalls is every argv the recording fake logged.
+func opCalls(t *testing.T, logPath string) []string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "ARGV ") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func hasCall(calls []string, want string) bool {
+	for _, c := range calls {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+const deleteStoredItem = "ARGV [item] [delete] [" + storedItemID + "] [--vault=" + testVault + "]"
+
+// approveNewScope changes the manifest to scope, queues the new row and
+// approves it with sel.
+func approveNewScope(t *testing.T, f *fixture, scope string, sel func(store.Pending) map[string]any) {
+	t.Helper()
+	setCFManifest(t, f, scope)
+	wantWord(t, cfToken(f), "scope_changed")
+	rows := cfRows(f)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	f.approve(f.key(), sel(rows[0]), nil)
+}
+
+// A narrower scope: the Worker alone, no route on the zone.
+const cfNarrowScope = `{"minter":"main","workers":{"api":["Workers Editor"]}}`
+
+func TestStoredRevokeDeletesTokenAndItem(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	eventually(t, "the minter is still held", func() bool { return !f.b.cf.Held("main") })
+	f.approve(f.key(), map[string]any{"cfRevoke": []string{"/example"}}, nil)
+	eventually(t, "the stored token was not deleted", func() bool { return len(fake.Live()) == 0 })
+	eventually(t, "the item was not deleted", func() bool { return hasCall(opCalls(t, logPath), deleteStoredItem) })
+	eventually(t, "the record was not removed", func() bool { return len(f.b.store.CF().Tokens) == 0 })
+	if cf := f.b.store.CF(); len(cf.Scopes) != 0 || len(cf.ItemsLeft) != 0 {
+		t.Fatalf("state = %+v", cf)
+	}
+	eventually(t, "no item delete event", func() bool {
+		for _, e := range eventsOf(t, f, "cf-delete") {
+			if e.CF != nil && e.CF.Item == storedItemID && e.Result == "ok" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestStoredToDailyDeletesStored(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	old := fake.Live()[0].ID
+	approveNewScope(t, f, cfNarrowScope, cfSelection)
+	eventually(t, "the stored token was not deleted", func() bool { return len(fake.Live()) == 0 })
+	eventually(t, "the item was not deleted", func() bool { return hasCall(opCalls(t, logPath), deleteStoredItem) })
+	eventually(t, "the stored record is still there", func() bool {
+		for _, tok := range f.b.store.CF().Tokens {
+			if tok.ID == old {
+				return false
+			}
+		}
+		return true
+	})
+	if a, _ := f.b.cfApprovalLocked("/example"); a.Mode != "daily" || a.StoredItem != "" {
+		t.Fatalf("approval = %+v", a)
+	}
+}
+
+func TestStoredNarrowedScopeRetiresOld(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	old := fake.Live()[0].ID
+	approveNewScope(t, f, cfNarrowScope, func(r store.Pending) map[string]any { return storedSelection(r, testVault, 30) })
+	eventually(t, "the old stored token is still live", func() bool {
+		live := fake.Live()
+		return len(live) == 1 && live[0].ID != old
+	})
+	edit := "ARGV [item] [edit] [" + storedItemID + "] [--vault=" + testVault + "] [--format=json]"
+	eventually(t, "the item was not updated", func() bool { return hasCall(opCalls(t, logPath), edit) })
+	if calls := opCalls(t, logPath); hasCall(calls, deleteStoredItem) {
+		t.Fatalf("op calls = %q", calls)
+	}
+	eventually(t, "the old record is still there", func() bool {
+		toks := f.b.store.CF().Tokens
+		return len(toks) == 1 && toks[0].ID != old
+	})
+}
+
+func TestStoredVaultChangeDeletesOldItem(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	f.b.mu.Lock()
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.discover(context.Background(), f.b.cfg, f.b.items); err != nil {
+		t.Fatal(err)
+	}
+	f.b.seal.Lock()
+	f.b.mu.Unlock()
+	old := fake.Live()[0].ID
+	approveNewScope(t, f, cfNarrowScope, func(r store.Pending) map[string]any { return storedSelection(r, secondVault, 30) })
+	eventually(t, "the old item was not deleted", func() bool { return hasCall(opCalls(t, logPath), deleteStoredItem) })
+	eventually(t, "the new item was not written", func() bool {
+		a, _ := f.b.cfApprovalLocked("/example")
+		return a.Vault == secondVault && a.StoredItem != ""
+	})
+	if !hasCall(opCalls(t, logPath), "ARGV [item] [create] [--vault="+secondVault+"] [--format=json] [-]") {
+		t.Fatalf("op calls = %q", opCalls(t, logPath))
+	}
+	eventually(t, "the old token is still live", func() bool {
+		live := fake.Live()
+		return len(live) == 1 && live[0].ID != old
+	})
+}
+
+func TestStoredItemDeleteFailureShown(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	putFile(t, filepath.Join(filepath.Dir(logPath), "fail-delete"), "", 0600)
+	f.approve(f.key(), map[string]any{"cfRevoke": []string{"/example"}}, nil)
+	eventually(t, "the stored token was not deleted", func() bool { return len(fake.Live()) == 0 })
+	eventually(t, "the failed item delete was not recorded", func() bool { return len(f.b.store.CF().ItemsLeft) == 1 })
+	left := f.b.store.CF().ItemsLeft[0]
+	if left.Project != "/example" || left.Vault != testVault || left.Item != storedItemID || left.Error != "op exit 3" {
+		t.Fatalf("left = %+v", left)
+	}
+	var failed bool
+	for _, e := range eventsOf(t, f, "cf-delete") {
+		if e.CF != nil && e.CF.Item == storedItemID && e.Result == "failed" {
+			failed = true
+			if strings.Contains(e.Detail, "project-token") || strings.Contains(e.Detail, "refused") {
+				t.Fatalf("op's output reached the audit detail: %q", e.Detail)
+			}
+		}
+	}
+	if !failed {
+		t.Fatal("no failed cf-delete event for the item")
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://"+testHost+"/api/state", nil)
+	req.RemoteAddr = "100.64.0.9:41000"
+	w := httptest.NewRecorder()
+	f.b.page.ServeHTTP(w, req)
+	if !strings.Contains(w.Body.String(), "op://"+testVault+"/"+storedItemID+"/credential") {
+		t.Fatalf("the page does not show the item left behind: %s", w.Body.String())
 	}
 }

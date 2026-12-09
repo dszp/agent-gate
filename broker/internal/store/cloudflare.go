@@ -75,12 +75,21 @@ type CFMinterStatus struct {
 	Groups                          []CFGroup
 }
 
+// CFItemLeft is a stored-mode token's 1Password item opgate tried to delete
+// and could not: the page asks the owner to delete it by hand. Error is a
+// fixed classification, never op's output.
+type CFItemLeft struct {
+	Project, Vault, Item, Error string
+	At                          time.Time
+}
+
 // CFState is everything cloudflare.json holds.
 type CFState struct {
-	Scopes  []CFScopeApproval
-	Tokens  []CFToken
-	Changes []CFChange
-	Minters map[string]CFMinterStatus
+	Scopes    []CFScopeApproval
+	Tokens    []CFToken
+	Changes   []CFChange
+	Minters   map[string]CFMinterStatus
+	ItemsLeft []CFItemLeft `json:",omitempty"`
 }
 
 func (c CFState) clone() CFState {
@@ -88,6 +97,8 @@ func (c CFState) clone() CFState {
 		Scopes:  slices.Clone(c.Scopes),
 		Tokens:  slices.Clone(c.Tokens),
 		Changes: slices.Clone(c.Changes),
+
+		ItemsLeft: slices.Clone(c.ItemsLeft),
 	}
 	for i := range out.Scopes {
 		out.Scopes[i].Scope = slices.Clone(out.Scopes[i].Scope)

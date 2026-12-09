@@ -184,8 +184,24 @@ func (r Runner) Run(ctx context.Context, token []byte, args []string, stdin []by
 	if strings.Contains(line, "does not have a field") || strings.Contains(line, "isn't an item in") || strings.Contains(line, "could not find an item") {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
 	}
-	return nil, fmt.Errorf("%s: %s", scrub(sub, token), msg)
+	code := -1
+	var xe *exec.ExitError
+	if errors.As(err, &xe) {
+		code = xe.ExitCode()
+	}
+	return nil, &ExitError{Code: code, msg: fmt.Sprintf("%s: %s", scrub(sub, token), msg)}
 }
+
+// ExitError is op failing for a reason other than a missing item. Its text
+// carries op's scrubbed first stderr line; Code is op's exit status, or -1
+// when op did not exit on its own. A caller that must not repeat op's output
+// reports Code alone.
+type ExitError struct {
+	Code int
+	msg  string
+}
+
+func (e *ExitError) Error() string { return e.msg }
 
 // Read resolves one op:// reference and returns the raw value.
 func (r Runner) Read(ctx context.Context, token []byte, ref string) ([]byte, error) {

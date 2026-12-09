@@ -5,15 +5,15 @@
 #   vault list         the fixture's project or sensitive vault
 #   item create        a fixed item ID, after reading the template on stdin
 #   item edit          {} after reading the template on stdin
-#   item delete        nothing
+#   item delete        nothing, or fails while $HOME/fail-delete exists
 #   item get, read     the fixture's example item and value
 mkdir -p "$HOME"
 log="$HOME/fake-op.log"
-{
-	printf 'ARGV'
-	for a in "$@"; do printf ' [%s]' "$a"; done
-	printf '\n'
-} >>"$log"
+# One write per line: concurrent calls (a create beside a delete) must not
+# interleave their lines.
+line="ARGV"
+for a in "$@"; do line="$line [$a]"; done
+printf '%s\n' "$line" >>"$log"
 stdin=""
 case "$1:$2" in
 item:create | item:edit)
@@ -22,11 +22,13 @@ item:create | item:edit)
 	;;
 esac
 case "$1:$2:$OP_SERVICE_ACCOUNT_TOKEN" in
-vault:*:project-token) printf '[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Example project"}]' ;;
+vault:*:project-token) printf '[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Example project"},{"id":"eeeeeeeeeeeeeeeeeeeeeeeeee","name":"Example deploy"}]' ;;
 vault:*:sensitive-token) printf '[{"id":"cccccccccccccccccccccccccc","name":"Example sensitive"}]' ;;
 item:create:project-token) printf '{"id":"ssssssssssssssssssssssssss","title":"stored","fields":[{"id":"credential","value":"not-parsed"}]}' ;;
 item:edit:project-token) printf '{}' ;;
-item:delete:project-token) ;;
+item:delete:project-token)
+	if [ -f "$HOME/fail-delete" ]; then echo "[ERROR] delete refused for $OP_SERVICE_ACCOUNT_TOKEN" >&2; exit 3; fi
+	;;
 item:get:*) printf '{"id":"%s","vault":{"id":"%s"},"title":"Example item","fields":[{"id":"password","label":"Password","value":"example-value"}]}' "$3" "${4#--vault=}" ;;
 read:*) printf 'example-value' ;;
 *) echo "fake-op: unexpected call $1 $2" >&2; exit 1 ;;

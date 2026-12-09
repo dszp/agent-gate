@@ -63,7 +63,7 @@ func checkStoredIDs(ids ...string) error {
 
 func (w cfStoredWriter) Create(ctx context.Context, vaultID string, item cfmint.StoredItem) (string, error) {
 	if err := checkStoredIDs(vaultID); err != nil {
-		return "", err
+		return "", &cfmint.WriteFailure{Class: "not a 1Password ID"}
 	}
 	tmpl, err := storedTemplate(item)
 	if err != nil {
@@ -75,20 +75,20 @@ func (w cfStoredWriter) Create(ctx context.Context, vaultID string, item cfmint.
 	// op echoes the created item, value included: only its ID is read.
 	defer clear(out)
 	if err != nil {
-		return "", err
+		return "", opClass(err)
 	}
 	var got struct {
 		ID string `json:"id"`
 	}
 	if json.Unmarshal(out, &got) != nil || checkStoredIDs(got.ID) != nil {
-		return "", errors.New("op item create: the answer named no item ID")
+		return "", &cfmint.WriteFailure{Class: "op named no item ID"}
 	}
 	return got.ID, nil
 }
 
 func (w cfStoredWriter) Update(ctx context.Context, vaultID, itemID string, item cfmint.StoredItem) error {
 	if err := checkStoredIDs(vaultID, itemID); err != nil {
-		return err
+		return &cfmint.WriteFailure{Class: "not a 1Password ID"}
 	}
 	tmpl, err := storedTemplate(item)
 	if err != nil {
@@ -98,18 +98,34 @@ func (w cfStoredWriter) Update(ctx context.Context, vaultID, itemID string, item
 	// op item edit takes a piped template without a "-".
 	out, err := w.run.Run(ctx, w.token, []string{"item", "edit", itemID, "--vault=" + vaultID, "--format=json"}, tmpl)
 	clear(out)
-	if errors.Is(err, opcli.ErrNotFound) {
-		return fmt.Errorf("%w: %v", cfmint.ErrItemNotFound, err)
-	}
-	return err
+	return opClass(err)
 }
 
 func (w cfStoredWriter) Delete(ctx context.Context, vaultID, itemID string) error {
 	if err := checkStoredIDs(vaultID, itemID); err != nil {
-		return err
+		return &cfmint.WriteFailure{Class: "not a 1Password ID"}
 	}
 	_, err := w.run.Run(ctx, w.token, []string{"item", "delete", itemID, "--vault=" + vaultID}, nil)
-	return err
+	return opClass(err)
+}
+
+// opClass reduces an op failure to what cfmint may record and log: a
+// missing item, a timeout, or op's exit status. op's stderr never leaves
+// here (ruling: the line is cut before it is scrubbed, so a scrub could
+// miss a truncated copy of a value).
+func opClass(err error) error {
+	var xe *opcli.ExitError
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, opcli.ErrNotFound):
+		return cfmint.ErrItemNotFound
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return &cfmint.WriteFailure{Class: "op timed out"}
+	case errors.As(err, &xe):
+		return &cfmint.WriteFailure{Class: fmt.Sprintf("op exit %d", xe.Code)}
+	}
+	return &cfmint.WriteFailure{Class: "op did not run"}
 }
 
 // cfStoredVault is cfmint's Deps.Vault: a writer bound to a service-account

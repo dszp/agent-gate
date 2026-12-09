@@ -574,6 +574,11 @@ function renderCloudflare() {
       sc.filterMismatch && el('p', { class: 'hint' }, "The minter's IP filter changed since this token was minted."),
       el('div', { class: 'cf' }, cfLines(sc))));
   }
+  for (const it of cf.itemsLeft || []) {
+    sb.append(el('div', { class: 'card' },
+      el('div', { class: 'bad' }, '1Password item ', field('code', 'ref', it.ref), ' could not be deleted; delete it by hand.'),
+      el('div', { class: 'meta' }, [it.title, it.error].filter(Boolean).join(' · '))));
+  }
   const mb = section('cf-minters');
   for (const m of cf.minters) {
     const failed = m.status === 'failed' || !!m.lastError; // an unverified minter is not a failure

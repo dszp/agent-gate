@@ -1453,6 +1453,13 @@ func needsSealed(p approve.Payload, x buildExtra) bool {
 	if p.Unlock != nil || len(p.CF) > 0 || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
 		return true
 	}
+	// Revoking a stored-mode scope deletes its item with the vault's
+	// service account, read through the seal.
+	for _, v := range x.cfRevoke {
+		if v != nil && v.Mode == "stored" {
+			return true
+		}
+	}
 	for _, id := range append(append([]string{}, p.Pending...), p.Once...) {
 		if row := x.pending[id]; row.Sensitive || (row.Ref != "" && !row.VerifiedRef) {
 			return true

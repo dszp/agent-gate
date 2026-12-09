@@ -676,6 +676,17 @@ func (b *broker) checkCFRevoke(projects []string) error {
 	return nil
 }
 
+// revokesStored reports whether a revoke names a stored-mode approval.
+// Needs b.mu.
+func (b *broker) revokesStored(projects []string) bool {
+	for _, project := range projects {
+		if a, ok := b.cfApproval(project); ok && a.Mode == "stored" {
+			return true
+		}
+	}
+	return false
+}
+
 // markDaily marks every daily token of project for deletion, so serving
 // stops at once and the cf worker deletes them (ruling F9). It reports
 // whether it marked any.
@@ -689,6 +700,25 @@ func markDaily(s *store.CFState, project string) bool {
 	}
 	return marked
 }
+
+// markStored marks every live stored token of project for deletion and
+// returns them. It runs when the approval they were minted from is revoked or
+// replaced by one that differs in scope, minter or vault, or leaves stored
+// mode: in the same write, so the old, possibly wider token never outlives
+// the decision, even if the new mint fails.
+func markStored(s *store.CFState, project string) []store.CFToken {
+	var out []store.CFToken
+	for i := range s.Tokens {
+		if t := &s.Tokens[i]; t.Project == project && t.Mode == "stored" && !t.Deleting {
+			t.Deleting = true
+			out = append(out, *t)
+		}
+	}
+	return out
+}
+
+// cfItemGone is a stored item that no approval refers to any more.
+type cfItemGone struct{ project, minter, vault, item string }
 
 // commitCF records the plan's Cloudflare decisions: each approved scope
 // replaces the project's previous one, each approved change is recorded and
@@ -705,9 +735,21 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	var events []audit.Event
 	var changes []store.CFChange
 	var stored []cfStoredStart
+	var storedGone []store.CFToken
+	var itemsGone []cfItemGone
 	marked := false
 	err := cfUpdate(b.store, func(s *store.CFState) error {
-		events, changes, stored, marked = nil, nil, nil, false
+		events, changes, stored, storedGone, itemsGone, marked = nil, nil, nil, nil, nil, false
+		// dropStored ends prev's stored token, and its item unless keepItem.
+		dropStored := func(prev store.CFScopeApproval, keepItem bool) {
+			if prev.Mode != "stored" {
+				return
+			}
+			storedGone = append(storedGone, markStored(s, prev.Project)...)
+			if !keepItem && prev.StoredItem != "" {
+				itemsGone = append(itemsGone, cfItemGone{prev.Project, prev.Minter, prev.Vault, prev.StoredItem})
+			}
+		}
 		for _, a := range plan.cf {
 			if a.d.Kind == "change" {
 				c := store.CFChange{ID: a.d.ID, Project: a.d.Project, Origin: a.origin, Minter: a.d.Minter, Digest: a.d.Digest,
@@ -728,9 +770,15 @@ func (b *broker) commitCF(plan *applyPlan) error {
 					marked = true
 				}
 				// The same vault keeps its item: the new token is written
-				// over the old one.
-				if prev.Mode == "stored" && a.d.Mode == "stored" && prev.Vault == a.d.Vault {
+				// over the old one. The old token goes now unless the new
+				// approval is the same scope, minter and vault; then the
+				// new mint retires it once its own token is written.
+				sameVault := prev.Mode == "stored" && a.d.Mode == "stored" && prev.Vault == a.d.Vault
+				if sameVault {
 					item = prev.StoredItem
+				}
+				if !sameVault || prev.Digest != a.d.Digest || prev.Minter != a.d.Minter {
+					dropStored(prev, sameVault)
 				}
 				s.Scopes = slices.Delete(s.Scopes, i, i+1)
 			}
@@ -758,6 +806,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 			if markDaily(s, project) {
 				marked = true
 			}
+			dropStored(old, false)
 			events = append(events, audit.Event{Type: "cf-scope-revoke", Result: "ok", Passkey: plan.pk.ID, Project: project,
 				CF: &audit.CF{Minter: old.Minter, Scope: cfmint.ScopeSummary(old, s.Minters[old.Minter]), Mode: old.Mode}})
 		}
@@ -769,8 +818,18 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	for _, e := range events {
 		b.log(e)
 	}
-	if marked {
+	// A marked stored token is deleted by the next pass, through a minter
+	// in memory: held now, while the seal may be open, under the token's
+	// own reason, which the delete releases. With the seal closed the
+	// record waits for cleanup at the next opening.
+	for _, t := range storedGone {
+		_ = b.cf.Load(t.Minter, cfmint.TokenReason(t.ID))
+	}
+	if marked || len(storedGone) > 0 {
 		b.kickCF()
+	}
+	for _, g := range itemsGone {
+		b.startItemDelete(g)
 	}
 	for _, c := range changes {
 		// Held only now that the change is recorded, while the seal is
@@ -788,6 +847,31 @@ func (b *broker) commitCF(plan *applyPlan) error {
 		b.startStored(st)
 	}
 	return nil
+}
+
+// startItemDelete deletes a stored item no approval refers to any more. As
+// for startStored, the vault's project service-account token is read now,
+// while the seal is open, and the goroutine only deletes the recorded item
+// ID and zeroes the token. A seal that is closed, or a vault that is no
+// longer a project vault, leaves the item for the owner to delete by hand.
+// Needs b.mu.
+func (b *broker) startItemDelete(g cfItemGone) {
+	key, err := b.projectVault(g.vault)
+	if err != nil {
+		b.cf.ItemLeft(g.project, g.minter, g.vault, g.item, "the vault is no longer a project vault")
+		return
+	}
+	sa, err := b.seal.Get(tokenName(b.cfg, key))
+	if err != nil {
+		b.cf.ItemLeft(g.project, g.minter, g.vault, g.item, "the vault's service-account token could not be read")
+		return
+	}
+	job := cfmint.StoredItemJob{Project: g.project, Minter: g.minter, Vault: g.vault, Item: g.item, SAToken: sa}
+	go func() {
+		ctx, cancel := context.WithTimeout(b.ctx, cfStoredTimeout)
+		defer cancel()
+		b.cf.DeleteStoredItem(ctx, job)
+	}()
 }
 
 // cfStoredStart is a stored-mode approval commitCF recorded, and the row it
@@ -835,7 +919,7 @@ func (b *broker) startStored(st cfStoredStart) {
 		fail("the minter could not be held: " + cfErrText(err))
 		return
 	}
-	job := cfmint.StoredJob{Project: a.Project, Minter: a.Minter, Hold: hold, SAToken: sa}
+	job := cfmint.StoredJob{Project: a.Project, Minter: a.Minter, Hold: hold, SAToken: sa, ApprovedAt: a.ApprovedAt, Vault: a.Vault}
 	go func() {
 		ctx, cancel := context.WithTimeout(b.ctx, cfStoredTimeout)
 		defer cancel()
