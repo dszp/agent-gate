@@ -318,6 +318,74 @@ The page's Unlock section opens open access for this host and for each remote ma
 
 opgate is built with CGO disabled, so it looks up a caller's UID in `/etc/passwd` only. A caller whose UID is not there is refused with `unsupported`, "caller account unknown", because opgate can't tell it is not an `opgate-r-*` relay user. This refuses callers in the `opgate-clients` group whose accounts come from LDAP, SSSD or systemd-homed, and containers running as a subordinate UID. Give such a caller a local `/etc/passwd` entry, or run it as a local user.
 
+## 11. Add Cloudflare minters (optional)
+
+A minter is a Cloudflare token that opgate uses only to create other tokens. Cloudflare support stays off until `items.toml` configures one. Each minter bounds what opgate can grant: Cloudflare refuses a token that has more permission than the token that creates it.
+
+### Create the minter
+
+Create one minter for each Cloudflare account, or one for your user.
+
+- **`account` minter (the default).** In the Cloudflare dashboard, create an account-owned token. Give it Account API Tokens Write (shown as "Account API Tokens Edit"), Zone Read, and every permission group you will let opgate grant, such as Workers Scripts, Workers Routes or DNS. opgate mints account-owned tokens, which don't depend on any user staying a member. It allows one minter per account.
+- **`user` minter.** Create a user token from the "Create additional tokens" template (API Tokens Write), and add Zone Read and the groups you will grant. It mints user tokens, which can span every account the user belongs to, and it can grant anything the user can do, so keep its permissions narrow. Use it only for APIs that accept only user tokens, such as the Workers Builds API.
+
+Optionally, restrict the minter to this host's public IP in the dashboard. If that IP later changes, Cloudflare refuses the minter until you edit its IP filter there; the token itself doesn't change. The page and `mint_failed` then say `minter refused from <ip>; edit the minter's IP filter in the Cloudflare dashboard`.
+
+### Configure and enrol
+
+Add a `[cloudflare]` section and a minter to `items.toml`, as in [`../examples/items.toml`](../examples/items.toml), and install it as in step 5. `host_label` is required with a minter and appears in every token name. The minter's `label` and `kind` are required; `account_id` is required for `account` and refused for `user`. The item name `cf` is reserved.
+
+```toml
+[cloudflare]
+host_label = "host-a"
+
+[cloudflare.minter.main]
+kind = "account"
+label = "Cloudflare: main account"
+account_id = "<account-id>"
+minted_ip = "none"
+```
+
+`minted_ip` sets the client IP filter on the tokens the minter creates: `"none"` (the default), a list of CIDRs such as `["192.0.2.0/24", "2001:db8::/32"]`, or `"egress"`, which filters local callers' tokens to this host's public address. `"egress"` doesn't cover remote machines, and on a dual-stack host the probe's address family may differ from the one the client tool uses, so the `/32` or `/128` filter that `"egress"` sets refuses the token. Use CIDRs that cover both families. Reordering the CIDRs ends live per-change tokens (see the [changelog](../../CHANGELOG.md)).
+
+The `[cloudflare]` section also takes `change_default` (2h) and `change_max` (12h) in whole hours, `stored_default` (90d) and `stored_max` (365d at most) in whole days, `stored_tags`, and `deny`, a list of extra permission-group names to refuse.
+
+Enrol the minter's token the way you enrol a service-account token. It needs a page approval that names the minter, and in PRF-only mode a passkey with a PRF wrap:
+
+```bash
+opgate-admin enroll-cf-minter main
+```
+
+It prints `minter saved` and `status: <result>`. opgate verifies the minter at enrolment and at each daily arm, and the page shows its kind, status and expiry. The token is saved even when verification fails.
+
+### Roll out
+
+1. Enrol one `account` minter, approve one project's scope, and deploy with it in daily mode.
+2. Move the remaining projects over.
+3. On the host, run `wrangler logout` and `cf auth logout`, and delete any Cloudflare API token kept in a plain file. Both CLIs keep their own OAuth login, which bypasses opgate. Both read `CLOUDFLARE_API_TOKEN`, so `opgate cf run` works with either.
+
+### Stored mode
+
+Stored mode writes a longer-lived token to a project vault. The owner picks it, a project vault and a lifetime on the approval page. The vault must be one that a single account's `project` service-account token reaches and no `shared` or `sensitive` token does. Enrol that account's `project` token first (step 4).
+
+- opgate writes an API Credential item with the token in `credential`, the project and minter in the notes and the `stored_tags` tags. The project lists the ref the page shows, `op://<vault>/<item>/credential`, in `secrets` and runs `opgate run`.
+- opgate refreshes the token while the daily arm is on, when less than 20% of its lifetime is left. It writes the new token into the same item and then deletes the old one.
+- Revoking the approval on the page deletes the token and then the item. If an item delete fails, the page lists the item under approved scopes, and opgate retries whenever the seal is open.
+- While `op` keeps timing out, each hourly attempt can leave one more live recorded stored token. The first successful write retires all of them.
+- An unclear item create can leave a duplicate item that holds a dead token. Delete it in 1Password.
+- A crash can leave a stored-named token at Cloudflare until it expires. The Cloudflare dashboard lists it as `opgate <host-label> <project> stored <date>`.
+
+### Before first use, verify
+
+Some Cloudflare and 1Password details were taken from documentation and could not be tested against a live account. Before you rely on a minter, run one project mint and one per-change mint against a real account, and check these:
+
+- The Workers permission group names: opgate uses `Workers Editor`, `Workers Routes Write` and `Workers Admin`. Compare them with the groups the minter lists. If they differ, scopes naming them answer `scope_unsupported`.
+- The resource key for one Worker. opgate nests a per-Worker grant under the account's Workers resource; confirm that Cloudflare accepts it and that the token can't touch a second Worker. If Cloudflare rejects it, the mint fails with an error; opgate doesn't widen the grant.
+- The IP-refusal error code, 9109. opgate reads it to tell a minter blocked by its IP filter from other refusals.
+- The text of Cloudflare's refusal of a resource it can't scope. opgate answers `scope_unsupported` by recognising that message; if the wording differs, the refusal shows as `mint_failed`.
+- The client IP condition. opgate sends `request.ip` and reads either that or `request_ip`. With `minted_ip = "egress"`, it learns the host's address from the `ip=` line of `https://www.cloudflare.com/cdn-cgi/trace`; confirm the format.
+- The 1Password API Credential template: category `API_CREDENTIAL`, with the field IDs `credential` and `notesPlain`. Run `op item create` with a piped template, then `op item edit` the same way, and check that the item holds the token.
+
 ## Day-to-day changes
 
 ### Install a new build

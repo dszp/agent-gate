@@ -158,6 +158,10 @@ Inside a project's directory tree, refs in the manifest follow the project rules
 
 A project's identity is the path the client sends. Every agent runs as the same user, so any agent can claim any project. Approve a ref for a project only if you would let every agent on the host read it while the daily arm is on.
 
+#### Cloudflare tokens
+
+opgate can replace `wrangler login` with Cloudflare tokens that it mints for one job at a time. It holds a minting token (a minter) in its sealed store and never serves it. A project declares the Cloudflare access it needs under a `cloudflare` key in `.agents/vault.json`; the owner approves the scope once, by name, on the page; and `opgate cf run -- wrangler deploy` then mints a token for that scope while the daily arm is on. For wider work, `opgate cf request` asks for a token of its own, with a lifetime in hours and a Lock button. `opgate cf draft` proposes a scope from `wrangler.toml`. Stored mode, for jobs that need a longer-lived token, writes it to a project vault. A built-in deny list refuses permission groups such as API tokens, billing and account roles. Cloudflare stays off until you configure a minter under `[cloudflare]` in `items.toml`; see [`broker/examples/items.toml`](broker/examples/items.toml), [How opgate works](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).
+
 #### The approval page
 
 The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.

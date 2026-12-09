@@ -6,6 +6,27 @@ Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag
 
 ## Unreleased
 
+### Minted Cloudflare tokens (new)
+
+- opgate can mint Cloudflare API tokens for agents, so the owner can run `wrangler logout` and `cf auth logout` and remove `wrangler login` from the host. A minter, a Cloudflare token that can only create other tokens, is configured under `[cloudflare.minter.<name>]` in `items.toml`, enrolled with `opgate-admin enroll-cf-minter <name>`, and sealed like a service-account token. Cloudflare stays off until a minter is configured; with none, the page and `opgate status` look as before.
+- **Deploy tokens.** A project declares the access it needs under a `cloudflare` key in `.agents/vault.json`. The owner approves the scope once, with every permission group and resource named and broad grants marked. `opgate cf run -- <command>` and `opgate cf token` then mint a token for it while the daily arm is on. The token ends with the arm.
+- **Per-change tokens.** `opgate cf request --minter <name> --hours <n> -i scope.json` asks for a token of its own for wider work. Only the requesting project can use it, with `--change <id>`. It has its own Lock button and outlives the daily arm.
+- **`opgate cf draft`** proposes a scope from `wrangler.jsonc`, `wrangler.json` or `wrangler.toml`. It grants nothing.
+- **Stored mode** writes a longer-lived token (90 days by default, 365 at most) to an item in a project vault, and refreshes it while the daily arm is on. `lock` doesn't delete it; revoking the approval does.
+- **IP filters.** A minter's `minted_ip` sets a client IP filter on its tokens: `"none"`, a list of CIDRs, or `"egress"` for this host's public address.
+- A built-in deny list refuses permission groups for API tokens, account membership, billing and user identity.
+- New failure words: `scope_changed` (exit 79), `scope_denied` (80), `scope_unsupported` (81) and `mint_failed` (82). `opgate lock cf` deletes every daily and per-change token; `lock all` includes it. `opgate status` gains a `Cloudflare` line.
+- See [`docs/how-it-works.md`](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).
+
+**Before upgrading:**
+- The item name `cf` is now reserved. If `items.toml` has an item named `cf`, rename it, or opgate does not load the items.
+- Per-change tokens record the IP filter they were minted with. A per-change token minted by a build from before this check has no recorded filter, so its first use after the upgrade ends it; request a new change. Changing a minter's `minted_ip`, including reordering its CIDRs, also ends live per-change tokens, and daily tokens mint again.
+- With `minted_ip = "egress"`, the probe's address family can differ from the one the client tool uses, and the `/32` or `/128` filter then refuses the token. Use CIDRs that cover both families. `"egress"` doesn't cover remote machines.
+- After a restart under `require_prf`, minted tokens stay at Cloudflare until the seal next opens or they expire (when the daily arm would have ended, or at most `change_max` for a per-change token).
+- Cloudflare's own `cf` CLI keeps an OAuth login besides wrangler's. Run both `wrangler logout` and `cf auth logout`; both read `CLOUDFLARE_API_TOKEN`.
+- While `op` keeps timing out in stored mode, each hourly attempt can leave one more live recorded stored token, all retired at the first successful write. An unclear item create can leave a duplicate item that holds a dead token; delete it by hand. A crash can leave a stored-named token at Cloudflare until it expires.
+- Some Cloudflare details were written from documentation and are unverified against a live account: the Workers permission group names, the per-Worker resource nesting, the IP-refusal code (9109), the text of a refused resource, and the 1Password API Credential field IDs. [Before first use, verify](broker/deploy/README.md#before-first-use-verify) lists them.
+
 ## 0.1.0 — 2026-12-05
 
 This is the first tagged release. It covers everything built up to this date.
