@@ -50,6 +50,11 @@ type CFToken struct {
 	// minted_ip asks for now, so a config reload that changes the filter
 	// ends the token.
 	Filter []string
+	// Account is the account an account minter minted the token in, ""
+	// for a user minter's. A delete through a minter now configured for
+	// another account is not sent: that account would answer not found,
+	// which counts as deleted.
+	Account string `json:",omitempty"`
 }
 
 // CFChange is an approved per-change token request, kept until its Until

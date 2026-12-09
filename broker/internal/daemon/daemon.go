@@ -475,6 +475,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	httpServer := &http.Server{Handler: http.HandlerFunc(b.servePage), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second}
 	start(func() error { return httpServer.Serve(pageListener) })
 	// The listeners are up: deal with what the last run left at Cloudflare.
+	b.cfFlagMinters()
 	b.cfStartupCleanup()
 	defer func() {
 		cancel()

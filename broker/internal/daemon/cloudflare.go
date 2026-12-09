@@ -337,11 +337,13 @@ func (b *broker) checkCFScope(s cfscope.Scope) rpc.Resp {
 }
 
 // checkCFMinters refuses a config that removes a minter, or changes its
-// kind or account, while anything opgate keeps names it: an approved scope,
-// a per-change request that has not ended, a token record or a stored item
-// still to delete. Those tokens are deleted through the minter as
-// configured: without it they would never be, and through a minter moved to
-// another account a delete would answer not found, which counts as done.
+// kind or account, while anything opgate keeps names it (cfmint.MinterUses):
+// a token record, an approved scope, a per-change request neither locked
+// nor ended, or a stored item still to delete. Those tokens are deleted
+// through the minter as configured: without it they would never be, and
+// through a minter moved to another account a delete would answer not
+// found, which counts as done. A broker that starts with such a config is
+// flagged instead (cfFlagMinters).
 func checkCFMinters(old, next *config.Cloudflare, st store.CFState, now time.Time) error {
 	if old == nil {
 		return nil
@@ -356,26 +358,34 @@ func checkCFMinters(old, next *config.Cloudflare, st store.CFState, now time.Tim
 		if ok && n.Kind == o.Kind && n.AccountID == o.AccountID {
 			continue
 		}
-		var use string
-		switch {
-		case slices.ContainsFunc(st.Tokens, func(t store.CFToken) bool { return t.Minter == name }):
-			use = "a Cloudflare token"
-		case slices.ContainsFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Minter == name }):
-			use = "an approved Cloudflare scope"
-		case slices.ContainsFunc(st.Changes, func(c store.CFChange) bool { return c.Minter == name && now.Before(c.Until) }):
-			use = "an approved Cloudflare change"
-		case slices.ContainsFunc(st.ItemsLeft, func(l store.CFItemLeft) bool { return l.Minter == name }):
-			use = "a stored token's 1Password item awaiting deletion"
-		default:
+		u := cfmint.MinterUses(st, name, "", now)
+		if !u.Any() {
 			continue
 		}
 		verb := "removes"
 		if ok {
 			verb = "changes the kind or account of"
 		}
-		return fmt.Errorf("the config %s Cloudflare minter %q while %s uses it; revoke or lock what uses it first", verb, name, use)
+		return fmt.Errorf("the config %s Cloudflare minter %q while %s uses it; revoke or lock what uses it first", verb, name, u.What())
 	}
 	return nil
+}
+
+// cfFlagMinters runs at startup, where a config that checkCFMinters would
+// refuse cannot be: refusing to start would block every secret, not just
+// Cloudflare. Each minter the records need but the config lacks, or that
+// now names another account, gets one cf-minter-missing event with what
+// uses it, by count; the page shows it while it lasts. The records are
+// kept: a missing minter's tokens wait for cleanup, and a moved one's
+// deletes are not sent (cfmint deleteOne).
+func (b *broker) cfFlagMinters() {
+	for _, p := range cfmint.MinterProblems(b.cfCfg.Load(), b.store.CF(), time.Now()) {
+		detail := p.Use.String() + " use this minter, which the config no longer has"
+		if !p.Missing {
+			detail = p.Use.String() + " were made in another account than this minter's account_id"
+		}
+		b.log(audit.Event{Type: "cf-minter-missing", Result: "flagged", Detail: detail, CF: &audit.CF{Minter: p.Minter}})
+	}
 }
 
 // cfApproval returns the project's approved scope, if any. Needs b.mu.

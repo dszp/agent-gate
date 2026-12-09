@@ -1015,6 +1015,9 @@ type stateView struct {
 	Passkeys      []passkeyView `json:"passkeys"`
 	// Cloudflare is nil, and absent from the JSON, when no minter is configured.
 	Cloudflare *CFStateView `json:"cloudflare,omitempty"`
+	// CFMissingMinters is outside Cloudflare so it shows when the config
+	// has no minter left at all.
+	CFMissingMinters []cfMissingMinterView `json:"cfMissingMinters,omitempty"`
 }
 
 // sortedPending lists sensitive requests first, newest first within each.
@@ -1139,6 +1142,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	}
 
 	v.Cloudflare = s.cfState()
+	v.CFMissingMinters = s.cfMissingMinters()
 
 	pks := s.d.Store.Passkeys()
 	v.Enroll = len(pks) == 0

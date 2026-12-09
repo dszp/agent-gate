@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1500,5 +1502,152 @@ func TestReloadRemovesUnusedMinter(t *testing.T) {
 	}
 	if _, ok := f.b.cfCfg.Load().Minters["other"]; ok {
 		t.Fatal("the removed minter is still configured")
+	}
+}
+
+// A locked per-change request with no token strands nothing: it does not
+// hold its minter in the config until its Until. An unlocked one does.
+func TestReloadRemovesMinterOfLockedChange(t *testing.T) {
+	f, _, _ := cfFixture(t)
+	addChange := func(locked bool) {
+		if err := f.b.store.UpdateCF(func(s *store.CFState) error {
+			s.Changes = []store.CFChange{{ID: "example-change", Project: "/example", Minter: "other",
+				ApprovedAt: time.Now(), Until: time.Now().Add(12 * time.Hour), Locked: locked}}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addChange(false)
+	putFile(t, f.items, cfItems(cfTestAccount, true, false), 0600)
+	if err := reloadCF(f); err == nil || !strings.Contains(err.Error(), "change") {
+		t.Fatalf("reload with an unlocked change = %v", err)
+	}
+	addChange(true)
+	if err := reloadCF(f); err != nil {
+		t.Fatalf("reload with a locked, token-less change = %v", err)
+	}
+	if _, ok := f.b.cfCfg.Load().Minters["other"]; ok {
+		t.Fatal("the removed minter is still configured")
+	}
+}
+
+// pageStateBody is the page's /api/state as the owner's node sees it.
+func pageStateBody(t *testing.T, f *fixture) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "https://"+testHost+"/api/state", nil)
+	req.RemoteAddr = "100.64.0.9:41000"
+	w := httptest.NewRecorder()
+	f.b.page.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("state: %d %s", w.Code, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+type missingMinterState struct {
+	CFMissingMinters []struct {
+		Minter, Problem, Uses string
+	} `json:"cfMissingMinters"`
+}
+
+func missingMinters(t *testing.T, f *fixture) missingMinterState {
+	t.Helper()
+	var st missingMinterState
+	if err := json.Unmarshal([]byte(pageStateBody(t, f)), &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// minterMissingEvents is every cf-minter-missing event, by minter.
+func minterMissingEvents(t *testing.T, f *fixture) map[string]audit.Event {
+	t.Helper()
+	out := map[string]audit.Event{}
+	for _, e := range eventsOf(t, f, "cf-minter-missing") {
+		if e.CF == nil {
+			t.Fatalf("cf-minter-missing without a minter: %+v", e)
+		}
+		out[e.CF.Minter] = e
+	}
+	return out
+}
+
+// A broker that starts with a config missing a minter its records name
+// keeps the records, logs the minter once and shows it on the page, even
+// with no [cloudflare] section left at all.
+func TestStartupFlagsRemovedMinter(t *testing.T) {
+	for name, items := range map[string]string{
+		"minter removed":  cfItems(cfTestAccount, false, true),
+		"section removed": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, fake, id := mintedFixture(t)
+			putFile(t, f.items, items, 0600)
+			restartCF(f, fake)
+			f.b.cfFlagMinters()
+			f.b.cfStartupCleanup()
+			events := minterMissingEvents(t, f)
+			e, ok := events["main"]
+			if !ok || len(events) != 1 || e.Result != "flagged" || !strings.Contains(e.Detail, "1 token") || !strings.Contains(e.Detail, "1 approved scope") {
+				t.Fatalf("cf-minter-missing events: %+v", events)
+			}
+			st := missingMinters(t, f)
+			if len(st.CFMissingMinters) != 1 || st.CFMissingMinters[0].Minter != "main" || st.CFMissingMinters[0].Problem != "missing" {
+				t.Fatalf("page: %+v", st)
+			}
+			time.Sleep(100 * time.Millisecond)
+			cf := f.b.store.CF()
+			if len(cf.Tokens) != 1 || cf.Tokens[0].ID != id || len(cf.Scopes) != 1 || len(fake.Live()) != 1 {
+				t.Fatalf("records or the token went: tokens %d scopes %d live %d", len(cf.Tokens), len(cf.Scopes), len(fake.Live()))
+			}
+			if strings.Contains(e.Detail, cfTestAccount) {
+				t.Fatal("the account ID reached the audit detail")
+			}
+		})
+	}
+}
+
+// A broker that starts with an account minter moved to another account
+// sends no delete for the tokens made in the old one: the new account would
+// answer not found, which counts as deleted, and the records would go.
+func TestStartupFlagsRepointedMinter(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	putFile(t, f.items, cfItems("another-account", true, true), 0600)
+	restartCF(f, fake)
+	f.b.cfFlagMinters()
+	f.b.cfStartupCleanup()
+	events := minterMissingEvents(t, f)
+	if e, ok := events["main"]; !ok || len(events) != 1 || !strings.Contains(e.Detail, "another account") {
+		t.Fatalf("cf-minter-missing events: %+v", events)
+	}
+	st := missingMinters(t, f)
+	if len(st.CFMissingMinters) != 1 || st.CFMissingMinters[0].Problem != "account" {
+		t.Fatalf("page: %+v", st)
+	}
+	// The pass and a lock both try the delete; neither reaches Cloudflare.
+	eventually(t, "the minter was not loaded for cleanup", func() bool { return f.b.cf.Loaded("main") })
+	time.Sleep(100 * time.Millisecond)
+	_ = lockOp(f, "cf")
+	if n := fake.Calls("DELETE", "/"); n != 0 {
+		t.Fatalf("%d deletes reached Cloudflare", n)
+	}
+	cf := f.b.store.CF()
+	if len(cf.Tokens) != 1 || cf.Tokens[0].ID != id || len(cf.Scopes) != 1 || len(fake.Live()) != 1 {
+		t.Fatalf("records or the token went: tokens %d scopes %d live %d", len(cf.Tokens), len(cf.Scopes), len(fake.Live()))
+	}
+}
+
+func TestStartupCleanConfigFlagsNothing(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	restartCF(f, fake)
+	f.b.cfFlagMinters()
+	f.b.cfStartupCleanup()
+	wantCFDeleted(t, f, fake, id)
+	if events := minterMissingEvents(t, f); len(events) != 0 {
+		t.Fatalf("cf-minter-missing events: %+v", events)
+	}
+	if st := missingMinters(t, f); len(st.CFMissingMinters) != 0 {
+		t.Fatalf("page: %+v", st)
 	}
 }

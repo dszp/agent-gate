@@ -41,7 +41,7 @@ var decisionTypes = map[string]bool{
 	// reaches decisions.jsonl and a flood of refused requests cannot rotate
 	// the decisions out.
 	"cf-mint": true, "cf-extend": true, "cf-delete": true, "cf-serve": true,
-	"cf-scope-approve": true, "cf-scope-revoke": true, "cf-minter-verify": true,
+	"cf-scope-approve": true, "cf-scope-revoke": true, "cf-minter-verify": true, "cf-minter-missing": true,
 }
 
 // IsDecision reports whether e is copied to the decisions file.

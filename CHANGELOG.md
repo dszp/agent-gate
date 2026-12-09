@@ -14,6 +14,7 @@ Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag
 - **`opgate cf draft`** proposes a scope from `wrangler.jsonc`, `wrangler.json` or `wrangler.toml`. It grants nothing.
 - **Stored mode** writes a longer-lived token (90 days by default, 365 at most) to an item in a project vault, and refreshes it while the daily arm is on. `lock` doesn't delete it; revoking the approval does.
 - **IP filters.** A minter's `minted_ip` sets a client IP filter on its tokens: `"none"`, a list of CIDRs, or `"egress"` for this host's public address.
+- A reload can't remove a minter, or change its kind or account, while something still uses it. If opgate starts with such a config, it keeps the records, sends no delete into a changed account, logs `cf-minter-missing` and shows the minter on the page.
 - A built-in deny list refuses permission groups for API tokens, account membership, billing and user identity.
 - New failure words: `scope_changed` (exit 79), `scope_denied` (80), `scope_unsupported` (81) and `mint_failed` (82). `opgate lock cf` deletes every daily and per-change token; `lock all` includes it. `opgate status` gains a `Cloudflare` line.
 - See [`docs/how-it-works.md`](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).

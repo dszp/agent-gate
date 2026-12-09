@@ -537,6 +537,29 @@ func (s *server) cfState() *CFStateView {
 	return out
 }
 
+// cfMissingMinterView is a minter that records still name but the config
+// no longer gives as they were made: Problem is "missing" (not configured)
+// or "account" (configured for another account). Uses counts the records.
+type cfMissingMinterView struct {
+	Minter  string `json:"minter"`
+	Problem string `json:"problem"`
+	Uses    string `json:"uses"`
+}
+
+// cfMissingMinters checks the records against the config on every read, so
+// the entry goes once the minter is restored or what uses it is revoked.
+func (s *server) cfMissingMinters() []cfMissingMinterView {
+	var out []cfMissingMinterView
+	for _, p := range cfmint.MinterProblems(s.d.Items.Cloudflare, s.d.Store.CF(), s.d.Clock.Now()) {
+		problem := "account"
+		if p.Missing {
+			problem = "missing"
+		}
+		out = append(out, cfMissingMinterView{Minter: visible(p.Minter), Problem: problem, Uses: p.Use.String()})
+	}
+	return out
+}
+
 // lockCF is the page's Lock for one Cloudflare token, or for all with an
 // empty record ID. The record must be one the page shows as live. The
 // Cloudflare calls run outside every broker lock.

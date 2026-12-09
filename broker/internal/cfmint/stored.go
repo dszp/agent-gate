@@ -264,7 +264,7 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 		return fail(m.mintError(err, tok, policies))
 	}
 	event.CF.TokenID = created.ID
-	rec := store.CFToken{ID: created.ID, Minter: a.Minter, Name: name, Project: a.Project, Origin: a.Origin,
+	rec := store.CFToken{ID: created.ID, Minter: a.Minter, Account: am.AccountID, Name: name, Project: a.Project, Origin: a.Origin,
 		Mode: "stored", Expires: expires, IP: ip, Filter: cidrs}
 	// Recorded before the item holds it, beside the token it replaces, which
 	// stays live until the item holds this one. With no item recorded yet,

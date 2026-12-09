@@ -211,6 +211,15 @@ func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFT
 // memory and the token's hold on the minter all go; on failure the record
 // stays, marked Deleting, and so does the hold.
 func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToken, why string) bool {
+	if am.Kind == cfapi.KindAccount {
+		if acct := TokenAccount(m.d.Store.CF(), t); acct != "" && acct != am.AccountID {
+			// The minter now names another account, which would answer
+			// not found, counted as deleted. Keep the record; the startup
+			// check flagged the minter (MinterProblems).
+			m.delRetry[t.ID] = m.d.Now().Add(RetryEvery)
+			return false
+		}
+	}
 	if why == "" {
 		why = deleteWhy(t, m.d.Arm(), m.d.Now())
 	}

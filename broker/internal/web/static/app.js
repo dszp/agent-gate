@@ -560,11 +560,23 @@ function renderApproved() {
 }
 
 // renderCloudflare fills the approved-scope and minter sections; both stay
-// hidden when no minter is configured.
+// hidden when no minter is configured. The minter section also shows a
+// minter that records still need but the config no longer gives, even with
+// no minter configured at all (the [cloudflare] section removed).
 function renderCloudflare() {
   const cf = S.cloudflare;
+  const missing = S.cfMissingMinters || [];
   $('cf-scopes').hidden = !cf;
-  $('cf-minters').hidden = !cf;
+  $('cf-minters').hidden = !cf && !missing.length;
+  const mb = section('cf-minters');
+  for (const m of missing) {
+    // The records are kept: a missing minter's deletes wait for it, and a
+    // moved one's are not sent (the new account would answer not found).
+    const text = m.problem === 'missing'
+      ? `Minter ${m.minter} is missing from items.toml: restore it there, or revoke or lock what uses it.`
+      : `Minter ${m.minter} now names another account than its tokens were made in: restore its account_id in items.toml, or revoke or lock what uses it.`;
+    mb.append(el('div', { class: 'card' }, el('div', { class: 'bad' }, text), el('div', { class: 'meta' }, `Used by ${m.uses}`)));
+  }
   if (!cf) return;
   const sb = section('cf-scopes');
   if (!cf.scopes.length) sb.append(el('p', { class: 'empty' }, 'No Cloudflare scopes are approved.'));
@@ -591,7 +603,6 @@ function renderCloudflare() {
       el('div', { class: 'bad' }, '1Password item ', field('code', 'ref', it.ref), ' is not deleted yet. opgate retries while the seal is open, or you can delete it by hand.'),
       el('div', { class: 'meta' }, [it.title, it.error].filter(Boolean).join(' · '))));
   }
-  const mb = section('cf-minters');
   for (const m of cf.minters) {
     const failed = m.status === 'failed' || !!m.lastError; // an unverified minter is not a failure
     const day = (iso) => new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });

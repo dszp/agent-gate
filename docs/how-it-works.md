@@ -174,7 +174,9 @@ On a host with both IPv4 and IPv6, the address the probe sees may belong to the 
 
 `opgate lock cf` and `opgate lock all` delete every daily and per-change token at Cloudflare before they return. Restarting opgate also ends them: it keeps no unlock in memory, so it deletes the leftover tokens as soon as the sealed store can open. Under `require_prf` the store opens only with a passkey, so the tokens wait for the next arm, unlock or approval, and Cloudflare's own expiry ends them first if that comes sooner. The page shows "N Cloudflare tokens awaiting cleanup" until they are gone. opgate also sweeps expired tokens every hour.
 
-opgate deletes tokens through the minter that minted them, so it refuses a config reload that removes a minter, or changes its kind or account, while an approval, a change, a token or a stored item still uses it. Revoke or lock those first.
+opgate deletes tokens through the minter that minted them, so it refuses a config reload that removes a minter, or changes its kind or account, while an approval, an unlocked change, a token or a stored item still uses it. Revoke or lock those first.
+
+opgate still starts when `items.toml` already lacks such a minter, or names another account for it, because refusing to start would block every secret. It keeps the records, sends no delete for a token made in the minter's old account (the new account would answer "not found", which opgate would take as deleted), logs one `cf-minter-missing` event per minter, and shows the minter on the page. To clear it, restore the minter in `items.toml` and reload, or revoke or lock what uses it.
 
 ### Stored mode
 
