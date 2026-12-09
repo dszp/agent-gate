@@ -752,7 +752,13 @@ func TestDropWaitsForUnrecordedExtension(t *testing.T) {
 	if rec := r.records(); len(rec) != 1 || rec[0].ID != s.RecordID {
 		t.Fatalf("dropped before the extended expiry: %+v", rec)
 	}
+	// Within the clock-skew margin past it, still kept.
 	*now = end.Add(time.Minute)
+	r.m.Reconcile(context.Background())
+	if len(r.records()) != 1 {
+		t.Fatal("dropped within the margin after the extended expiry")
+	}
+	*now = end.Add(cfmint.DropMargin)
 	r.m.Reconcile(context.Background())
 	if rec := r.records(); len(rec) != 0 {
 		t.Fatalf("not dropped after the extended expiry: %+v", rec)

@@ -1717,7 +1717,7 @@ func TestReloadRefusesMoveAwayFromRecords(t *testing.T) {
 // A record whose minter is gone, or now reaches another account, is
 // dropped without a delete once Cloudflare has ended it at its expiry.
 func TestEndedRecordDroppedWithoutDelete(t *testing.T) {
-	past := func(s *store.CFState) { s.Tokens[0].Expires = time.Now().Add(-time.Minute) }
+	past := func(s *store.CFState) { s.Tokens[0].Expires = time.Now().Add(-cfmint.DropMargin - time.Minute) }
 	for name, items := range map[string]string{
 		"minter removed":  cfItems(cfTestAccount, false, true),
 		"section removed": "",

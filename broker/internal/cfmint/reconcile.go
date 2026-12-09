@@ -203,9 +203,10 @@ func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFT
 		}
 		return nil
 	})
+	st := m.d.Store.CF() // once, for every record's audit summary
 	failed := 0
 	for _, t := range recs {
-		if !m.deleteOne(ctx, am, t, why) {
+		if !m.deleteOne(ctx, am, st, t, why) {
 			failed++
 		}
 	}
@@ -215,13 +216,13 @@ func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFT
 // deleteOne deletes one recorded token. On success the record, the value in
 // memory and the token's hold on the minter all go; on failure the record
 // stays, marked Deleting, and so does the hold.
-func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToken, why string) bool {
+func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, st store.CFState, t store.CFToken, why string) bool {
 	if ok, _ := Reaches(am.Kind, am.AccountID, t); !ok {
 		// The minter is now another kind or names another account, which
 		// would answer not found, counted as deleted. Keep the record (the
 		// startup check flagged the minter) until Cloudflare has ended
 		// the token at its expiry.
-		if !m.d.Now().Before(LastExpiry(t)) {
+		if !m.d.Now().Before(LastExpiry(t).Add(DropMargin)) {
 			m.drop(t, "its minter's kind or account changed")
 			return true
 		}
@@ -232,7 +233,7 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 		why = deleteWhy(t, m.d.Arm(), m.d.Now())
 	}
 	event := audit.Event{Type: "cf-delete", Result: "ok", Project: t.Project, Detail: why,
-		CF: &audit.CF{TokenID: t.ID, Minter: t.Minter, Scope: m.summaryFor(t), Mode: t.Mode, Change: t.Change, Expires: t.Expires}}
+		CF: &audit.CF{TokenID: t.ID, Minter: t.Minter, Scope: summaryFor(st, t), Mode: t.Mode, Change: t.Change, Expires: t.Expires}}
 	if err := m.d.API.Delete(ctx, am, t.ID); err != nil {
 		event.Result, event.Detail = "failed", why+"; delete failed: "+scrub(err.Error(), am.Token)
 		m.d.Log(event)
@@ -254,7 +255,7 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 }
 
 // dropEnded drops, without a delete, each record past its last expiry
-// (LastExpiry) that no
+// (LastExpiry, plus DropMargin) that no
 // configured minter reaches: its minter is gone, or is now another kind or
 // names another account. Cloudflare ended the token at its expiry, and
 // nothing could delete it, so the record would stay forever. The caller
@@ -262,7 +263,7 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 func (m *Manager) dropEnded(now time.Time) {
 	cfg := m.d.Config()
 	for _, t := range m.d.Store.CF().Tokens {
-		if now.Before(LastExpiry(t)) {
+		if now.Before(LastExpiry(t).Add(DropMargin)) {
 			continue
 		}
 		var mc config.CFMinter
@@ -277,6 +278,10 @@ func (m *Manager) dropEnded(now time.Time) {
 		}
 	}
 }
+
+// DropMargin is how long past LastExpiry a record no minter reaches is kept
+// before it is dropped, for clock skew between this host and Cloudflare.
+const DropMargin = 5 * time.Minute
 
 // LastExpiry is the latest expiry Cloudflare may hold for t: its recorded
 // Expires, or an in-place update's that may have landed unrecorded.
@@ -325,9 +330,8 @@ func deleteWhy(t store.CFToken, arm ArmState, now time.Time) string {
 }
 
 // summaryFor is the audit scope summary of the approval or change a record
-// was minted from, while it stands.
-func (m *Manager) summaryFor(t store.CFToken) string {
-	st := m.d.Store.CF()
+// was minted from, while it stands in st.
+func summaryFor(st store.CFState, t store.CFToken) string {
 	if t.Mode == "change" {
 		if i := slices.IndexFunc(st.Changes, func(c store.CFChange) bool { return c.ID == t.Change }); i >= 0 {
 			return ChangeSummary(st.Changes[i], st.Minters[t.Minter])
@@ -367,7 +371,7 @@ func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) 
 	}
 	defer release()
 	event := audit.Event{Type: "cf-extend", Result: "ok", Project: t.Project,
-		CF: &audit.CF{TokenID: t.ID, Minter: t.Minter, Scope: m.summaryFor(t), Mode: t.Mode, Expires: arm.Until}}
+		CF: &audit.CF{TokenID: t.ID, Minter: t.Minter, Scope: summaryFor(m.d.Store.CF(), t), Mode: t.Mode, Expires: arm.Until}}
 	cur, err := m.d.API.Get(ctx, am, t.ID)
 	if err != nil {
 		if status(err) == http.StatusNotFound {

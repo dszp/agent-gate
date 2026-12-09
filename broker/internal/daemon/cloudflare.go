@@ -183,14 +183,14 @@ func (b *broker) cfVerifyAtArm() {
 			b.log(audit.Event{Type: "cf-minter-verify", Result: "failed", Detail: "minter " + name + " not verified at arm: " + cfErrText(err), CF: &audit.CF{Minter: name}})
 			continue
 		}
-		go func() {
+		b.bg.Go(func() {
 			defer b.cf.Release(name, cfArmReason)
 			ctx, cancel := context.WithTimeout(b.ctx, cfVerifyTimeout)
 			defer cancel()
 			if _, err := b.cf.Verify(ctx, name); err != nil {
 				b.log(audit.Event{Type: "cf-minter-verify", Result: "failed", Detail: "minter " + name + " not verified at arm: " + cfErrText(err), CF: &audit.CF{Minter: name}})
 			}
-		}()
+		})
 	}
 }
 
@@ -921,7 +921,8 @@ func (b *broker) commitCF(plan *applyPlan) error {
 		}
 		// The mint makes network calls: it runs outside b.mu, and records
 		// its own result (cf-mint, or MintError on the change).
-		go b.mintChange(c.ID)
+		id := c.ID
+		b.bg.Go(func() { b.mintChange(id) })
 	}
 	for _, st := range stored {
 		b.startStored(st)
@@ -947,11 +948,11 @@ func (b *broker) startItemDelete(g cfItemGone) {
 		return
 	}
 	job.SAToken = sa
-	go func() {
+	b.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(b.ctx, cfStoredTimeout)
 		defer cancel()
 		b.cf.DeleteStoredItem(ctx, job)
-	}()
+	})
 }
 
 // cfStoredStart is a stored-mode approval commitCF recorded, and the row it
@@ -1000,11 +1001,11 @@ func (b *broker) startStored(st cfStoredStart) {
 		return
 	}
 	job := cfmint.StoredJob{Project: a.Project, Minter: a.Minter, Hold: hold, SAToken: sa, ApprovedAt: a.ApprovedAt, Vault: a.Vault}
-	go func() {
+	b.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(b.ctx, cfStoredTimeout)
 		defer cancel()
 		_ = b.cf.Stored(ctx, job)
-	}()
+	})
 }
 
 // mintChange mints an approved change's token in the background.
@@ -1056,13 +1057,13 @@ func (b *broker) cfSealOpened() {
 		return
 	}
 	b.cf.LoadForCleanup()
-	go func() {
+	b.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(b.ctx, cfPassTimeout)
 		defer cancel()
 		if n := b.cf.Cleanup(ctx); n > 0 {
 			log.Printf("opgate: %d Cloudflare tokens await cleanup", n)
 		}
-	}()
+	})
 }
 
 // cfStartupCleanup deals with the last run's tokens at startup. With the

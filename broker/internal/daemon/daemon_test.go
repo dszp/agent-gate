@@ -138,6 +138,7 @@ func (f *fixture) start() {
 			<-done
 			<-workerDone
 			<-b.displayDone
+			b.bg.Wait()
 			if err := b.audit.Close(); err != nil {
 				f.t.Error(err)
 			}

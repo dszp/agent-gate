@@ -78,6 +78,11 @@ type broker struct {
 	grants             *grants.State
 	audit              *audit.Log
 	writeAudit         func(audit.Event) error
+	// bg tracks the goroutines the broker starts for Cloudflare work
+	// (verify at arm, change and stored mints, item deletes, cleanup). Run
+	// waits for it, outside b.mu, before the audit log closes; each one
+	// runs under b.ctx, so it ends soon after cancel.
+	bg                 sync.WaitGroup
 	salt               []byte
 	stateDir           string
 	pinOpBin           bool
@@ -459,6 +464,10 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	defer restoreLog()
 	b.log(audit.Event{Type: "startup", Result: "ok"})
 	defer b.log(audit.Event{Type: "shutdown", Result: "ok"})
+	// Before the worker and the listeners: the backfill gives legacy token
+	// records their minter's kind and account before anything can delete
+	// one, and the check flags what the config no longer reaches.
+	b.cfFlagMinters()
 	var wg sync.WaitGroup
 	results := make(chan error, 3)
 	start := func(fn func() error) {
@@ -475,7 +484,6 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	httpServer := &http.Server{Handler: http.HandlerFunc(b.servePage), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second}
 	start(func() error { return httpServer.Serve(pageListener) })
 	// The listeners are up: deal with what the last run left at Cloudflare.
-	b.cfFlagMinters()
 	b.cfStartupCleanup()
 	defer func() {
 		cancel()
@@ -484,6 +492,8 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		}
 		b.events.Close()
 		httpServer.Close()
+		// Outside b.mu: a background goroutine may need it to finish.
+		b.bg.Wait()
 		b.webMu.Lock()
 		defer b.webMu.Unlock()
 		b.mu.Lock()
@@ -505,6 +515,8 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		b.seal.Lock()
 		b.mu.Unlock()
 		wg.Wait()
+		// A request served before its listener stopped may have started one.
+		b.bg.Wait()
 	}()
 	for {
 		select {
