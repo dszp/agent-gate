@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
@@ -48,6 +50,7 @@ type Manager struct {
 	mu     sync.Mutex
 	loaded map[string][]byte              // decrypted minters
 	holds  map[string]map[string]struct{} // minter -> reasons to keep it loaded
+	seq    atomic.Uint64                  // private reasons for Verify
 }
 
 // New returns a Manager. Now defaults to time.Now.
@@ -58,25 +61,43 @@ func New(d Deps) *Manager {
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{}}
 }
 
-// Load reads the minter through the seal and caches it in memory, replacing
-// and zeroing any earlier copy. It makes no network call. A closed seal gives
-// the word "locked"; a minter that was never enrolled gives "not_enrolled".
-func (m *Manager) Load(minter string) error {
-	tok, err := m.d.Sealed(SealName(minter))
-	if err != nil {
-		if errors.Is(err, seal.ErrLocked) {
-			return &Error{"locked", "the seal is closed; the Cloudflare minter cannot be read"}
-		}
-		return &Error{"not_enrolled", "no Cloudflare minter is enrolled under " + minter}
-	}
-	if len(bytes.TrimSpace(tok)) == 0 {
-		zero(tok)
-		return &Error{"not_enrolled", "no Cloudflare minter is enrolled under " + minter}
-	}
+// Load puts the minter in memory and records reason as a reason to keep it
+// there, in one step, so nothing can drop it between the two. It reads the
+// seal only when the minter is not already cached and makes no network call.
+// Reasons are plain labels ("daily", "change <id>"); the same reason twice is
+// one reason. A closed seal gives the word "locked"; a minter never enrolled
+// gives "not_enrolled".
+func (m *Manager) Load(minter, reason string) error { return m.load(minter, reason, false) }
+
+// Reload is Load that always reads the seal again and replaces the cached
+// copy. Enrolment uses it after sealing a new token.
+func (m *Manager) Reload(minter, reason string) error { return m.load(minter, reason, true) }
+
+func (m *Manager) load(minter, reason string, force bool) error {
 	m.mu.Lock()
-	zero(m.loaded[minter])
-	m.loaded[minter] = tok
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if _, ok := m.loaded[minter]; !ok || force {
+		tok, err := m.d.Sealed(SealName(minter))
+		if err != nil {
+			switch {
+			case errors.Is(err, seal.ErrLocked):
+				return &Error{"locked", "the seal is closed; the Cloudflare minter cannot be read"}
+			case errors.Is(err, seal.ErrNotFound), errors.Is(err, os.ErrNotExist):
+				return &Error{"not_enrolled", "no Cloudflare minter is enrolled under " + minter}
+			}
+			return &Error{"mint_failed", "the Cloudflare minter could not be read"}
+		}
+		if len(bytes.TrimSpace(tok)) == 0 {
+			zero(tok)
+			return &Error{"not_enrolled", "no Cloudflare minter is enrolled under " + minter}
+		}
+		zero(m.loaded[minter])
+		m.loaded[minter] = tok
+	}
+	if m.holds[minter] == nil {
+		m.holds[minter] = map[string]struct{}{}
+	}
+	m.holds[minter][reason] = struct{}{}
 	return nil
 }
 
@@ -88,48 +109,20 @@ func (m *Manager) Loaded(minter string) bool {
 	return ok
 }
 
-// Hold records a reason to keep the minter in memory. Reasons are plain labels
-// ("daily", "change <id>"); the same reason held twice is one reason.
-func (m *Manager) Hold(minter, reason string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.holds[minter] == nil {
-		m.holds[minter] = map[string]struct{}{}
-	}
-	m.holds[minter][reason] = struct{}{}
-}
-
-// Release removes one reason. When none remain the minter is dropped from
-// memory and its bytes are zeroed; Release reports whether it was dropped.
+// Release removes one reason. Releasing a reason that is not held does
+// nothing. When the last reason goes the minter is dropped from memory and its
+// bytes zeroed; Release reports whether it dropped it.
 func (m *Manager) Release(minter, reason string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.holds[minter][reason]; !ok {
+		return false
+	}
 	delete(m.holds[minter], reason)
 	if len(m.holds[minter]) > 0 {
 		return false
 	}
 	delete(m.holds, minter)
-	return m.dropLocked(minter)
-}
-
-// Held reports whether any reason still keeps the minter in memory.
-func (m *Manager) Held(minter string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.holds[minter]) > 0
-}
-
-// DropIfIdle drops the minter unless a reason holds it.
-func (m *Manager) DropIfIdle(minter string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.holds[minter]) > 0 {
-		return false
-	}
-	return m.dropLocked(minter)
-}
-
-func (m *Manager) dropLocked(minter string) bool {
 	tok, ok := m.loaded[minter]
 	if !ok {
 		return false
@@ -139,7 +132,15 @@ func (m *Manager) dropLocked(minter string) bool {
 	return true
 }
 
-// token returns a private copy of the loaded minter. The caller clears it.
+// Held reports whether any reason still keeps the minter in memory.
+func (m *Manager) Held(minter string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.holds[minter]) > 0
+}
+
+// token returns a private copy of the loaded minter, nil if not loaded. The
+// caller clears it.
 func (m *Manager) token(minter string) []byte {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -161,17 +162,15 @@ func (m *Manager) Verify(ctx context.Context, minter string) (store.CFMinterStat
 	if mc.Name == "" {
 		return store.CFMinterStatus{}, &Error{"bad_request", "no Cloudflare minter is configured under " + minter}
 	}
-	defer m.DropIfIdle(minter)
-	if !m.Loaded(minter) {
-		if err := m.Load(minter); err != nil {
-			return store.CFMinterStatus{}, err
-		}
+	// Hold the minter under a private reason for the length of the check: it
+	// is never dropped under us, and never dropped from under anyone else.
+	reason := fmt.Sprintf("verify#%d", m.seq.Add(1))
+	if err := m.Load(minter, reason); err != nil {
+		return store.CFMinterStatus{}, err
 	}
+	defer m.Release(minter, reason)
 	tok := m.token(minter)
 	defer zero(tok)
-	if tok == nil {
-		return store.CFMinterStatus{}, &Error{"not_enrolled", "no Cloudflare minter is enrolled under " + minter}
-	}
 	st := m.check(ctx, mc, cfg.Deny, tok)
 	st.VerifiedAt = m.d.Now().UTC()
 	prev := m.d.Store.CF().Minters[minter]

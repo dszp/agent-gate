@@ -74,7 +74,38 @@ type Minter struct {
 	Name      string
 	Kind      Kind
 	AccountID string
-	Token     []byte // owned by the caller; cfapi never retains or clears it
+	Token     []byte `json:"-"` // owned by the caller; cfapi never retains or clears it
+}
+
+// minterView is Minter with the token masked. It has no methods, so printing
+// it cannot recurse into Minter's Format.
+type minterView struct {
+	Name      string
+	Kind      Kind
+	AccountID string
+	Token     string
+}
+
+func (m Minter) view() minterView {
+	return minterView{Name: m.Name, Kind: m.Kind, AccountID: m.AccountID, Token: "[redacted]"}
+}
+
+// Format prints the minter with its token masked under every verb and flag
+// (%v, %+v, %#v, %s, %x ...), so logging a Minter cannot leak the token.
+func (m Minter) Format(f fmt.State, _ rune) {
+	switch {
+	case f.Flag('#'):
+		_, _ = fmt.Fprint(f, m.GoString())
+	case f.Flag('+'):
+		_, _ = fmt.Fprintf(f, "%+v", m.view())
+	default:
+		_, _ = fmt.Fprintf(f, "%v", m.view())
+	}
+}
+
+// GoString is the %#v form, with the token masked.
+func (m Minter) GoString() string {
+	return fmt.Sprintf("cfapi.Minter{Name:%q, Kind:%q, AccountID:%q, Token:\"[redacted]\"}", m.Name, string(m.Kind), m.AccountID)
 }
 
 type PermissionGroup struct {

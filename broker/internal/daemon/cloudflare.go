@@ -15,6 +15,12 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
+// Hold reasons the daemon gives the minter manager.
+const (
+	cfEnrolReason = "enrol"
+	cfArmReason   = "arm-verify"
+)
+
 // cfVerifyTimeout bounds one enrolment or arm-time verification: two
 // Cloudflare calls, each with its own client timeout.
 const cfVerifyTimeout = 25 * time.Second
@@ -94,20 +100,24 @@ func (b *broker) enrollCFMinter(req AdminRequest, redeem func() AdminResponse) (
 	if err := b.seal.Put(cfmint.SealName(name), input); err != nil {
 		return "", nil, err
 	}
-	out := "minter saved\n"
-	// The token is saved whatever verification says, so a failure here is
-	// reported as the minter's status, never as a failed enrolment. Load
-	// replaces any copy a hold kept from an earlier token.
-	ctx, cancel := context.WithTimeout(b.ctx, cfVerifyTimeout)
-	defer cancel()
-	err := b.cf.Load(name)
-	if err == nil {
-		var st store.CFMinterStatus
-		if st, err = b.cf.Verify(ctx, name); err == nil {
-			return out + cfStatusLine(st), nil, nil
-		}
+	// The token is saved whatever verification says, so a failure is
+	// reported as the minter's status, never as a failed enrolment. Reload
+	// replaces any copy a hold kept from an earlier token. The network call
+	// is not made here: b.mu is held. verify runs once the caller releases it.
+	if err := b.cf.Reload(name, cfEnrolReason); err != nil {
+		return "minter saved\nstatus: not verified (" + cfErrText(err) + ")\n", nil, nil
 	}
-	return out + "status: not verified (" + cfErrText(err) + ")\n", nil, nil
+	*req.after = func() string {
+		defer b.cf.Release(name, cfEnrolReason)
+		ctx, cancel := context.WithTimeout(b.ctx, cfVerifyTimeout)
+		defer cancel()
+		st, err := b.cf.Verify(ctx, name)
+		if err != nil {
+			return "status: not verified (" + cfErrText(err) + ")\n"
+		}
+		return cfStatusLine(st)
+	}
+	return "minter saved\n", nil, nil
 }
 
 func hasMinter(cf *config.Cloudflare, name string) bool {
@@ -145,11 +155,12 @@ func (b *broker) cfVerifyAtArm() {
 		if !b.seal.Has(cfmint.SealName(name)) {
 			continue
 		}
-		if err := b.cf.Load(name); err != nil {
+		if err := b.cf.Load(name, cfArmReason); err != nil {
 			b.log(audit.Event{Type: "cf-minter-verify", Result: "failed", Detail: "minter " + name + " not verified at arm: " + cfErrText(err), CF: &audit.CF{Minter: name}})
 			continue
 		}
 		go func() {
+			defer b.cf.Release(name, cfArmReason)
 			ctx, cancel := context.WithTimeout(b.ctx, cfVerifyTimeout)
 			defer cancel()
 			if _, err := b.cf.Verify(ctx, name); err != nil {

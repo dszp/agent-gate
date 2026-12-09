@@ -42,6 +42,10 @@ type AdminRequest struct {
 	Input            []byte
 	Payload          approve.Payload
 	RequestID, Token string
+	// after, set by handleAdmin and ignored on the wire, lets an operation
+	// queue work to run once b.mu is released. The work's output is appended
+	// to a successful response; it always runs.
+	after *func() string
 }
 
 type AdminResponse struct {
@@ -167,7 +171,7 @@ func (b *broker) adminConn(c *net.UnixConn, peerUID func(*net.UnixConn) (int, er
 	_ = json.NewEncoder(c).Encode(resp)
 }
 
-func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
+func (b *broker) handleAdmin(req AdminRequest) (resp AdminResponse) {
 	if req.Op == "reload" {
 		if len(req.Args) != 0 && (len(req.Args) != 2 || !configKind(req.Args[0]) || !hash64.MatchString(req.Args[1])) {
 			return adminError(64, "reload takes an optional config kind and digest")
@@ -181,8 +185,17 @@ func (b *broker) handleAdmin(req AdminRequest) AdminResponse {
 		}
 		return AdminResponse{}
 	}
+	var after func() string
+	req.after = &after
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	defer func() {
+		b.mu.Unlock()
+		if after != nil {
+			if out := after(); resp.Code == 0 {
+				resp.Out += out
+			}
+		}
+	}()
 	if b.ctx.Err() != nil {
 		return adminError(71, "broker shutting down")
 	}

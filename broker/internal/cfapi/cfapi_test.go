@@ -401,3 +401,22 @@ func TestBadIDsNeverReachServer(t *testing.T) {
 		t.Errorf("bad account id: err=%v calls=%d", err, s.Calls("GET", ""))
 	}
 }
+
+func TestMinterNeverPrintsToken(t *testing.T) {
+	const tok = "cfm-super-secret-value"
+	m := cfapi.Minter{Name: "main", Kind: cfapi.KindAccount, AccountID: "acct", Token: []byte(tok)}
+	for _, v := range []any{m, &m} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%x", "%q", "%d"} {
+			out := fmt.Sprintf(verb, v)
+			if strings.Contains(out, tok) || strings.Contains(out, fmt.Sprintf("%x", tok)) {
+				t.Fatalf("%s leaked the token: %s", verb, out)
+			}
+			if !strings.Contains(out, "[redacted]") {
+				t.Fatalf("%s does not show the redaction: %s", verb, out)
+			}
+		}
+	}
+	if b, err := json.Marshal(m); err != nil || strings.Contains(string(b), "Token") || strings.Contains(string(b), tok) {
+		t.Fatalf("json leaked: %s %v", b, err)
+	}
+}

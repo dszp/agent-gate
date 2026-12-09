@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -201,5 +202,68 @@ func TestArmVerifiesMinters(t *testing.T) {
 	}
 	if strings.Contains(auditText(t, f), token) {
 		t.Fatal("minter value in the audit log")
+	}
+}
+
+// gated holds Verify until released, and records whether b.mu was free while
+// it ran.
+type gated struct {
+	cfapi.Client
+	b         *broker
+	entered   chan struct{}
+	release   chan struct{}
+	muWasFree bool
+}
+
+func (g *gated) Verify(ctx context.Context, m cfapi.Minter) (cfapi.Verified, error) {
+	if g.b.mu.TryLock() {
+		g.muWasFree = true
+		g.b.mu.Unlock()
+	}
+	close(g.entered)
+	<-g.release
+	return g.Client.Verify(ctx, m)
+}
+
+// The Cloudflare call during an enrolment must not run under b.mu: a slow
+// Cloudflare would stall every other request.
+func TestEnrollCFMinterVerifyRunsWithoutBrokerLock(t *testing.T) {
+	f, _, token := cfFixture(t)
+	g := &gated{Client: f.b.cfAPI, b: f.b, entered: make(chan struct{}), release: make(chan struct{})}
+	f.b.cfAPI = g
+	parts := requestCFEnroll(t, f, "main")
+	f.approve(f.key(), map[string]any{"approve": []string{parts[0]}}, nil)
+	done := make(chan AdminResponse, 1)
+	go func() {
+		done <- f.adminRPC(0, AdminRequest{Op: "enroll-cf-minter", Args: []string{"main"}, RequestID: parts[0], Token: parts[1], Input: []byte(token)})
+	}()
+	select {
+	case <-g.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("verify never started")
+	}
+	other := make(chan AdminResponse, 1)
+	go func() { other <- f.b.handleAdmin(AdminRequest{Op: "status"}) }()
+	select {
+	case r := <-other:
+		if r.Code != 0 {
+			t.Fatalf("status: %+v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("another admin request blocked behind the enrolment's Cloudflare call")
+	}
+	if !f.b.cf.Loaded("main") {
+		t.Fatal("minter must stay loaded while its verification runs")
+	}
+	close(g.release)
+	r := <-done
+	if r.Code != 0 || !strings.Contains(r.Out, "minter saved") || !strings.Contains(r.Out, "status: active") {
+		t.Fatalf("enroll: %+v", r)
+	}
+	if !g.muWasFree {
+		t.Fatal("b.mu was held during Verify")
+	}
+	if f.b.cf.Loaded("main") || f.b.cf.Held("main") {
+		t.Fatal("minter stayed in memory after the enrolment")
 	}
 }

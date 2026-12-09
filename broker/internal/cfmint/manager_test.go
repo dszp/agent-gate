@@ -180,34 +180,30 @@ func TestVerifyUnknownLockedAndNotEnrolled(t *testing.T) {
 
 func TestVerifyUsesLoadedMinterWithoutSeal(t *testing.T) {
 	r := newRig(t, allGroups...)
-	if err := r.m.Load("main"); err != nil {
+	if err := r.m.Load("main", "arm-verify"); err != nil {
 		t.Fatal(err)
-	}
-	if !r.m.Loaded("main") {
-		t.Fatal("Load did not cache")
 	}
 	r.locked = true // the seal closes before the network call runs
 	if st, err := r.m.Verify(context.Background(), "main"); err != nil || st.Status != "active" {
 		t.Fatalf("%+v %v", st, err)
 	}
-	if r.m.Loaded("main") {
-		t.Fatal("an idle minter stayed in memory after Verify")
+	if !r.m.Loaded("main") {
+		t.Fatal("Verify dropped a minter another caller holds")
+	}
+	if !r.m.Release("main", "arm-verify") || r.m.Loaded("main") {
+		t.Fatal("releasing the last reason must drop the minter")
 	}
 }
 
 func TestHoldReleaseBookkeeping(t *testing.T) {
 	r := newRig(t, allGroups...)
-	if err := r.m.Load("main"); err != nil {
-		t.Fatal(err)
+	for _, reason := range []string{"daily", "change abc", "change abc"} { // the same reason twice is one reason
+		if err := r.m.Load("main", reason); err != nil {
+			t.Fatal(err)
+		}
 	}
-	r.m.Hold("main", "daily")
-	r.m.Hold("main", "change abc")
-	r.m.Hold("main", "change abc") // the same reason twice is one reason
-	if !r.m.Held("main") {
+	if !r.m.Held("main") || !r.m.Loaded("main") {
 		t.Fatal("not held")
-	}
-	if r.m.DropIfIdle("main") || !r.m.Loaded("main") {
-		t.Fatal("a held minter was dropped")
 	}
 	if r.m.Release("main", "daily") || !r.m.Loaded("main") || !r.m.Held("main") {
 		t.Fatal("releasing one of two reasons dropped the minter")
@@ -215,14 +211,117 @@ func TestHoldReleaseBookkeeping(t *testing.T) {
 	if !r.m.Release("main", "change abc") || r.m.Loaded("main") || r.m.Held("main") {
 		t.Fatal("releasing the last reason must drop the minter")
 	}
-	// A held minter survives a Verify and a closed seal.
-	if err := r.m.Load("main"); err != nil {
+}
+
+// Releasing a reason nobody holds must not drop a minter that is loaded for
+// another reason, nor one that is loaded with no reason at all.
+func TestReleaseUnheldIsNoop(t *testing.T) {
+	r := newRig(t, allGroups...)
+	if r.m.Release("main", "ghost") {
+		t.Fatal("released a minter that was never loaded")
+	}
+	if err := r.m.Load("main", "daily"); err != nil {
 		t.Fatal(err)
 	}
-	r.m.Hold("main", "daily")
+	if r.m.Release("main", "ghost") || !r.m.Loaded("main") || !r.m.Held("main") {
+		t.Fatal("releasing an unheld reason changed state")
+	}
+}
+
+// An unrelated Verify, finishing while another caller holds the minter, must
+// leave it loaded: the old drop-if-idle misfired here.
+func TestVerifyLeavesOthersHoldAlone(t *testing.T) {
+	r := newRig(t, allGroups...)
+	if err := r.m.Load("main", "change abc"); err != nil {
+		t.Fatal(err)
+	}
 	r.locked = true
-	if _, err := r.m.Verify(context.Background(), "main"); err != nil || !r.m.Loaded("main") {
-		t.Fatalf("held minter lost after verify: %v", err)
+	for i := 0; i < 3; i++ {
+		if _, err := r.m.Verify(context.Background(), "main"); err != nil {
+			t.Fatal(err)
+		}
+		if !r.m.Loaded("main") || !r.m.Held("main") {
+			t.Fatalf("verify %d dropped a held minter", i)
+		}
+	}
+}
+
+// Overlapping verifies share one loaded copy; the last to finish drops it,
+// and none sees a missing minter.
+func TestOverlappingVerify(t *testing.T) {
+	r := newRig(t, allGroups...)
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if st, err := r.m.Verify(context.Background(), "main"); err != nil || st.Status != "active" {
+				errs <- fmt.Errorf("%+v %v", st, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if r.m.Loaded("main") || r.m.Held("main") {
+		t.Fatal("minter left in memory after the last verify")
+	}
+}
+
+func TestLoadErrorMapping(t *testing.T) {
+	r := newRig(t, allGroups...)
+	for name, tc := range map[string]struct {
+		err  error
+		word string
+	}{
+		"locked":     {seal.ErrLocked, "locked"},
+		"not found":  {seal.ErrNotFound, "not_enrolled"},
+		"no file":    {os.ErrNotExist, "not_enrolled"},
+		"other fail": {errors.New("disk exploded at /secret/path"), "mint_failed"},
+	} {
+		m := cfmint.New(cfmint.Deps{API: r.api, Store: r.st, Config: func() *config.Cloudflare { return r.cfg },
+			Sealed: func(string) ([]byte, error) { return nil, tc.err }, Log: func(audit.Event) {}})
+		err := m.Load("main", "x")
+		var ce *cfmint.Error
+		if !errors.As(err, &ce) || ce.Word != tc.word {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(err.Error(), "/secret/path") {
+			t.Fatalf("%s: underlying detail leaked: %v", name, err)
+		}
+		if m.Held("main") || m.Loaded("main") {
+			t.Fatalf("%s: a failed load left state", name)
+		}
+	}
+}
+
+func TestReloadReplacesCachedCopy(t *testing.T) {
+	r := newRig(t, allGroups...)
+	if err := r.m.Load("main", "enrol"); err != nil {
+		t.Fatal(err)
+	}
+	second := r.fake.AddMinter(cfapi.KindAccount, acct, allGroups...)
+	r.sealed[cfmint.SealName("main")] = []byte(second)
+	if err := r.m.Load("main", "other"); err != nil { // cached: no re-read
+		t.Fatal(err)
+	}
+	r.locked = true
+	if err := r.m.Reload("main", "enrol"); err == nil {
+		t.Fatal("Reload must read the seal")
+	}
+	r.locked = false
+	if err := r.m.Reload("main", "enrol"); err != nil {
+		t.Fatal(err)
+	}
+	r.locked = true
+	if st, err := r.m.Verify(context.Background(), "main"); err != nil || st.Status != "active" {
+		t.Fatalf("verify with the replacement: %+v %v", st, err)
+	}
+	if got := r.fake.Bearers("GET", "/accounts/"+acct+"/tokens/verify"); len(got) != 1 || got[0] != second {
+		t.Fatalf("verify used %v, want the replacement", got)
 	}
 }
 
