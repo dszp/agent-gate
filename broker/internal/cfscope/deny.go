@@ -68,11 +68,15 @@ type Denier struct {
 	names map[string]bool // normalised names
 }
 
-// NewDenier builds a Denier from the minter's groups. Every built-in and every
-// extra entry must match a group, by name or ID; one that does not is an
-// error naming it, because a deny entry that matches nothing can't be trusted
-// to catch anything.
-func NewDenier(groups []cfapi.PermissionGroup, extra []string) (*Denier, error) {
+// NewDenier builds a Denier from the groups the minter's permission_groups
+// listing offers; kind is the minter's. Every built-in that exists for that
+// kind, and every extra entry, must match a group, by name or ID; one that
+// does not is an error naming it, because a deny entry that matches nothing
+// can't be trusted to catch anything. A user-level built-in is not in an
+// account minter's listing, and Cloudflare cannot put a group the listing
+// does not offer on its tokens: for an account minter it needs no match,
+// and stays denied by name.
+func NewDenier(groups []cfapi.PermissionGroup, extra []string, kind cfapi.Kind) (*Denier, error) {
 	d := &Denier{ids: map[string]bool{}, names: map[string]bool{}}
 	byName := map[string][]cfapi.PermissionGroup{}
 	byID := map[string]cfapi.PermissionGroup{}
@@ -106,7 +110,7 @@ func NewDenier(groups []cfapi.PermissionGroup, extra []string) (*Denier, error) 
 		return nil
 	}
 	for _, n := range builtinSnap {
-		if err := match(n, n, ""); err != nil {
+		if err := match(n, n, ""); err != nil && (kind != cfapi.KindAccount || !cfapi.BuiltinUserLevel(n)) {
 			return nil, err
 		}
 	}

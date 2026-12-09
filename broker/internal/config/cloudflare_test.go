@@ -24,7 +24,7 @@ deny = ["Zone Settings Write", "DNS Write"]
 [cloudflare.minter.main]
 kind = "account"
 label = "Cloudflare: main account"
-account_id = "acct-main"
+account_id = "`+testAccount+`"
 
 [cloudflare.minter.personal]
 kind = "user"
@@ -42,7 +42,7 @@ label = "  Cloudflare: user  "
 		StoredDefault: 90 * 24 * time.Hour,
 		StoredMax:     365 * 24 * time.Hour,
 		Minters: map[string]CFMinter{
-			"main":     {Name: "main", Kind: "account", Label: "Cloudflare: main account", AccountID: "acct-main"},
+			"main":     {Name: "main", Kind: "account", Label: "Cloudflare: main account", AccountID: testAccount},
 			"personal": {Name: "personal", Kind: "user", Label: "Cloudflare: user"},
 		},
 	}
@@ -62,7 +62,10 @@ func TestCloudflareExplicitDurations(t *testing.T) {
 	}
 }
 
-const cfMinterOK = "\n[cloudflare.minter.main]\nkind=\"account\"\nlabel=\"Main\"\naccount_id=\"acct-main\"\n"
+// testAccount is a synthetic account ID: 32 lowercase hex characters.
+var testAccount = strings.Repeat("0a", 16)
+
+var cfMinterOK = "\n[cloudflare.minter.main]\nkind=\"account\"\nlabel=\"Main\"\naccount_id=\"" + testAccount + "\"\n"
 
 func TestCloudflareRejects(t *testing.T) {
 	long := strings.Repeat("x", 65)
@@ -73,7 +76,9 @@ func TestCloudflareRejects(t *testing.T) {
 		{"user minter with account_id", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.u]\nkind=\"user\"\nlabel=\"U\"\naccount_id=\"acct-main\"", "account_id"},
 		{"account minter without account_id", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"account\"\nlabel=\"A\"", "account_id"},
 		{"account_id with a slash", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"account\"\nlabel=\"A\"\naccount_id=\"a/b\"", "account_id"},
-		{"duplicate account_id", "[cloudflare]\nhost_label=\"h\"" + cfMinterOK + "[cloudflare.minter.second]\nkind=\"account\"\nlabel=\"Second\"\naccount_id=\"acct-main\"", "One minter per account"},
+		{"duplicate account_id", "[cloudflare]\nhost_label=\"h\"" + cfMinterOK + "[cloudflare.minter.second]\nkind=\"account\"\nlabel=\"Second\"\naccount_id=\"" + testAccount + "\"", "one minter per account"},
+		{"account_id not 32 hex", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"account\"\nlabel=\"A\"\naccount_id=\"acct-main\"", "32 lowercase hex"},
+		{"account_id upper-case hex", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"account\"\nlabel=\"A\"\naccount_id=\"" + strings.ToUpper(testAccount) + "\"", "32 lowercase hex"},
 		{"bad minter name", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.Main_1]\nkind=\"user\"\nlabel=\"M\"", "name"},
 		{"minter name with colon", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.\"a:b\"]\nkind=\"user\"\nlabel=\"M\"", "name"},
 		{"unknown kind", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"zone\"\nlabel=\"A\"", "kind"},

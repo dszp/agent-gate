@@ -66,8 +66,9 @@ type rawCFMinter struct {
 // token names and audit records.
 var cfName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
-// cfAccountID matches what cfapi accepts in a request path.
-var cfAccountID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+// cfAccountID is a Cloudflare account ID: 32 lowercase hex characters, as
+// the scope parser (cfscope) requires.
+var cfAccountID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 const cfLabelMax = 64
 
@@ -133,10 +134,10 @@ func loadCloudflare(r *rawCloudflare) (*Cloudflare, error) {
 		switch rm.Kind {
 		case "account":
 			if !cfAccountID.MatchString(rm.AccountID) {
-				return nil, fmt.Errorf("cloudflare minter %q: kind account needs account_id", name)
+				return nil, fmt.Errorf("cloudflare minter %q: kind account needs account_id, 32 lowercase hex characters", name)
 			}
 			if other, dup := accounts[rm.AccountID]; dup {
-				return nil, fmt.Errorf("cloudflare minter %q: One minter per account; %q already holds this account_id", name, other)
+				return nil, fmt.Errorf("cloudflare minter %q: one minter per account; %q already holds this account_id", name, other)
 			}
 			accounts[rm.AccountID] = name
 		case "user":

@@ -316,7 +316,7 @@ func (b *broker) checkCFScope(s cfscope.Scope) rpc.Resp {
 		return rpc.Resp{}
 	}
 	groups := cfmint.GroupsOf(st)
-	d, err := cfscope.NewDenier(groups, cfg.Deny)
+	d, err := cfscope.NewDenier(groups, cfg.Deny, cfapi.Kind(cfg.Minters[s.Minter].Kind))
 	if err != nil {
 		return failure(cfscope.WordUnsupported, "minter "+s.Minter+" cannot be used: "+err.Error())
 	}
@@ -638,7 +638,7 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 		}
 		// One group snapshot for the deny list, the lines and the policies.
 		groups := cfmint.GroupsOf(st)
-		den, err := cfscope.NewDenier(groups, cfg.Deny)
+		den, err := cfscope.NewDenier(groups, cfg.Deny, cfapi.Kind(cfg.Minters[d.Minter].Kind))
 		if err != nil {
 			return fmt.Errorf("Cloudflare minter %s cannot be used: %v", d.Minter, err)
 		}

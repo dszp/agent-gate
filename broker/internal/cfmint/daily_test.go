@@ -43,7 +43,7 @@ func (r *rig) approval(project, origin, scope string) store.CFScopeApproval {
 	}
 	s.Accounts[0].AccountID = account
 	groups := cffake.DefaultGroups()
-	d, err := cfscope.NewDenier(groups, nil)
+	d, err := cfscope.NewDenier(groups, nil, cfapi.KindAccount)
 	if err != nil {
 		r.t.Fatal(err)
 	}

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,8 +98,13 @@ func DefaultGroups() []cfapi.PermissionGroup {
 	acct := []string{"com.cloudflare.api.account"}
 	zone := []string{"com.cloudflare.api.account.zone"}
 	var gs []cfapi.PermissionGroup
+	user := []string{"com.cloudflare.api.user"}
 	for _, n := range cfapi.BuiltinDenyNames {
-		gs = append(gs, cfapi.PermissionGroup{ID: groupID(n), Name: n, Scopes: acct})
+		scopes := acct
+		if cfapi.BuiltinUserLevel(n) {
+			scopes = user
+		}
+		gs = append(gs, cfapi.PermissionGroup{ID: groupID(n), Name: n, Scopes: scopes})
 	}
 	gs = append(gs,
 		cfapi.PermissionGroup{ID: groupID(cfapi.GroupWorkersEditor), Name: cfapi.GroupWorkersEditor, Scopes: acct},
@@ -552,7 +558,14 @@ func (s *Server) handleTokens(w http.ResponseWriter, req *http.Request, caller *
 	owner := string(caller.kind) + ":" + caller.account
 	switch {
 	case len(rest) == 1 && rest[0] == "permission_groups" && req.Method == http.MethodGet:
-		reply(w, 200, s.groups, nil)
+		// As Cloudflare's account listing: no user-level groups.
+		gs := s.groups
+		if caller.kind == cfapi.KindAccount {
+			gs = slices.DeleteFunc(slices.Clone(gs), func(g cfapi.PermissionGroup) bool {
+				return slices.Equal(g.Scopes, []string{"com.cloudflare.api.user"})
+			})
+		}
+		reply(w, 200, gs, nil)
 	case len(rest) == 0 && req.Method == http.MethodPost:
 		in, exp, ok := s.check(w, req, caller)
 		if !ok {

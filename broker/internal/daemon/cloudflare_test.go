@@ -28,6 +28,10 @@ import (
 
 const cfTestAccount = "0123456789abcdef0123456789abcdef"
 
+// cfOtherAccount is a second synthetic account ID, for a minter moved to
+// another account.
+var cfOtherAccount = strings.Repeat("fe", 16)
+
 // cfFixture is a fixture whose items.toml configures an account minter "main"
 // and a user minter "other", with the Cloudflare client pointed at a fake.
 func cfFixture(t *testing.T) (*fixture, *cffake.Server, string) {
@@ -399,7 +403,9 @@ func TestScopeNoMinter(t *testing.T) {
 // queued, by name in any spelling and by ID.
 func TestScopeDeniedNotQueued(t *testing.T) {
 	f, _, _ := cfScopeFixture(t, cfDeployScope)
-	for _, ref := range []string{"api tokens  write", "pg-api-tokens-write", "PG-API-TOKENS-WRITE"} {
+	// The account minter's listing has no user-level groups: a user-level
+	// built-in is denied by name, an account-level one by name or ID.
+	for _, ref := range []string{"api tokens  write", "account api tokens  write", "pg-account-api-tokens-write", "PG-ACCOUNT-API-TOKENS-WRITE"} {
 		setCFManifest(t, f, `{"minter":"main","account":[`+jsonString(ref)+`]}`)
 		r := cfToken(f)
 		wantWord(t, r, "scope_denied")
@@ -1469,7 +1475,7 @@ func TestReloadRefusesMinterInUse(t *testing.T) {
 	f, fake, id := mintedFixture(t)
 	for name, items := range map[string]string{
 		"removed":         cfItems(cfTestAccount, false, true),
-		"account changed": cfItems("another-account", true, true),
+		"account changed": cfItems(cfOtherAccount, true, true),
 	} {
 		putFile(t, f.items, items, 0600)
 		err := reloadCF(f)
@@ -1614,7 +1620,7 @@ func TestStartupFlagsRemovedMinter(t *testing.T) {
 // answer not found, which counts as deleted, and the records would go.
 func TestStartupFlagsRepointedMinter(t *testing.T) {
 	f, fake, id := mintedFixture(t)
-	putFile(t, f.items, cfItems("another-account", true, true), 0600)
+	putFile(t, f.items, cfItems(cfOtherAccount, true, true), 0600)
 	restartCF(f, fake)
 	f.b.cfFlagMinters()
 	f.b.cfStartupCleanup()
@@ -1691,7 +1697,7 @@ func movedStart(t *testing.T, items string, edit func(*store.CFState)) (*fixture
 // After a start with main moved to another account, reloading with the
 // account its records were made in is allowed, and their deletes go out.
 func TestReloadRestoresMovedMinter(t *testing.T) {
-	f, fake, id := movedStart(t, cfItems("another-account", true, true), nil)
+	f, fake, id := movedStart(t, cfItems(cfOtherAccount, true, true), nil)
 	eventually(t, "the minter was not loaded for cleanup", func() bool { return f.b.cf.Loaded("main") })
 	putFile(t, f.items, cfItems(cfTestAccount, true, true), 0600)
 	if err := reloadCF(f); err != nil {
@@ -1708,7 +1714,7 @@ func TestReloadRestoresMovedMinter(t *testing.T) {
 // account it has now.
 func TestReloadRefusesMoveAwayFromRecords(t *testing.T) {
 	f, _, _ := mintedFixture(t)
-	putFile(t, f.items, cfItems("another-account", true, true), 0600)
+	putFile(t, f.items, cfItems(cfOtherAccount, true, true), 0600)
 	if err := reloadCF(f); err == nil {
 		t.Fatal("reload moved a minter its token was made in")
 	}
@@ -1721,7 +1727,7 @@ func TestEndedRecordDroppedWithoutDelete(t *testing.T) {
 	for name, items := range map[string]string{
 		"minter removed":  cfItems(cfTestAccount, false, true),
 		"section removed": "",
-		"account moved":   cfItems("another-account", true, true),
+		"account moved":   cfItems(cfOtherAccount, true, true),
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, fake, id := movedStart(t, items, past)
@@ -1766,7 +1772,7 @@ func TestStartupFlagsKindChange(t *testing.T) {
 // its approval, so the guard holds after the approval is revoked.
 func TestStartupBackfillsLegacyToken(t *testing.T) {
 	legacy := func(s *store.CFState) { s.Tokens[0].MinterKind, s.Tokens[0].Account = "", "" }
-	f, fake, id := movedStart(t, cfItems("another-account", true, true), legacy)
+	f, fake, id := movedStart(t, cfItems(cfOtherAccount, true, true), legacy)
 	tok := f.b.store.CF().Tokens[0]
 	if tok.ID != id || tok.MinterKind != "account" || tok.Account != cfTestAccount {
 		t.Fatalf("not backfilled: kind %q, account set %v", tok.MinterKind, tok.Account != "")

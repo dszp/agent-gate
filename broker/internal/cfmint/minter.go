@@ -83,7 +83,7 @@ func (m *Manager) mintAllowed(cfg *config.Cloudflare, minter, account string, po
 		return &Error{"mint_failed", "the Cloudflare minter " + minter + " is not verified: " + status}
 	}
 	groups := GroupsOf(st)
-	d, err := cfscope.NewDenier(groups, cfg.Deny)
+	d, err := cfscope.NewDenier(groups, cfg.Deny, cfapi.Kind(cfg.Minters[minter].Kind))
 	if err != nil {
 		return &Error{"mint_failed", "the Cloudflare minter " + minter + " cannot be used: " + err.Error()}
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -167,7 +168,9 @@ func TestVerifyRecordsStatusAndGroups(t *testing.T) {
 		t.Fatalf("status: %+v", st)
 	}
 	got := r.status()
-	if got.Status != "active" || len(got.Groups) != len(cffake.DefaultGroups()) {
+	// An account minter's listing: every group but the user-level ones.
+	want := slices.DeleteFunc(cffake.DefaultGroups(), func(g cfapi.PermissionGroup) bool { return cfapi.BuiltinUserLevel(g.Name) })
+	if got.Status != "active" || len(got.Groups) != len(want) {
 		t.Fatalf("stored: %+v", got)
 	}
 	if len(r.events) != 1 || r.events[0].Type != "cf-minter-verify" || r.events[0].CF.Minter != "main" || r.events[0].Result != "ok" {

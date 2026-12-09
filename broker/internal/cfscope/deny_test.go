@@ -46,7 +46,7 @@ func TestDenyNormalised(t *testing.T) {
 	}
 
 	groups := cffake.DefaultGroups()
-	d, err := cfscope.NewDenier(groups, nil)
+	d, err := cfscope.NewDenier(groups, nil, cfapi.KindUser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestDenierFailsClosed(t *testing.T) {
 			groups = append(groups, g)
 		}
 	}
-	d, err := cfscope.NewDenier(groups, nil)
+	d, err := cfscope.NewDenier(groups, nil, cfapi.KindUser)
 	if err == nil || !strings.Contains(err.Error(), "Memberships Write") {
 		t.Fatalf("want error naming Memberships Write, got %v", err)
 	}
@@ -101,7 +101,7 @@ func TestDenierFailsClosed(t *testing.T) {
 		t.Fatal("a Denier came back with the error")
 	}
 	// An extra entry that matches nothing also fails closed.
-	_, err = cfscope.NewDenier(cffake.DefaultGroups(), []string{"No Such Group"})
+	_, err = cfscope.NewDenier(cffake.DefaultGroups(), []string{"No Such Group"}, cfapi.KindUser)
 	if err == nil || !strings.Contains(err.Error(), "No Such Group") {
 		t.Fatalf("want error naming the extra, got %v", err)
 	}
@@ -122,7 +122,7 @@ func TestDenyExtraCannotRemove(t *testing.T) {
 		}
 	}
 	groups := cffake.DefaultGroups()
-	d, err := cfscope.NewDenier(groups, []string{"Zone Read"})
+	d, err := cfscope.NewDenier(groups, []string{"Zone Read"}, cfapi.KindUser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestDenyExtraCannotRemove(t *testing.T) {
 			dns = g
 		}
 	}
-	d, err = cfscope.NewDenier(groups, []string{dns.ID})
+	d, err = cfscope.NewDenier(groups, []string{dns.ID}, cfapi.KindUser)
 	if err != nil || !d.Denied(dns) || !d.DeniedRef("dns write") {
 		t.Fatalf("extra by ID: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestDenierSurvivesBuiltinMutation(t *testing.T) {
 	groups := cffake.DefaultGroups()
 	for name, mut := range map[string][]cfscope.DenyEntry{"truncated": nil, "renamed": {{Name: "Something Harmless"}}} {
 		cfscope.Builtin = mut
-		d, err := cfscope.NewDenier(groups, nil)
+		d, err := cfscope.NewDenier(groups, nil, cfapi.KindUser)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -165,5 +165,44 @@ func TestDenierSurvivesBuiltinMutation(t *testing.T) {
 		if !cfscope.DeniedByName("API Tokens Write", nil) {
 			t.Errorf("%s: DeniedByName followed the mutation", name)
 		}
+	}
+}
+
+// An account minter's permission_groups listing does not offer the
+// user-level groups, so it cannot grant them: the built-ins for them need
+// no match there, and stay denied by name. Account-level built-ins still
+// must match, and a user minter must match every built-in.
+func TestDenierAccountMinterListing(t *testing.T) {
+	userLevel := map[string]bool{"API Tokens Write": true, "API Tokens Read": true, "Memberships Write": true, "User Details Write": true}
+	var acct []cfapi.PermissionGroup
+	for _, g := range cffake.DefaultGroups() {
+		if !userLevel[g.Name] {
+			acct = append(acct, g)
+		}
+	}
+	d, err := cfscope.NewDenier(acct, nil, cfapi.KindAccount)
+	if err != nil {
+		t.Fatalf("account minter listing: %v", err)
+	}
+	if !d.Denied(cfapi.PermissionGroup{Name: "API Tokens Write"}) || !d.Denied(cfapi.PermissionGroup{Name: "Account API Tokens Write"}) {
+		t.Fatal("a built-in is not denied")
+	}
+	if _, err := cfscope.NewDenier(acct, nil, cfapi.KindUser); err == nil {
+		t.Fatal("a user minter's listing without the user-level groups was accepted")
+	}
+	// A renamed account-level built-in fails closed for an account minter.
+	var renamed []cfapi.PermissionGroup
+	for _, g := range acct {
+		if g.Name == "Billing Write" {
+			g.Name = "Billing Edit"
+		}
+		renamed = append(renamed, g)
+	}
+	if _, err := cfscope.NewDenier(renamed, nil, cfapi.KindAccount); err == nil || !strings.Contains(err.Error(), "Billing Write") {
+		t.Fatalf("renamed account-level built-in: %v", err)
+	}
+	// An owner's extra entry must still match.
+	if _, err := cfscope.NewDenier(acct, []string{"No Such Group"}, cfapi.KindAccount); err == nil {
+		t.Fatal("an unmatched extra was accepted")
 	}
 }

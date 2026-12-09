@@ -143,7 +143,7 @@ const zoneKey = "com.cloudflare.api.account.zone."
 func setup(t *testing.T) ([]cfapi.PermissionGroup, *cfscope.Denier, map[string]string) {
 	t.Helper()
 	gs := cffake.DefaultGroups()
-	d, err := cfscope.NewDenier(gs, nil)
+	d, err := cfscope.NewDenier(gs, nil, cfapi.KindUser)
 	if err != nil {
 		t.Fatal(err)
 	}

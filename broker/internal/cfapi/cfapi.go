@@ -61,6 +61,21 @@ var BuiltinDenyNames = []string{
 	"User Details Write",
 }
 
+// builtinUserLevel are the built-ins that are user-level permission groups.
+// An account minter's permission_groups listing (under /accounts/{id})
+// does not offer them, and Cloudflare cannot put a group the listing does
+// not offer on a token that minter creates. owner probe: verify the list.
+var builtinUserLevel = map[string]bool{
+	"API Tokens Write":   true,
+	"API Tokens Read":    true,
+	"Memberships Write":  true,
+	"User Details Write": true,
+}
+
+// BuiltinUserLevel reports whether the built-in deny entry name is a
+// user-level group, absent from an account minter's listing.
+func BuiltinUserLevel(name string) bool { return builtinUserLevel[name] }
+
 // WorkerResource is the policy resource that names one Worker script: an
 // account key mapping to a nested object. owner probe 2: this nesting is a
 // guess; if Cloudflare rejects it, mints fail closed with an error rather

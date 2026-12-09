@@ -333,7 +333,7 @@ Optionally, restrict the minter to this host's public IP in the dashboard. If th
 
 ### Configure and enrol
 
-Add a `[cloudflare]` section and a minter to `items.toml`, as in [`../examples/items.toml`](../examples/items.toml), and install it as in step 5. `host_label` is required with a minter and appears in every token name. The minter's `label` and `kind` are required; `account_id` is required for `account` and refused for `user`. The item name `cf` is reserved.
+Add a `[cloudflare]` section and a minter to `items.toml`, as in [`../examples/items.toml`](../examples/items.toml), and install it as in step 5. `host_label` is required with a minter and appears in every token name. The minter's `label` and `kind` are required; `account_id` (32 lowercase hex characters) is required for `account` and refused for `user`. The item name `cf` is reserved.
 
 ```toml
 [cloudflare]
@@ -379,6 +379,7 @@ Some Cloudflare and 1Password details were taken from documentation and could no
 
 - The Workers permission group names: opgate uses `Workers Editor`, `Workers Routes Write` and `Workers Admin`. Compare them with the groups the minter lists. If they differ, scopes naming them answer `scope_unsupported`.
 - The resource key for one Worker. opgate nests a per-Worker grant under the account's Workers resource; confirm that Cloudflare accepts it and that the token can't touch a second Worker. If Cloudflare rejects it, the mint fails with an error; opgate doesn't widen the grant.
+- The deny-list groups in the minter's `permission_groups` listing. An account minter must list `Account API Tokens Write`, `Account API Tokens Read`, `Account Settings Write`, `Billing Write` and `Billing Read`; a user minter must also list `API Tokens Write`, `API Tokens Read`, `Memberships Write` and `User Details Write`. If one is missing or renamed, verification fails and the minter mints nothing. opgate treats the user-level groups as absent from an account minter's listing; if your account minter does list them, it still denies them.
 - The IP-refusal error code, 9109. opgate reads it to tell a minter blocked by its IP filter from other refusals.
 - The text of Cloudflare's refusal of a resource it can't scope. opgate answers `scope_unsupported` by recognising that message; if the wording differs, the refusal shows as `mint_failed`.
 - The client IP condition. opgate sends `request.ip` and reads either that or `request_ip`. With `minted_ip = "egress"`, it learns the host's address from the `ip=` line of `https://www.cloudflare.com/cdn-cgi/trace`; confirm the format.

@@ -24,7 +24,7 @@ func (r *rig) change(id, project string, lifetime time.Duration) store.CFChange 
 	}
 	s.Accounts[0].AccountID = acct
 	groups := cffake.DefaultGroups()
-	d, err := cfscope.NewDenier(groups, nil)
+	d, err := cfscope.NewDenier(groups, nil, cfapi.KindAccount)
 	if err != nil {
 		r.t.Fatal(err)
 	}

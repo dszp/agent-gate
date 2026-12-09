@@ -287,7 +287,7 @@ func (m *Manager) check(ctx context.Context, mc config.CFMinter, extraDeny []str
 		st.LastError = st.Status
 		return st
 	}
-	if _, err := cfscope.NewDenier(groups, extraDeny); err != nil {
+	if _, err := cfscope.NewDenier(groups, extraDeny, cfapi.Kind(mc.Kind)); err != nil {
 		st.Status = "failed: " + scrub(err.Error(), tok)
 		st.LastError = st.Status
 		return st
