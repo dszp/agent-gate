@@ -64,6 +64,8 @@ type Preset struct {
 type Items struct {
 	Items   map[string]Item
 	Presets map[string]Preset
+	// Cloudflare is nil when items.toml has no [cloudflare] section.
+	Cloudflare *Cloudflare
 }
 
 // Wire shapes. Durations arrive as strings so they can use ParseDuration;
@@ -111,8 +113,9 @@ type rawAccount struct {
 }
 
 type rawItems struct {
-	Item   map[string]rawItem   `toml:"item"`
-	Preset map[string]rawPreset `toml:"preset"`
+	Item       map[string]rawItem   `toml:"item"`
+	Preset     map[string]rawPreset `toml:"preset"`
+	Cloudflare *rawCloudflare       `toml:"cloudflare"`
 }
 
 type rawItem struct {
@@ -401,6 +404,10 @@ func loadItems(path string, snapshot ...[]byte) (*Items, error) {
 		return nil, err
 	}
 	out := &Items{Items: map[string]Item{}, Presets: map[string]Preset{}}
+	var err error
+	if out.Cloudflare, err = loadCloudflare(r.Cloudflare); err != nil {
+		return nil, err
+	}
 	for name, ri := range r.Item {
 		it := Item{
 			Name: name, Kind: ri.Kind, Label: ri.Label, Ref: ri.Ref,
@@ -412,7 +419,6 @@ func loadItems(path string, snapshot ...[]byte) (*Items, error) {
 				it.Mode = "per-use"
 			}
 		}
-		var err error
 		if it.Default, err = durOr("default", ri.Default, 0); err != nil {
 			return nil, fmt.Errorf("item %q: %w", name, err)
 		}
@@ -466,7 +472,7 @@ var sshGroupName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 
 func validateItem(it Item) error {
 	switch it.Name {
-	case "arm", "open", "all":
+	case "arm", "open", "all", "cf":
 		return fmt.Errorf("reserved item name")
 	}
 	switch it.Kind {

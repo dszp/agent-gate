@@ -470,3 +470,105 @@ func TestLockClearsRemoteOpen(t *testing.T) {
 		t.Fatal("lock all left a remote lease")
 	}
 }
+
+func epochs(s *State) (live bool, arm, all uint64) {
+	until, a, l := s.ArmState()
+	return !until.IsZero(), a, l
+}
+
+func TestArmEpoch(t *testing.T) {
+	arm := func(s *State) {
+		t.Helper()
+		if err := s.Apply(Unlock{Arm: time.Hour}, tiers, items); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(s *State, step string, live bool, wantArm, wantAll uint64) {
+		t.Helper()
+		l, a, al := epochs(s)
+		if l != live || a != wantArm || al != wantAll {
+			t.Fatalf("%s: live=%v armEpoch=%d allEpoch=%d; want live=%v armEpoch=%d allEpoch=%d", step, l, a, al, live, wantArm, wantAll)
+		}
+	}
+
+	t.Run("never armed", func(t *testing.T) {
+		s, _, _ := newState()
+		want(s, "fresh", false, 0, 0)
+		s.Lock(Tier("arm"))
+		want(s, "lock with no arm", false, 0, 0)
+	})
+	t.Run("re-arm while armed keeps the epoch", func(t *testing.T) {
+		s, c, _ := newState()
+		arm(s)
+		want(s, "first arm", true, 0, 0)
+		c.Advance(10 * time.Minute)
+		arm(s)
+		want(s, "re-arm", true, 0, 0)
+		until, _, _ := s.ArmState()
+		if !until.Equal(c.Now().Add(time.Hour)) {
+			t.Fatalf("until = %v, want the extended end", until)
+		}
+	})
+	t.Run("lock then re-arm bumps", func(t *testing.T) {
+		s, _, _ := newState()
+		arm(s)
+		s.Lock(Tier("arm"))
+		want(s, "after lock", false, 1, 0)
+		s.Lock(Tier("arm"))
+		want(s, "second lock of a cleared arm", false, 1, 0)
+		arm(s)
+		want(s, "re-arm", true, 1, 0)
+	})
+	t.Run("expiry plus sweep bumps once", func(t *testing.T) {
+		s, c, _ := newState()
+		arm(s)
+		c.Advance(2 * time.Hour)
+		want(s, "lapsed, unswept", false, 0, 0)
+		s.Sweep()
+		want(s, "swept", false, 1, 0)
+		s.Sweep()
+		arm(s)
+		want(s, "re-arm after sweep", true, 1, 0)
+	})
+	t.Run("apply after a lapsed unswept arm bumps", func(t *testing.T) {
+		s, c, _ := newState()
+		arm(s)
+		c.Advance(2 * time.Hour)
+		arm(s)
+		want(s, "re-arm over lapsed arm", true, 1, 0)
+		s.Sweep() // the new arm is live: nothing to sweep
+		want(s, "sweep of a live arm", true, 1, 0)
+	})
+	t.Run("apply without arm leaves epochs", func(t *testing.T) {
+		s, c, _ := newState()
+		arm(s)
+		c.Advance(2 * time.Hour)
+		if err := s.Apply(Unlock{Items: map[string]time.Duration{"a": time.Hour}}, tiers, items); err != nil {
+			t.Fatal(err)
+		}
+		want(s, "item unlock over lapsed arm", false, 0, 0)
+	})
+	t.Run("lock all bumps both", func(t *testing.T) {
+		s, _, _ := newState()
+		arm(s)
+		s.Lock(All())
+		want(s, "lock all while armed", false, 1, 1)
+		s.Lock(All())
+		want(s, "lock all again, arm already clear", false, 1, 2)
+	})
+	t.Run("lock all bumps allEpoch with no arm", func(t *testing.T) {
+		s, _, _ := newState()
+		s.Lock(All())
+		want(s, "lock all, never armed", false, 0, 1)
+	})
+	t.Run("other locks leave epochs", func(t *testing.T) {
+		s, _, _ := newState()
+		arm(s)
+		if err := s.Apply(Unlock{Open: time.Hour, OpenSets: []string{"shared"}, Items: map[string]time.Duration{"a": time.Hour}}, tiers, items); err != nil {
+			t.Fatal(err)
+		}
+		s.Lock(Tier("open"))
+		s.Lock(Item("a"))
+		want(s, "open and item locks", true, 0, 0)
+	})
+}

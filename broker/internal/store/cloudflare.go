@@ -1,0 +1,115 @@
+package store
+
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+	"time"
+)
+
+// CFScopeApproval is the owner's standing approval of one project's
+// Cloudflare scope. Scope and Policies hold the cfscope and cfapi forms as
+// JSON so this package does not import them. Digest names exactly what was
+// approved; a manifest that digests differently needs a new approval.
+type CFScopeApproval struct {
+	Project, Origin, Minter, Digest, AccountID, Mode, Vault, StoredItem string
+	Scope, Policies                                                     json.RawMessage
+	Lifetime                                                            time.Duration
+	ApprovedAt                                                          time.Time
+	Passkey                                                             string
+}
+
+// CFToken is a minted token the broker still tracks. It never holds the
+// token value: held tokens live in memory only. ArmEpoch and AllEpoch are
+// the grants epochs the token was minted under; a bump ends it.
+type CFToken struct {
+	ID, Minter, Name, Project, Origin, Change, Mode string
+	Expires, GraceUntil                             time.Time
+	ArmEpoch, AllEpoch                              uint64
+	Deleting                                        bool
+}
+
+// CFChange is an approved per-change token request, kept until its token is
+// minted or the request ends.
+type CFChange struct {
+	ID, Project, Origin, Minter, Digest, AccountID string
+	Scope, Policies                                json.RawMessage
+	Lifetime                                       time.Duration
+	ApprovedAt, Until                              time.Time
+	Passkey, MintError                             string
+}
+
+// CFGroup is a permission group the minter reported: its ID, its name and
+// the resource scopes it applies to.
+type CFGroup struct {
+	ID, Name string
+	Scopes   []string
+}
+
+// CFMinterStatus is the last verification result for one configured minter.
+type CFMinterStatus struct {
+	Status, LastError, ExpiryUpdate string
+	Expires, VerifiedAt             time.Time
+	Groups                          []CFGroup
+}
+
+// CFState is everything cloudflare.json holds.
+type CFState struct {
+	Scopes  []CFScopeApproval
+	Tokens  []CFToken
+	Changes []CFChange
+	Minters map[string]CFMinterStatus
+}
+
+func (c CFState) clone() CFState {
+	out := CFState{
+		Scopes:  slices.Clone(c.Scopes),
+		Tokens:  slices.Clone(c.Tokens),
+		Changes: slices.Clone(c.Changes),
+	}
+	for i := range out.Scopes {
+		out.Scopes[i].Scope = slices.Clone(out.Scopes[i].Scope)
+		out.Scopes[i].Policies = slices.Clone(out.Scopes[i].Policies)
+	}
+	for i := range out.Changes {
+		out.Changes[i].Scope = slices.Clone(out.Changes[i].Scope)
+		out.Changes[i].Policies = slices.Clone(out.Changes[i].Policies)
+	}
+	if c.Minters != nil {
+		out.Minters = maps.Clone(c.Minters)
+		for k, m := range out.Minters {
+			groups := make([]CFGroup, len(m.Groups))
+			for i, g := range m.Groups {
+				g.Scopes = slices.Clone(g.Scopes)
+				groups[i] = g
+			}
+			if m.Groups == nil {
+				groups = nil
+			}
+			m.Groups = groups
+			out.Minters[k] = m
+		}
+	}
+	return out
+}
+
+// CF returns a deep copy of the Cloudflare state.
+func (s *Store) CF() CFState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cf.clone()
+}
+
+// UpdateCF applies f to a copy of the Cloudflare state and writes the result
+// to cloudflare.json atomically. If f returns an error nothing is written and
+// the state is unchanged. f runs under the store lock: it must not call back
+// into the store.
+func (s *Store) UpdateCF(f func(*CFState) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cf.clone()
+	if err := f(&next); err != nil {
+		return err
+	}
+	return s.writeSnapshot(fileCF, next, func() { s.cf = next })
+}

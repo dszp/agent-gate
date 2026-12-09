@@ -551,3 +551,15 @@ func TestCwdLabelCappedForAudit(t *testing.T) {
 		t.Fatalf("cwd label %d bytes: %q", len(cwd), cwd)
 	}
 }
+
+func TestCFExitCodes(t *testing.T) {
+	for word, want := range map[string]int{"scope_changed": 79, "scope_denied": 80, "scope_unsupported": 81, "mint_failed": 82} {
+		if got := ExitCode(word); got != want {
+			t.Errorf("ExitCode(%q) = %d, want %d", word, got, want)
+		}
+	}
+	// not_approved keeps its meaning.
+	if got := ExitCode("not_approved"); got != 77 {
+		t.Errorf("ExitCode(not_approved) = %d, want 77", got)
+	}
+}

@@ -76,6 +76,11 @@ var exitCodes = map[string]int{
 	"expired":      75,
 	"not_approved": 77,
 	"denied":       78,
+	// Cloudflare token failures.
+	"scope_changed":     79,
+	"scope_denied":      80,
+	"scope_unsupported": 81,
+	"mint_failed":       82,
 }
 
 // ExitCode maps a failure word to the client's exit status. An unknown or

@@ -37,6 +37,11 @@ var decisionTypes = map[string]bool{
 	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
 	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true, "seal": true,
 	"config-reload": true, "ssh-sign": true, "git-sign": true, "startup": true, "shutdown": true,
+	// cf-refused is left out: it is logged with Result "refused", so it never
+	// reaches decisions.jsonl and a flood of refused requests cannot rotate
+	// the decisions out.
+	"cf-mint": true, "cf-extend": true, "cf-delete": true, "cf-serve": true,
+	"cf-scope-approve": true, "cf-scope-revoke": true, "cf-minter-verify": true,
 }
 
 // IsDecision reports whether e is copied to the decisions file.
@@ -51,6 +56,24 @@ type Caller struct {
 	// Remote names the remote machine when the request arrived through its
 	// SSH relay; empty for a local caller.
 	Remote string `json:"remote,omitempty"`
+}
+
+// CF describes the Cloudflare token an event is about. It has no field for a
+// token value. Scope is a short summary, not the full scope.
+type CF struct {
+	TokenID string    `json:"token_id,omitempty"`
+	Minter  string    `json:"minter,omitempty"`
+	Scope   string    `json:"scope,omitempty"`
+	Change  string    `json:"change,omitempty"`
+	Mode    string    `json:"mode,omitempty"`
+	Expires time.Time `json:"expires,omitzero"` // RFC 3339
+}
+
+// MarshalJSON writes Expires in UTC, whatever zone the caller's time carries.
+func (c CF) MarshalJSON() ([]byte, error) {
+	type plain CF // no methods: avoids recursion
+	c.Expires = c.Expires.UTC()
+	return json.Marshal(plain(c))
 }
 
 // Event is one audit record. Time is set to now (UTC) by Write when zero.
@@ -68,6 +91,7 @@ type Event struct {
 	Passkey  string
 	Detail   string
 	Caller   *Caller
+	CF       *CF
 	Duration time.Duration
 }
 
@@ -87,6 +111,7 @@ type wire struct {
 	Passkey  string    `json:"passkey,omitempty"`
 	Detail   string    `json:"detail,omitempty"`
 	Caller   *Caller   `json:"caller,omitempty"`
+	CF       *CF       `json:"cf,omitempty"`
 	Duration string    `json:"duration,omitempty"`
 }
 
@@ -95,7 +120,7 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	w := wire{
 		Time: e.Time, Type: e.Type, Tier: e.Tier, Item: e.Item, Project: e.Project,
 		Ref: e.Ref, Account: e.Account, Reason: e.Reason, Result: e.Result,
-		Word: e.Word, Passkey: e.Passkey, Detail: e.Detail, Caller: e.Caller,
+		Word: e.Word, Passkey: e.Passkey, Detail: e.Detail, Caller: e.Caller, CF: e.CF,
 	}
 	if e.Duration != 0 {
 		w.Duration = e.Duration.String()
@@ -119,7 +144,7 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	*e = Event{
 		Time: w.Time, Type: w.Type, Tier: w.Tier, Item: w.Item, Project: w.Project,
 		Ref: w.Ref, Account: w.Account, Reason: w.Reason, Result: w.Result,
-		Word: w.Word, Passkey: w.Passkey, Detail: w.Detail, Caller: w.Caller,
+		Word: w.Word, Passkey: w.Passkey, Detail: w.Detail, Caller: w.Caller, CF: w.CF,
 		Duration: d,
 	}
 	return nil

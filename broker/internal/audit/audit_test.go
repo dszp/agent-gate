@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -318,4 +320,92 @@ func TestOpenLeavesCorrectSetgidDirAlone(t *testing.T) {
 		t.Fatalf("Open on a 2750 dir: %v", err)
 	}
 	l.Close()
+}
+
+func TestCFEventWire(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, 1<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2026, 12, 8, 21, 30, 0, 0, time.FixedZone("x", 3600)) // 20:30:00Z
+	if err := l.Write(Event{Type: "cf-mint", Project: "/work/p", Result: "ok",
+		CF: &CF{TokenID: "tok1", Minter: "main", Scope: "Workers Editor on <worker-name>", Change: "req1", Mode: "daily", Expires: exp}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Write(Event{Type: "cf-serve", Project: "/work/p"}); err != nil {
+		t.Fatal(err)
+	}
+	lines := readLines(t, filepath.Join(dir, "audit.jsonl"))
+	var m map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &m); err != nil {
+		t.Fatal(err)
+	}
+	cf, ok := m["cf"].(map[string]any)
+	if !ok {
+		t.Fatalf("no cf object in %s", lines[0])
+	}
+	want := map[string]any{"token_id": "tok1", "minter": "main", "scope": "Workers Editor on <worker-name>",
+		"change": "req1", "mode": "daily", "expires": "2026-12-08T20:30:00Z"}
+	if !reflect.DeepEqual(cf, want) {
+		t.Fatalf("cf = %v, want %v", cf, want)
+	}
+	var back Event
+	if err := json.Unmarshal([]byte(lines[0]), &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.CF == nil || back.CF.TokenID != "tok1" || !back.CF.Expires.Equal(exp) {
+		t.Fatalf("round trip lost cf: %+v", back.CF)
+	}
+	// An event without CF carries no cf key, and a CF without an expiry no expires key.
+	if strings.Contains(lines[1], `"cf"`) {
+		t.Fatalf("event without CF has a cf key: %s", lines[1])
+	}
+	b, _ := json.Marshal(Event{Type: "cf-delete", CF: &CF{TokenID: "t"}})
+	if strings.Contains(string(b), "expires") {
+		t.Fatalf("zero expiry written: %s", b)
+	}
+}
+
+func TestCFDecisionTypes(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, 1<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []string{"cf-mint", "cf-extend", "cf-delete", "cf-serve", "cf-scope-approve", "cf-scope-revoke", "cf-minter-verify"}
+	for _, ty := range types {
+		if !IsDecision(Event{Type: ty, Result: "ok"}) {
+			t.Errorf("%s with result ok is not a decision", ty)
+		}
+		if IsDecision(Event{Type: ty, Result: "refused"}) {
+			t.Errorf("%s with result refused is a decision", ty)
+		}
+		if err := l.Write(Event{Type: ty, Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// cf-refused is a refusal event: logged as refused, never a decision.
+	if IsDecision(Event{Type: "cf-refused", Result: "refused"}) {
+		t.Error("cf-refused with result refused is a decision")
+	}
+	if decisionTypes["cf-refused"] {
+		t.Error("cf-refused is in decisionTypes")
+	}
+	if err := l.Write(Event{Type: "cf-refused", Result: "refused", Word: "scope_denied"}); err != nil {
+		t.Fatal(err)
+	}
+	got := readLines(t, filepath.Join(dir, "decisions.jsonl"))
+	if len(got) != len(types) {
+		t.Fatalf("decisions.jsonl has %d lines, want %d: %v", len(got), len(types), got)
+	}
+	for i, ln := range got {
+		var e Event
+		if err := json.Unmarshal([]byte(ln), &e); err != nil || e.Type != types[i] {
+			t.Errorf("decisions line %d = %s, want type %s", i, ln, types[i])
+		}
+	}
+	if all := readLines(t, filepath.Join(dir, "audit.jsonl")); len(all) != len(types)+1 {
+		t.Fatalf("audit.jsonl has %d lines, want %d", len(all), len(types)+1)
+	}
 }
