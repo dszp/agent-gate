@@ -200,3 +200,20 @@ func TestCFRequestClient(t *testing.T) {
 		t.Fatalf("big scope: code %d reqs %d", r.code, len(r.reqs))
 	}
 }
+
+// scope_changed queues a new request; the client prints its ID and link the
+// way not_approved does, and exits 79.
+func TestCFRunScopeChangedPrintsItsLink(t *testing.T) {
+	changed := rpc.Resp{Word: "scope_changed", Detail: "the manifest's cloudflare entry differs from the approved scope; approval requested",
+		RequestID: "req-2", PageURL: "https://opgate.example/r/req-2"}
+	r := runCF(t, changed, nil, "cf", "run", "--", "true")
+	want := "opgate: scope_changed: the manifest's cloudflare entry differs from the approved scope; approval requested; queued as request req-2\nApprove the request at:\nhttps://opgate.example/r/req-2\n"
+	if r.code != rpc.ExitCode("scope_changed") || r.execed || r.stderr != want {
+		t.Fatalf("code %d execed %v stderr %q, want %q", r.code, r.execed, r.stderr, want)
+	}
+	changed.PageURL = ""
+	r = runCF(t, changed, nil, "cf", "run", "--", "true")
+	if r.code != rpc.ExitCode("scope_changed") || !strings.Contains(r.stderr, "queued as request req-2; approve on the opgate page") {
+		t.Fatalf("no page: code %d stderr %q", r.code, r.stderr)
+	}
+}

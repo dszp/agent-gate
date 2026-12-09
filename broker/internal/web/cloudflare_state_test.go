@@ -97,7 +97,7 @@ type cfStateJSON struct {
 func TestStateCloudflareView(t *testing.T) {
 	l := newCFLive(t)
 	exp := t0.Add(3 * time.Hour)
-	scope := `{"minter":"main","workers":{"api":["pg-workers-editor"]},"account":["Workers Editor"],"zones":{"example.test":["Workers Routes Write"]}}`
+	scope := `{"minter":"main","account":["pg-workers-editor","Workers Editor"],"zones":{"example.test":["Workers Routes Write"]}}`
 	row := l.cfRow("/work/site", scope)
 	if err := l.st.UpdateCF(func(s *store.CFState) error {
 		s.Minters = map[string]store.CFMinterStatus{
@@ -319,7 +319,7 @@ func storedSel(row store.Pending, vault string, days int) map[string]any {
 // chips capped at stored_max.
 func TestCFStoredPendingView(t *testing.T) {
 	e := storedEnv(t)
-	e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write"]}`)
 	var st struct {
 		Pending []struct {
 			CF *struct {
@@ -365,7 +365,7 @@ func TestCFStoredPendingView(t *testing.T) {
 func TestCFStoredSelection(t *testing.T) {
 	e := storedEnv(t)
 	e.withPasskey()
-	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	row := e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write"]}`)
 	var b struct {
 		Payload string `json:"payload"`
 		Summary []struct {

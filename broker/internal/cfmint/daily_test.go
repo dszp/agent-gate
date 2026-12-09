@@ -20,7 +20,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
-const workerScope = `{"minter":"main","workers":{"worker-a":["Workers Editor"]}}`
+const workerScope = `{"minter":"main","account":["Workers Scripts Write"]}`
 
 // noZones refuses every zone: the scopes in these tests name none.
 type noZones struct{}
@@ -339,19 +339,11 @@ func TestDailyScopeEnforced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resource := func(worker string) string {
-		_, nested := cfapi.WorkerResource(acct, worker)
-		for k := range nested {
-			return k
-		}
-		t.Fatal("no nested resource")
-		return ""
+	if !r.fake.Can(s.Token, cfapi.GroupWorkersScriptsWrite, accountKey) {
+		t.Fatal("the served token cannot write Workers scripts in the account")
 	}
-	if !r.fake.Can(s.Token, cfapi.GroupWorkersEditor, resource("worker-a")) {
-		t.Fatal("the served token cannot edit the Worker its scope names")
-	}
-	if r.fake.Can(s.Token, cfapi.GroupWorkersEditor, resource("worker-b")) {
-		t.Fatal("the served token can edit a Worker its scope does not name")
+	if r.fake.Can(s.Token, cfapi.GroupDNSWrite, accountKey) {
+		t.Fatal("the served token holds a group its scope does not name")
 	}
 }
 

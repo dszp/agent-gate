@@ -313,7 +313,7 @@ func TestRefStringCanonical(t *testing.T) {
 // A manifest may ask only for Cloudflare access. The entry is kept as written
 // for the broker to parse; the manifest package does not interpret it.
 func TestManifestCloudflareOnly(t *testing.T) {
-	p, err := loadBody(t, `{"cloudflare":{"minter":"main","workers":{"api":["Workers Editor"]}}}`)
+	p, err := loadBody(t, `{"cloudflare":{"minter":"main","account":["Workers Scripts Write"]}}`)
 	if err != nil {
 		t.Fatal(err)
 	}

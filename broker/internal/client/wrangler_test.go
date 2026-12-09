@@ -23,6 +23,11 @@ id = "x"
 
 [[d1_databases]]
 binding = "DB"
+database_name = "app"
+
+[[d1_databases]]
+binding = "DB2"
+database_id = "00000000-0000-0000-0000-000000000001"
 
 [env.staging]
 name = "api-stage"
@@ -64,15 +69,18 @@ func TestDraftTOML(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("code %d: %s", r.code, r.stderr)
 	}
-	for _, w := range []string{`"minter": "main"`, `"api": [`, `"Workers Editor"`, `"example.com": [`, `"example.net": [`} {
+	for _, w := range []string{`"minter": "main"`, `"account": [`, `"Workers Scripts Write"`, `"example.com": [`, `"example.net": [`} {
 		if !strings.Contains(r.stdout, w) {
 			t.Errorf("stdout lacks %s:\n%s", w, r.stdout)
 		}
 	}
-	for _, w := range []string{"binding kv_namespaces CACHE:", "binding d1_databases DB:", `"stage.example.net/*"`} {
+	for _, w := range []string{"binding kv_namespaces CACHE:", "binding d1_databases DB: has no database_id", "binding d1_databases DB2: not needed to deploy", `"stage.example.net/*"`} {
 		if !strings.Contains(r.stderr, w) {
 			t.Errorf("stderr lacks %s:\n%s", w, r.stderr)
 		}
+	}
+	if strings.Contains(r.stdout, `"workers"`) || strings.Contains(r.stderr, "DB2: has no database_id") || !strings.Contains(r.stderr, "D1 Read") {
+		t.Errorf("workers key or wrong D1 notes:\n%s\n%s", r.stdout, r.stderr)
 	}
 	if strings.Contains(r.stdout, "binding") {
 		t.Errorf("notes leaked to stdout:\n%s", r.stdout)
@@ -84,7 +92,7 @@ func TestDraftJSONC(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("code %d: %s", r.code, r.stderr)
 	}
-	for _, w := range []string{`"api": [`, `"example.com": [`, `"example.net": [`} {
+	for _, w := range []string{`"Workers Scripts Write"`, `"example.com": [`, `"example.net": [`} {
 		if !strings.Contains(r.stdout, w) {
 			t.Errorf("stdout lacks %s:\n%s", w, r.stdout)
 		}
@@ -110,11 +118,11 @@ func TestDraftJSONCStringsKeepComments(t *testing.T) {
 
 func TestDraftEnv(t *testing.T) {
 	r := draftIn(t, map[string]string{"wrangler.toml": tomlCfg}, "--env", "staging")
-	if r.code != 0 || !strings.Contains(r.stdout, `"api-stage": [`) || strings.Contains(r.stdout, `"api": [`) {
+	if r.code != 0 || !strings.Contains(r.stdout, `"Workers Scripts Write"`) || strings.Contains(r.stdout, `"workers"`) {
 		t.Fatalf("code %d:\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
 	r = draftIn(t, map[string]string{"wrangler.jsonc": jsoncCfg}, "--env", "staging", "--minter", "host-a")
-	if r.code != 0 || !strings.Contains(r.stdout, `"api-staging": [`) || !strings.Contains(r.stdout, `"example.org"`) ||
+	if r.code != 0 || !strings.Contains(r.stdout, `"Workers Scripts Write"`) || !strings.Contains(r.stdout, `"example.org"`) ||
 		strings.Contains(r.stdout, `"example.com"`) || !strings.Contains(r.stdout, `"minter": "host-a"`) {
 		t.Fatalf("code %d:\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
@@ -135,15 +143,18 @@ func TestDraftBindingsNotes(t *testing.T) {
 	}
 }
 
+// The file read is the first that exists; its route zone shows which.
 func TestDraftFilePrecedence(t *testing.T) {
 	r := draftIn(t, map[string]string{
-		"wrangler.jsonc": `{"name": "from-jsonc"}`, "wrangler.json": `{"name": "from-json"}`, "wrangler.toml": `name = "from-toml"`,
+		"wrangler.jsonc": `{"route": {"pattern": "a.test/*", "zone_name": "a.test"}}`,
+		"wrangler.json":  `{"route": {"pattern": "b.test/*", "zone_name": "b.test"}}`,
+		"wrangler.toml":  "route = { pattern = \"c.test/*\", zone_name = \"c.test\" }\n",
 	})
-	if !strings.Contains(r.stdout, "from-jsonc") {
+	if !strings.Contains(r.stdout, "a.test") {
 		t.Fatalf("%s", r.stdout)
 	}
-	r = draftIn(t, map[string]string{"wrangler.json": `{"name": "from-json"}`, "wrangler.toml": `name = "from-toml"`})
-	if !strings.Contains(r.stdout, "from-json") {
+	r = draftIn(t, map[string]string{"wrangler.json": `{"route": {"pattern": "b.test/*", "zone_name": "b.test"}}`, "wrangler.toml": "route = { pattern = \"c.test/*\", zone_name = \"c.test\" }\n"})
+	if !strings.Contains(r.stdout, "b.test") {
 		t.Fatalf("%s", r.stdout)
 	}
 }
@@ -156,9 +167,10 @@ func TestDraftNoConfig(t *testing.T) {
 	}
 }
 
-func TestDraftNothingToGrant(t *testing.T) {
+// A config with no name or route still drafts the account grant.
+func TestDraftBareConfig(t *testing.T) {
 	r := draftIn(t, map[string]string{"wrangler.toml": `main = "x.ts"`})
-	if r.code == 0 || r.stdout != "" {
+	if r.code != 0 || !strings.Contains(r.stdout, `"Workers Scripts Write"`) || strings.Contains(r.stdout, "zones") {
 		t.Fatalf("code %d:\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
 }

@@ -279,7 +279,7 @@ func TestDefaultGroupsCoverDenyList(t *testing.T) {
 	for _, g := range cffake.DefaultGroups() {
 		have[g.Name] = true
 	}
-	want := append([]string{cfapi.GroupWorkersEditor, cfapi.GroupWorkersRoutesWrite, cfapi.GroupZoneRead, cfapi.GroupDNSWrite, cfapi.GroupAccessAppsWrite}, cfapi.BuiltinDenyNames...)
+	want := append([]string{cfapi.GroupWorkersEditor, cfapi.GroupWorkersScriptsWrite, cfapi.GroupWorkersRoutesWrite, cfapi.GroupZoneRead, cfapi.GroupDNSWrite, cfapi.GroupAccessAppsWrite}, cfapi.BuiltinDenyNames...)
 	for _, n := range want {
 		if !have[n] {
 			t.Errorf("DefaultGroups lacks %q", n)

@@ -92,7 +92,7 @@ func groupID(name string) string {
 	}, name)
 }
 
-// DefaultGroups is every built-in deny name, the Workers Editor role, Zone
+// DefaultGroups is every built-in deny name, the Workers Editor role, Workers Scripts Write, Zone
 // Read, DNS Write, Workers Routes Write and Access: Apps and Policies Write.
 func DefaultGroups() []cfapi.PermissionGroup {
 	acct := []string{"com.cloudflare.api.account"}
@@ -108,6 +108,7 @@ func DefaultGroups() []cfapi.PermissionGroup {
 	}
 	gs = append(gs,
 		cfapi.PermissionGroup{ID: groupID(cfapi.GroupWorkersEditor), Name: cfapi.GroupWorkersEditor, Scopes: acct},
+		cfapi.PermissionGroup{ID: groupID(cfapi.GroupWorkersScriptsWrite), Name: cfapi.GroupWorkersScriptsWrite, Scopes: acct},
 		cfapi.PermissionGroup{ID: groupID(cfapi.GroupZoneRead), Name: cfapi.GroupZoneRead, Scopes: zone},
 		cfapi.PermissionGroup{ID: groupID(cfapi.GroupDNSWrite), Name: cfapi.GroupDNSWrite, Scopes: zone},
 		cfapi.PermissionGroup{ID: groupID(cfapi.GroupWorkersRoutesWrite), Name: cfapi.GroupWorkersRoutesWrite, Scopes: zone},

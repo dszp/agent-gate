@@ -28,7 +28,7 @@ const cfChangeScope = `{"zones":{"example.test":["DNS Write"]}}`
 func cfChangeFixture(t *testing.T) (*fixture, *cffake.Server) {
 	t.Helper()
 	f, fake, _ := cfFixture(t)
-	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor, cfapi.GroupDNSWrite, cfapi.GroupZoneRead)
+	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor, cfapi.GroupWorkersScriptsWrite, cfapi.GroupDNSWrite, cfapi.GroupZoneRead)
 	fake.AddZone(cfTestAccount, "example.test")
 	sealMinter(t, f, "main", token)
 	return f, fake
@@ -446,7 +446,7 @@ func TestChangeMintFailedRetry(t *testing.T) {
 func TestChangeAccountEnv(t *testing.T) {
 	f, fake, _ := cfFixture(t)
 	const acct2 = "fedcba9876543210fedcba9876543210"
-	token := fake.AddMinter(cfapi.KindUser, "", cfapi.GroupWorkersEditor, cfapi.GroupDNSWrite)
+	token := fake.AddMinter(cfapi.KindUser, "", cfapi.GroupWorkersEditor, cfapi.GroupWorkersScriptsWrite, cfapi.GroupDNSWrite)
 	sealMinter(t, f, "other", token)
 	scope := `{"accounts":[{"account_id":"` + cfTestAccount + `","account":["Workers Editor"]},{"account_id":"` + acct2 + `","account":["Workers Editor"]}]}`
 	row := requestChange(t, f, "other", "1", scope)
