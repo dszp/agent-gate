@@ -1,0 +1,146 @@
+package cfscope_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/dszp/agent-gate/broker/internal/cfapi"
+	"github.com/dszp/agent-gate/broker/internal/cfapi/cffake"
+	"github.com/dszp/agent-gate/broker/internal/cfscope"
+)
+
+func TestBuiltinWrapsCfapi(t *testing.T) {
+	var names []string
+	for _, e := range cfscope.Builtin {
+		names = append(names, e.Name)
+	}
+	if !slices.Equal(names, cfapi.BuiltinDenyNames) {
+		t.Fatalf("Builtin names %v != cfapi %v", names, cfapi.BuiltinDenyNames)
+	}
+	// Mutating cfapi's slice afterwards must not change what cfscope denies.
+	saved := cfapi.BuiltinDenyNames[0]
+	defer func() { cfapi.BuiltinDenyNames[0] = saved }()
+	cfapi.BuiltinDenyNames[0] = "Something Harmless"
+	if !cfscope.DeniedByName(saved, nil) {
+		t.Fatal("cfscope followed a mutation of the cfapi slice")
+	}
+}
+
+func TestDenyNormalised(t *testing.T) {
+	for _, n := range []string{
+		" account  api tokens WRITE ", "API TOKENS WRITE", "api\ttokens   read", "Memberships Write",
+		"account settings write", "BILLING  read", "user details write",
+	} {
+		if !cfscope.DeniedByName(n, nil) {
+			t.Errorf("%q not denied", n)
+		}
+	}
+	for _, n := range []string{"Zone Read", "Workers Editor", "", "API Tokens"} {
+		if cfscope.DeniedByName(n, nil) {
+			t.Errorf("%q denied", n)
+		}
+	}
+	if cfscope.Normalize("  Foo \t BAR  baz ") != "foo bar baz" {
+		t.Fatalf("Normalize = %q", cfscope.Normalize("  Foo \t BAR  baz "))
+	}
+
+	groups := cffake.DefaultGroups()
+	d, err := cfscope.NewDenier(groups, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokensWrite cfapi.PermissionGroup
+	for _, g := range groups {
+		if g.Name == "API Tokens Write" {
+			tokensWrite = g
+		}
+	}
+	if tokensWrite.ID == "" {
+		t.Fatal("fixture has no API Tokens Write")
+	}
+	if !d.Denied(tokensWrite) {
+		t.Fatal("group not denied by name+id")
+	}
+	// Only the ID is right: the name is something innocent.
+	if !d.Denied(cfapi.PermissionGroup{ID: tokensWrite.ID, Name: "Totally Fine"}) {
+		t.Fatal("ID alone not denied")
+	}
+	// Only the name is right.
+	if !d.Denied(cfapi.PermissionGroup{ID: "other", Name: " api  TOKENS write"}) {
+		t.Fatal("odd-case name alone not denied")
+	}
+	// A reference as a caller would write it, before it is resolved to a group.
+	for _, ref := range []string{tokensWrite.ID, strings.ToUpper(tokensWrite.ID), " " + tokensWrite.ID + " ", "api tokens  WRITE"} {
+		if !d.DeniedRef(ref) {
+			t.Errorf("ref %q not denied", ref)
+		}
+	}
+	for _, ref := range []string{"Zone Read", groups[len(groups)-1].ID, ""} {
+		if d.DeniedRef(ref) {
+			t.Errorf("ref %q denied", ref)
+		}
+	}
+	if d.Denied(cfapi.PermissionGroup{ID: "pg-zone-read", Name: "Zone Read"}) {
+		t.Fatal("harmless group denied")
+	}
+}
+
+func TestDenierFailsClosed(t *testing.T) {
+	var groups []cfapi.PermissionGroup
+	for _, g := range cffake.DefaultGroups() {
+		if g.Name != "Memberships Write" {
+			groups = append(groups, g)
+		}
+	}
+	d, err := cfscope.NewDenier(groups, nil)
+	if err == nil || !strings.Contains(err.Error(), "Memberships Write") {
+		t.Fatalf("want error naming Memberships Write, got %v", err)
+	}
+	if d != nil {
+		t.Fatal("a Denier came back with the error")
+	}
+	// An extra entry that matches nothing also fails closed.
+	_, err = cfscope.NewDenier(cffake.DefaultGroups(), []string{"No Such Group"})
+	if err == nil || !strings.Contains(err.Error(), "No Such Group") {
+		t.Fatalf("want error naming the extra, got %v", err)
+	}
+}
+
+func TestDenyExtraCannotRemove(t *testing.T) {
+	// An extra adds.
+	if cfscope.DeniedByName("Zone Read", nil) {
+		t.Fatal("precondition")
+	}
+	if !cfscope.DeniedByName(" zone  READ", []string{"Zone Read"}) {
+		t.Fatal("extra did not add")
+	}
+	// Extras never subtract: listing something else, or nothing, leaves builtins denied.
+	for _, extra := range [][]string{nil, {}, {"Zone Read"}, {"-API Tokens Write"}, {""}} {
+		if !cfscope.DeniedByName("API Tokens Write", extra) {
+			t.Errorf("extra %v removed a builtin", extra)
+		}
+	}
+	groups := cffake.DefaultGroups()
+	d, err := cfscope.NewDenier(groups, []string{"Zone Read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range groups {
+		want := g.Name == "Zone Read" || cfscope.DeniedByName(g.Name, nil)
+		if d.Denied(g) != want {
+			t.Errorf("Denied(%s) = %v, want %v", g.Name, !want, want)
+		}
+	}
+	// Extras may also be given as IDs.
+	var dns cfapi.PermissionGroup
+	for _, g := range groups {
+		if g.Name == "DNS Write" {
+			dns = g
+		}
+	}
+	d, err = cfscope.NewDenier(groups, []string{dns.ID})
+	if err != nil || !d.Denied(dns) || !d.DeniedRef("dns write") {
+		t.Fatalf("extra by ID: %v", err)
+	}
+}
