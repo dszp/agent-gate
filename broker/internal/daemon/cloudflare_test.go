@@ -586,8 +586,12 @@ func TestScopeChanged(t *testing.T) {
 	wantWord(t, cfToken(f), "not_approved")
 	first := cfRows(f)[0]
 	approveCF(t, f, first)
-	// A daily token minted under the first scope.
-	addCFToken(t, f, store.CFToken{ID: "tok-1", Minter: "main", Project: "/example", Mode: "daily"})
+	// A daily token minted under the first scope, current under the arm:
+	// a pass leaves it alone until the scope is replaced.
+	f.arm()
+	eventually(t, "the arm's cleanup kept the minter", func() bool { return !f.b.cf.Loaded("main") })
+	until, epoch, all := f.b.grants.ArmState()
+	addCFToken(t, f, store.CFToken{ID: "tok-1", Minter: "main", Project: "/example", Mode: "daily", Expires: until, ArmEpoch: epoch, AllEpoch: all})
 
 	wider := `{"minter":"main","workers":{"api":["Workers Editor"],"web":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"]}}`
 	setCFManifest(t, f, wider)
@@ -611,8 +615,9 @@ func TestScopeChanged(t *testing.T) {
 	if s := f.b.store.CF().Scopes; len(s) != 1 || s[0].Digest != rows[0].Digest {
 		t.Fatalf("scopes after the second approval = %+v", s)
 	}
-	// The replaced scope's daily token is marked for deletion at once.
-	if tok := f.b.store.CF().Tokens[0]; !tok.Deleting {
+	// The replaced scope's daily token is marked for deletion at once (and
+	// the cf worker may already have deleted it).
+	if toks := f.b.store.CF().Tokens; len(toks) > 0 && !toks[0].Deleting {
 		t.Fatal("the replaced scope's daily token was not marked for deletion")
 	}
 }
@@ -1105,4 +1110,211 @@ func TestCFTokenRemoteRevokedDuringMint(t *testing.T) {
 	if n := cfPosts(fake); n != 1 {
 		t.Fatalf("%d mints, want the one in flight", n)
 	}
+}
+
+// eventually polls cond for up to five seconds.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func lockOp(f *fixture, what ...string) rpc.Resp { return f.send(rpc.Req{Op: "lock", Args: what}) }
+
+// mintedFixture is cfApprovedFixture, armed, with one daily token served.
+func mintedFixture(t *testing.T) (*fixture, *cffake.Server, string) {
+	t.Helper()
+	f, fake := cfApprovedFixture(t)
+	f.arm()
+	r := cfToken(f)
+	wantOK(t, r)
+	live := fake.Live()
+	if len(live) != 1 {
+		t.Fatalf("live = %+v", live)
+	}
+	return f, fake, live[0].ID
+}
+
+func wantCFDeleted(t *testing.T, f *fixture, fake *cffake.Server, id string) {
+	t.Helper()
+	eventually(t, "the token was not deleted at Cloudflare", func() bool { return len(fake.Live()) == 0 })
+	eventually(t, "the record stayed", func() bool { return len(f.b.store.CF().Tokens) == 0 })
+	eventually(t, "no cf-delete for "+id, func() bool {
+		for _, e := range eventsOf(t, f, "cf-delete") {
+			if e.CF != nil && e.CF.TokenID == id && e.Result == "ok" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// Lock arm deletes the daily token with no pass run by hand: the lock
+// kicks the cf worker (ruling F15).
+func TestLockArmDeletesDaily(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	wantOK(t, lockOp(f, "arm"))
+	wantCFDeleted(t, f, fake, id)
+	eventually(t, "the minter stayed in memory", func() bool { return !f.b.cf.Loaded("main") })
+}
+
+func TestLockAllDeletes(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	wantOK(t, lockOp(f))
+	wantCFDeleted(t, f, fake, id)
+}
+
+// lock cf deletes every daily token before it answers and leaves the arm on;
+// the project mints again only after the next arm epoch.
+func TestLockCF(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	wantOK(t, lockOp(f, "cf"))
+	if live := fake.Live(); len(live) != 0 {
+		t.Fatalf("live after lock cf: %+v", live)
+	}
+	wantCFDeleted(t, f, fake, id)
+	if !f.b.grants.Armed() {
+		t.Fatal("lock cf ended the daily arm")
+	}
+	wantWord(t, cfToken(f), "locked")
+	if cfPosts(fake) != 1 {
+		t.Fatal("lock cf did not stop the next mint")
+	}
+	var found bool
+	for _, e := range eventsOf(t, f, "lock") {
+		if e.Tier == "cf" && e.Caller != nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no lock event with tier cf")
+	}
+	// Lock arm and re-arm: a new epoch mints again.
+	wantOK(t, lockOp(f, "arm"))
+	f.arm()
+	wantOK(t, cfToken(f))
+}
+
+// The lock cf deletes run without b.mu: a slow Cloudflare must not stall
+// other clients.
+func TestLockCFRunsWithoutBrokerLock(t *testing.T) {
+	f, _, _ := mintedFixture(t)
+	g := &gatedDelete{Client: f.b.cfAPI, b: f.b}
+	f.b.cfAPI = g
+	wantOK(t, lockOp(f, "cf"))
+	if !g.called || !g.muWasFree {
+		t.Fatalf("delete called %v, b.mu free %v", g.called, g.muWasFree)
+	}
+}
+
+type gatedDelete struct {
+	cfapi.Client
+	b                 *broker
+	called, muWasFree bool
+}
+
+func (g *gatedDelete) Delete(ctx context.Context, m cfapi.Minter, id string) error {
+	g.called = true
+	if g.b.mu.TryLock() {
+		g.muWasFree = true
+		g.b.mu.Unlock()
+	}
+	return g.Client.Delete(ctx, m, id)
+}
+
+func TestLockCFWithoutCloudflare(t *testing.T) {
+	f := newFixture(t)
+	wantWord(t, lockOp(f, "cf"), "not_found")
+}
+
+// restartCF restarts the broker over the same state and points the new
+// broker's Cloudflare client at fake.
+func restartCF(f *fixture, fake *cffake.Server) {
+	f.stop()
+	f.start()
+	f.b.cfAPI = cfapi.NewHTTP(fake.URL(), nil)
+}
+
+func createRawCF(t *testing.T, fake *cffake.Server, minter, name string) string {
+	t.Helper()
+	tok, err := cfapi.NewHTTP(fake.URL(), nil).Create(context.Background(),
+		cfapi.Minter{Name: "main", Kind: cfapi.KindAccount, AccountID: cfTestAccount, Token: []byte(minter)},
+		cfapi.TokenSpec{Name: name, ExpiresOn: time.Now().Add(time.Hour), Policies: fake.Live()[0].Policies})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok.ID
+}
+
+func TestCleanupAtStartup(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	minter := string(sealedMinter(t, f))
+	orphan := createRawCF(t, fake, minter, "opgate host-a x daily 2026-12-08")
+	stored := createRawCF(t, fake, minter, "opgate host-a x stored 2026-12-08")
+	restartCF(f, fake)
+	if len(f.b.store.CF().Tokens) != 1 {
+		t.Fatal("the record did not survive the restart")
+	}
+	f.b.cfStartupCleanup()
+	// The record and the orphan go; the stored-mode token stays.
+	eventually(t, "cleanup kept tokens it should delete", func() bool {
+		live := fake.Live()
+		return len(live) == 1 && live[0].ID == stored && len(f.b.store.CF().Tokens) == 0
+	})
+	eventually(t, "no cf-delete events for the record and the orphan", func() bool {
+		deleted := map[string]bool{}
+		for _, e := range eventsOf(t, f, "cf-delete") {
+			if e.CF != nil && e.Result == "ok" {
+				deleted[e.CF.TokenID] = true
+			}
+		}
+		return deleted[id] && deleted[orphan] && len(deleted) == 2
+	})
+	eventually(t, "the seal or the minter stayed open after cleanup", func() bool {
+		f.b.mu.Lock()
+		defer f.b.mu.Unlock()
+		return !f.b.seal.Unlocked() && !f.b.cf.Loaded("main")
+	})
+}
+
+// sealedMinter reads the enrolled minter back, for a test that needs to
+// create tokens out of band.
+func sealedMinter(t *testing.T, f *fixture) []byte {
+	t.Helper()
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer f.b.seal.Lock()
+	v, err := f.b.seal.Get(cfmint.SealName("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// Under require_prf the seal cannot open at startup: the leftovers stay
+// until the next approval opens it.
+func TestCleanupDeferredUnderPRF(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	key := f.key()
+	prf := bytes.Repeat([]byte{0x44}, 32)
+	prfOnly(t, f, key, prf)
+	restartCF(f, fake)
+	f.b.cfStartupCleanup()
+	time.Sleep(100 * time.Millisecond)
+	if len(fake.Live()) != 1 || len(f.b.store.CF().Tokens) != 1 || f.b.seal.Unlocked() {
+		t.Fatal("cleanup ran, or the seal opened, without an approval under require_prf")
+	}
+	if n := f.b.cf.AwaitingCleanup(); n != 1 {
+		t.Fatalf("AwaitingCleanup = %d", n)
+	}
+	f.approve(key, map[string]any{"arm": "1h"}, prf)
+	wantCFDeleted(t, f, fake, id)
 }

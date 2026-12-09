@@ -625,3 +625,13 @@ func TestLapsedArmReportsNextEpoch(t *testing.T) {
 		})
 	}
 }
+
+func TestLockTargetCF(t *testing.T) {
+	if got := LockTarget("cf"); got != (Target{Kind: "cf"}) {
+		t.Fatalf("LockTarget(cf) = %+v", got)
+	}
+	s, _, _ := newState()
+	if s.Lock(LockTarget("cf")) {
+		t.Fatal("a cf target changed the grants")
+	}
+}

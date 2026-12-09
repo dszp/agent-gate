@@ -539,6 +539,11 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		b.log(audit.Event{Type: "require-prf", Passkey: pk.ID, Result: "ok", Detail: "switched to PRF-only on approval"})
 	}
 	plan.committed = true
+	if plan.needKey && b.seal.Unlocked() {
+		// The seal is open: a chance to clean up what an earlier run left
+		// at Cloudflare (deferred under require_prf until now).
+		b.cfSealOpened()
+	}
 	var verified, absent, unchecked, noncanonical []string
 	for _, id := range plan.ids {
 		row := plan.rows[id]

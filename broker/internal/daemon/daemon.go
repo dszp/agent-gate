@@ -121,6 +121,8 @@ type broker struct {
 	cf    *cfmint.Manager
 	cfAPI cfapi.Client
 	cfCfg atomic.Pointer[config.Cloudflare]
+	// cfKick wakes cfWorker for a pass.
+	cfKick chan struct{}
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -218,6 +220,7 @@ func validateOpBin(path string) error {
 }
 
 func (b *broker) wake() {
+	b.kickCF()
 	b.events.Notify()
 	select {
 	case b.changed <- struct{}{}:
@@ -241,6 +244,10 @@ func (b *broker) maintenance() {
 	for {
 		b.mu.Lock()
 		for _, target := range b.grants.Sweep() {
+			if target == grants.Tier("arm") {
+				// The arm's daily tokens go now, not at the hourly pass.
+				b.kickCF()
+			}
 			e := audit.Event{Type: "grant-expire", Result: "expired"}
 			if target.Kind == "tier" {
 				e.Tier = target.Name
@@ -458,6 +465,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		wg.Go(func() { results <- fn() })
 	}
 	wg.Go(b.maintenance)
+	wg.Go(b.cfWorker)
 	start(func() error {
 		return rpc.Serve(ctx, client, b, rpc.Limits{WaitMax: maxRPCWait, MaxConns: 64, MaxPerUID: 16})
 	})
@@ -466,6 +474,8 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	}
 	httpServer := &http.Server{Handler: http.HandlerFunc(b.servePage), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second}
 	start(func() error { return httpServer.Serve(pageListener) })
+	// The listeners are up: deal with what the last run left at Cloudflare.
+	b.cfStartupCleanup()
 	defer func() {
 		cancel()
 		if admin != nil {
@@ -479,6 +489,15 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		b.grants.Lock(grants.All())
 		b.cancelOpenIfChanged()
 		b.clearOnce()
+		b.mu.Unlock()
+		// Minted tokens end with the broker. The minters are already in
+		// memory, so this needs no seal; it runs without b.mu (a network
+		// call) and after the lock above, so a mint still in flight is
+		// discarded rather than recorded.
+		cfCtx, cfCancel := context.WithTimeout(context.Background(), cfShutdownTimeout)
+		_ = b.cf.Lock(cfCtx, "")
+		cfCancel()
+		b.mu.Lock()
 		b.seal.Lock()
 		b.mu.Unlock()
 		wg.Wait()

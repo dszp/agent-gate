@@ -282,6 +282,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			what = req.Args[0]
 		}
 		target := grants.LockTarget(what)
+		if target.Kind == "cf" {
+			// Network calls: not under b.mu (ruling F14).
+			b.mu.Unlock()
+			return b.cfLockOp(caller), nil
+		}
 		if target == grants.Tier("open") {
 			// "open" names the caller's own window; a remote machine
 			// cannot end this host's open access by that name.
@@ -777,12 +782,21 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 // event; one that changed nothing costs no approval, so it goes through the
 // caller's rate-limited window and never reaches decisions.jsonl.
 func (b *broker) lock(target grants.Target, caller *audit.Caller) error {
+	if target.Kind == "cf" {
+		// Deleting Cloudflare tokens is network work, never under b.mu:
+		// clients use cfLockOp, the page its own path.
+		return fmt.Errorf("unknown lock target")
+	}
 	if target.Kind == "item" {
 		if _, ok := b.items.Items[target.Name]; !ok {
 			return fmt.Errorf("unknown lock target")
 		}
 	}
 	changed := b.grants.Lock(target)
+	if target.Kind != "item" {
+		// A tier or all lock may end daily tokens: delete them now (F15).
+		b.kickCF()
+	}
 	b.cancelOpenIfChanged()
 	discarded := 0
 	if target.Kind == "item" {

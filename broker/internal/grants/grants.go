@@ -356,6 +356,9 @@ func LockTarget(name string) Target {
 		return All()
 	case "arm", "open":
 		return Tier(name)
+	case "cf":
+		// Cloudflare tokens: the daemon deletes them; grants are untouched.
+		return Target{Kind: "cf"}
 	default:
 		return Item(name)
 	}

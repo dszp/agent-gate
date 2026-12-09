@@ -658,6 +658,7 @@ func (b *broker) enrollmentKey(req AdminRequest) error {
 		passkey = a.prfPasskey
 	}
 	b.log(audit.Event{Type: "seal", Passkey: passkey, Result: "ok", Detail: "open-for " + target})
+	b.cfSealOpened()
 	return nil
 }
 

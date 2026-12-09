@@ -54,6 +54,21 @@ type Manager struct {
 	seq     atomic.Uint64                  // private reasons for Verify and mints
 	values  map[string]string              // token record ID -> minted value, memory only
 	minting map[string]chan struct{}       // project -> one daily mint at a time
+	// locked holds the arm epoch under which Lock stopped daily mints, by
+	// project; the key "" is every project. A new arm epoch lifts it.
+	locked map[string]uint64
+	// cleaned names the minters whose previous-boot leftovers have been
+	// listed and deleted; cleanup runs once per minter per boot.
+	cleaned map[string]bool
+	// lastSweep is when the hourly part of a pass last ran.
+	lastSweep time.Time
+
+	// pass serializes Reconcile, Lock's deletes and Cleanup, so no token is
+	// deleted twice. gate is held shared by every mint from its create to
+	// its record write, and exclusively by cleanup's listing, so a token
+	// whose record is still being written never looks like an orphan.
+	pass sync.Mutex
+	gate sync.RWMutex
 }
 
 // New returns a Manager. Now defaults to time.Now.
@@ -62,7 +77,7 @@ func New(d Deps) *Manager {
 		d.Now = time.Now
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
-		values: map[string]string{}, minting: map[string]chan struct{}{}}
+		values: map[string]string{}, minting: map[string]chan struct{}{}, locked: map[string]uint64{}, cleaned: map[string]bool{}}
 }
 
 // Load puts the minter in memory and records reason as a reason to keep it

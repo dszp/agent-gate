@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strings"
@@ -36,6 +37,7 @@ const cfVerifyTimeout = 25 * time.Second
 func (b *broker) initCF(items *config.Items) {
 	b.cfAPI = cfapi.NewHTTP(cfapi.DefaultBaseURL, nil)
 	b.cfCfg.Store(items.Cloudflare)
+	b.cfKick = make(chan struct{}, 1)
 	b.cf = cfmint.New(cfmint.Deps{
 		API:    cfClient{b},
 		Store:  b.store,
@@ -639,7 +641,117 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	return nil
 }
 
-// kickCF wakes the Cloudflare worker to act on tokens marked for deletion.
-// Until the worker (deletion and the hourly sweep) exists, marking a token
-// Deleting is what stops it being served.
-func (b *broker) kickCF() {}
+// Bounds on the cf worker's network work.
+const (
+	cfPassTimeout     = 2 * time.Minute // one Reconcile or Cleanup
+	cfLockTimeout     = 30 * time.Second
+	cfShutdownTimeout = 5 * time.Second
+)
+
+// kickCF wakes the Cloudflare worker for a pass. It never blocks.
+func (b *broker) kickCF() {
+	select {
+	case b.cfKick <- struct{}{}:
+	default:
+	}
+}
+
+// cfWorker runs a Reconcile pass on each kick and at least every
+// cfmint.SweepEvery, outside b.mu, until the broker stops.
+func (b *broker) cfWorker() {
+	t := time.NewTicker(cfmint.SweepEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-b.cfKick:
+		case <-t.C:
+		}
+		ctx, cancel := context.WithTimeout(b.ctx, cfPassTimeout)
+		b.cf.Reconcile(ctx)
+		cancel()
+	}
+}
+
+// cfSealOpened runs whenever an approval or an enrolment opens the seal:
+// it holds every minter whose earlier-boot leftovers are still to be dealt
+// with, while the seal can give them, and cleans up in a goroutine, since
+// the caller holds b.mu. Needs b.mu.
+func (b *broker) cfSealOpened() {
+	if b.cfCfg.Load() == nil {
+		return
+	}
+	b.cf.LoadForCleanup()
+	go func() {
+		ctx, cancel := context.WithTimeout(b.ctx, cfPassTimeout)
+		defer cancel()
+		if n := b.cf.Cleanup(ctx); n > 0 {
+			log.Printf("opgate: %d Cloudflare tokens await cleanup", n)
+		}
+	}()
+}
+
+// cfStartupCleanup deals with the last run's tokens at startup. With the
+// machine wrap the seal opens for it alone and closes again; in PRF-only
+// mode it waits for the next approval that opens the seal.
+func (b *broker) cfStartupCleanup() {
+	cf := b.cfCfg.Load()
+	if cf == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.seal.RequirePRFEnabled() {
+		return
+	}
+	enrolled := slices.ContainsFunc(slices.Collect(maps.Keys(cf.Minters)), func(name string) bool {
+		return b.seal.Has(cfmint.SealName(name))
+	})
+	if !enrolled {
+		return
+	}
+	if !b.seal.Unlocked() {
+		if err := b.seal.Unlock(nil, ""); err != nil {
+			b.log(audit.Event{Type: "seal", Result: "failed", Detail: "open-for cloudflare cleanup: " + err.Error()})
+			return
+		}
+		b.log(audit.Event{Type: "seal", Result: "ok", Detail: "open-for cloudflare cleanup"})
+	}
+	b.cfSealOpened()
+	b.lockIdle()
+}
+
+// cfLockOp is "lock cf": every daily and per-change token is deleted at
+// Cloudflare before the answer. It runs without b.mu (ruling F14).
+func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
+	if b.cfCfg.Load() == nil {
+		return failure("not_found", "unknown lock target")
+	}
+	had := slices.ContainsFunc(b.store.CF().Tokens, func(t store.CFToken) bool { return t.Mode == "daily" || t.Mode == "change" })
+	ctx, cancel := context.WithTimeout(b.ctx, cfLockTimeout)
+	defer cancel()
+	err := b.cf.Lock(ctx, "")
+	e := audit.Event{Type: "lock", Result: "ok", Tier: "cf", Caller: &caller}
+	if err != nil {
+		e.Detail = cfErrText(err)
+	}
+	b.mu.Lock()
+	if had || err != nil {
+		b.log(e)
+	} else {
+		// Nothing to delete costs no approval: rate-limited, out of
+		// decisions.jsonl, like any lock that changed nothing.
+		e.Type = "lock-noop"
+		b.logLimited(e)
+	}
+	b.mu.Unlock()
+	if err != nil {
+		var ce *cfmint.Error
+		if errors.As(err, &ce) {
+			return failure(ce.Word, ce.Detail)
+		}
+		return failure("unavailable", "the Cloudflare lock did not finish")
+	}
+	return rpc.Resp{OK: true}
+}

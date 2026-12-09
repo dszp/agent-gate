@@ -72,12 +72,30 @@ func (m *Manager) Daily(ctx context.Context, a store.CFScopeApproval) (Served, e
 	if arm.Until.IsZero() {
 		return Served{}, errArmOff
 	}
+	if m.lockedFor(a.Project, arm) {
+		return Served{}, errCFLocked
+	}
 	if s, ok := m.reusable(a, arm); ok {
 		return s, nil
 	}
 	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MintTimeout)
 	defer cancel()
-	return m.mintDaily(mctx, a, arm)
+	return m.mintDaily(mctx, a, arm, "")
+}
+
+var errCFLocked = &Error{"locked", "Cloudflare tokens were locked; they mint again after the next daily arm"}
+
+// lockedFor reports whether Lock stopped daily mints for project under
+// this arm epoch.
+func (m *Manager) lockedFor(project string, arm ArmState) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range []string{"", project} {
+		if e, ok := m.locked[k]; ok && e == arm.Epoch {
+			return true
+		}
+	}
+	return false
 }
 
 // projectTurn is the project's one-slot semaphore for daily mints.
@@ -138,7 +156,11 @@ var (
 	errArmMoved   = errors.New("the daily arm ended")
 )
 
-func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm ArmState) (Served, error) {
+// mintDaily mints and records a daily token for a under arm. replaces,
+// when set, names the record this one replaces after a failed expiry
+// update: the same store write that records the new token starts the old
+// one's grace period, so callers move to the new token at once.
+func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm ArmState, replaces string) (Served, error) {
 	cfg := m.d.Config()
 	var mc config.CFMinter
 	if cfg != nil {
@@ -161,6 +183,10 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	tok := m.token(a.Minter)
 	defer zero(tok)
 	am := apiMinter(mc, tok)
+	// Shared with every other mint; cleanup's listing waits for this
+	// token to be recorded or discarded.
+	m.gate.RLock()
+	defer m.gate.RUnlock()
 
 	name := dailyName(cfg.HostLabel, a.Project, a.Origin, m.d.Now())
 	summary := ScopeSummary(a, m.d.Store.CF().Minters[a.Minter])
@@ -180,7 +206,7 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch}
 	moved := func() bool {
 		now := m.d.Arm()
-		return now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero()
+		return now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() || m.lockedFor(a.Project, now)
 	}
 	armEnded := &Error{"locked", "the daily arm ended while the token was minted"}
 	// A lock or an expiry while the mint was in flight moved an epoch: the
@@ -203,6 +229,11 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 		i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.Project })
 		if i < 0 || s.Scopes[i].Digest != a.Digest || s.Scopes[i].Minter != a.Minter {
 			return errScopeMoved
+		}
+		if replaces != "" {
+			if j := slices.IndexFunc(s.Tokens, func(t store.CFToken) bool { return t.ID == replaces }); j >= 0 {
+				s.Tokens[j].GraceUntil = m.d.Now().Add(ReplaceGrace)
+			}
 		}
 		s.Tokens = append(s.Tokens, rec)
 		return nil

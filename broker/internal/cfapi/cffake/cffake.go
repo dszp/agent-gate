@@ -57,6 +57,7 @@ type Server struct {
 	failN      int
 	failStatus int
 	failMsg    string
+	failMethod string
 	clientIP   string
 	now        func() time.Time
 	expiryTake bool
@@ -156,7 +157,15 @@ func (s *Server) FailNext(n, status int) { s.FailNextMessage(n, status, "injecte
 func (s *Server) FailNextMessage(n, status int, msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failN, s.failStatus, s.failMsg = n, status, msg
+	s.failN, s.failStatus, s.failMsg, s.failMethod = n, status, msg, ""
+}
+
+// FailNextMethod is FailNext counting only calls with this HTTP method;
+// other calls pass through untouched.
+func (s *Server) FailNextMethod(method string, n, status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failN, s.failStatus, s.failMsg, s.failMethod = n, status, "injected failure", method
 }
 
 // SetClientIP sets the caller address the fake checks IP filters against.
@@ -379,7 +388,7 @@ func (s *Server) serve(w http.ResponseWriter, req *http.Request) {
 	bearer := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 	s.calls = append(s.calls, call{req.Method, full, bearer})
 
-	if s.failN > 0 {
+	if s.failN > 0 && (s.failMethod == "" || s.failMethod == req.Method) {
 		s.failN--
 		fail(w, s.failStatus, 7003, s.failMsg)
 		return
