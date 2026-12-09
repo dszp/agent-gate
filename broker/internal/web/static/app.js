@@ -59,11 +59,18 @@ function cfScope(v) {
   return el('div', { class: 'cf' },
     el('div', {}, 'Minter ', field('code', 'minter', minter), v.account ? ' · Account ' : null, field('code', 'account', v.account)),
     v.mode && el('div', {}, 'Mode ', field('span', 'mode', v.mode === 'daily' ? 'Daily' : v.mode)),
-    el('ul', { class: 'cf-lines' }, ...(v.lines || []).map((l) => el('li', { class: l.broad && l.broad.length ? 'broad' : '' },
-      ...(l.broad || []).map((b) => el('span', { class: 'badge' }, b)),
-      field('span', 'title', l.group),
-      l.unresolved && el('span', { class: 'meta' }, ' (not reported by the minter)'),
-      el('div', { class: 'meta' }, (l.resources || []).join(' · '))))));
+    cfLines(v));
+}
+
+// cfLines is the list of permission groups: each with every resource it
+// covers, broad marks as badges, and a group the minter does not report
+// flagged. The same rendering serves pending rows and approved scopes.
+function cfLines(v) {
+  return el('ul', { class: 'cf-lines' }, ...(v.lines || []).map((l) => el('li', { class: l.broad && l.broad.length ? 'broad' : '' },
+    ...(l.broad || []).map((b) => el('span', { class: 'badge' }, b)),
+    field('span', 'title', l.group),
+    l.unresolved && el('span', { class: 'bad' }, ' Not reported by the minter'),
+    el('div', { class: 'meta' }, (l.resources || []).join(' · ')))));
 }
 
 async function api(path, body, signal) {
@@ -245,6 +252,7 @@ function render() {
   renderPending();
   renderUnlock();
   renderApproved();
+  renderCloudflare();
   renderActivity();
   renderPasskeys();
   selectionChanged();
@@ -302,7 +310,10 @@ function renderStatus() {
       rows.push([`${it.label} (${it.name})`, until(it.until) + (it.usesLeft ? `, ${it.usesLeft} uses left` : ''), 'item', it.name]);
     }
   }
-  if (!rows.length) {
+  const cf = S.cloudflare;
+  const cfTokens = cf ? cf.tokens.filter((t) => tabOf(t) === activeOrigin) : [];
+  const cfWaiting = cf && !activeOrigin ? cf.awaitingCleanup : 0;
+  if (!rows.length && !cfTokens.length && !cfWaiting) {
     b.append(el('p', { class: 'empty' }, activeOrigin ? 'Open access is locked.' : 'Everything is locked.'));
     return;
   }
@@ -311,7 +322,22 @@ function renderStatus() {
       el('div', {}, el('div', { class: 'title' }, name), el('div', { class: 'meta' }, text)),
       el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
   }
+  if (cfTokens.length || cfWaiting) b.append(cfStatus(cfTokens, cfWaiting));
   if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
+}
+
+// cfStatus is the Cloudflare group of Status: one row per live token with its
+// own Lock, and the count of tokens opgate could not yet delete.
+function cfStatus(tokens, waiting) {
+  const g = el('div', {}, el('h3', {}, 'Cloudflare'));
+  for (const t of tokens) {
+    g.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, `${t.title} · ${t.minterLabel || t.minter} · ${until(t.expires)}`)),
+      el('button', { type: 'button', onclick: () => lock('cf', t.id) }, 'Lock')));
+  }
+  if (tokens.length) g.append(el('p', { class: 'hint' }, 'A locked token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
+  if (waiting) g.append(el('p', { class: 'hint' }, `${waiting} Cloudflare ${waiting === 1 ? 'token' : 'tokens'} awaiting cleanup`));
+  return g;
 }
 
 const rowName = (p) => (p.title || p.path || p.project || 'an unnamed request') + (p.origin ? ` (${originLabel(p.origin)})` : '');
@@ -466,6 +492,34 @@ function renderApproved() {
         el('button', { type: 'button', class: 'danger', onclick: () => runAction({ revoke: [r.id] }, 'Revoked.') }, 'Revoke')));
     }
     b.append(card);
+  }
+}
+
+// renderCloudflare fills the approved-scope and minter sections; both stay
+// hidden when no minter is configured.
+function renderCloudflare() {
+  const cf = S.cloudflare;
+  $('cf-scopes').hidden = !cf;
+  $('cf-minters').hidden = !cf;
+  if (!cf) return;
+  const sb = section('cf-scopes');
+  if (!cf.scopes.length) sb.append(el('p', { class: 'empty' }, 'No Cloudflare scopes are approved.'));
+  for (const sc of cf.scopes) {
+    const where = sc.origin ? `${originLabel(sc.origin)}: ${sc.title}` : sc.title;
+    sb.append(el('div', { class: 'card' },
+      el('div', { class: 'spread' },
+        el('div', { class: 'title' }, `${where} · ${sc.minterLabel || sc.minter} · ${sc.mode === 'daily' ? 'Daily' : sc.mode}`),
+        // sc.project is the key the server revokes by; it is never shown.
+        el('button', { type: 'button', class: 'danger', onclick: () => runAction({ cfRevoke: [sc.project] }, 'Revoked.') }, 'Revoke')),
+      el('div', { class: 'cf' }, cfLines(sc))));
+  }
+  const mb = section('cf-minters');
+  for (const m of cf.minters) {
+    const failed = m.status !== 'active';
+    const day = (iso) => new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+    mb.append(el('div', { class: 'card' },
+      el('div', { class: failed ? 'bad' : '' }, [m.label || m.name, m.kind, m.status, m.expires && `expires ${day(m.expires)}`].filter(Boolean).join(' · ')),
+      m.lastError && el('div', { class: 'meta' }, `Last failure: ${m.lastError}`)));
   }
 }
 
@@ -941,7 +995,7 @@ const DENY_BATCH = 50;
 async function lock(kind, what = '') {
   try {
     await api('/api/lock', { kind, what });
-    notice('ok', kind === 'all' ? 'Everything locked.' : 'Locked.');
+    notice('ok', kind === 'all' ? 'Everything locked.' : kind === 'cf' ? 'Locked. Cloudflare minting resumes at the next daily arm.' : 'Locked.');
   } catch (e) { notice('bad', e.message); }
   refresh();
 }

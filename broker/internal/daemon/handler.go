@@ -259,7 +259,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			page = b.cfg.Origins[0].Origin
 		}
 		b.mu.Unlock()
-		return rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}, nil
+		resp := rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}
+		// Reads the store and the clock only: no network, no b.mu.
+		resp.CFConfigured, resp.CF = b.cfStatus(caller.Remote)
+		return resp, nil
 	case "request-unlock":
 		defer b.mu.Unlock()
 		if b.remoteRevoked(entry) {

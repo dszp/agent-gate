@@ -5,11 +5,12 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
 func TestFormatStatusPlainLines(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.Local)
-	if got, want := FormatStatus(grants.Status{}, nil, nil, now), "Daily arm: off\nOpen access: off\nItems: off\nSSH groups: off\n"; got != want {
+	if got, want := FormatStatus(grants.Status{}, nil, nil, false, nil, now), "Daily arm: off\nOpen access: off\nItems: off\nSSH groups: off\n"; got != want {
 		t.Fatalf("all off:\n%s\nwant\n%s", got, want)
 	}
 	st := grants.Status{
@@ -21,7 +22,7 @@ func TestFormatStatusPlainLines(t *testing.T) {
 		"Open access: project, shared until 15:20\n" +
 		"Items: ansible-vault until 15:40, api until 13:00 (2 uses left)\n" +
 		"SSH groups: deploy until " + now.Add(14*time.Hour).Format("Mon 15:04") + "\n"
-	if got := FormatStatus(st, map[string]string{"deploy": "ssh-group", "ansible-vault": "op-ref", "api": "op-ref"}, nil, now); got != want {
+	if got := FormatStatus(st, map[string]string{"deploy": "ssh-group", "ansible-vault": "op-ref", "api": "op-ref"}, nil, false, nil, now); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
 }
@@ -35,7 +36,30 @@ func TestFormatStatusListsLockedAndPerUseItems(t *testing.T) {
 		"Items: open-item until 13:00\nSSH groups: off\n" +
 		"Locked, request with opgate request-unlock <name>: agents (SSH group), vault\n" +
 		"Per-use, queued for approval on each use: prod (SSH group), tags (git signing)\n"
-	if got := FormatStatus(st, kinds, modes, now); got != want {
+	if got := FormatStatus(st, kinds, modes, false, nil, now); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestStatusCFLine(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.Local)
+	base := "Daily arm: off\nOpen access: off\nItems: off\nSSH groups: off\n"
+	// No minter configured: no Cloudflare line at all.
+	if got := FormatStatus(grants.Status{}, nil, nil, false, nil, now); got != base {
+		t.Fatalf("not configured:\n%s", got)
+	}
+	if got := FormatStatus(grants.Status{}, nil, nil, true, nil, now); got != base+"Cloudflare: off\n" {
+		t.Fatalf("configured, no tokens:\n%s", got)
+	}
+	cf := []rpc.CFStatus{
+		{Kind: "daily", Project: "/work/site", Minter: "main", Expires: now.Add(2 * time.Hour)},
+		{Kind: "change", Change: "chg-1", Minter: "main", Expires: now.Add(26 * time.Hour)},
+	}
+	want := base + "Cloudflare: 2 tokens\n  /work/site until 14:00\n  chg-1 until " + now.Add(26*time.Hour).Format("Mon 15:04") + "\n"
+	if got := FormatStatus(grants.Status{}, nil, nil, true, cf, now); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if got := FormatStatus(grants.Status{}, nil, nil, true, cf[:1], now); got != base+"Cloudflare: 1 token\n  /work/site until 14:00\n" {
+		t.Fatalf("one token:\n%s", got)
 	}
 }

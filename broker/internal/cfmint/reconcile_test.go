@@ -659,3 +659,23 @@ func TestRetryBackoff(t *testing.T) {
 		t.Fatalf("%d PUTs after the interval, want 2", puts())
 	}
 }
+
+// Snapshot lists the tokens being served and counts the ones awaiting
+// cleanup; a token whose arm ended is the second, not the first.
+func TestSnapshot(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	a := r.mint("/home/x/a")
+	snap := r.m.Snapshot()
+	if len(snap.Tokens) != 1 || snap.Tokens[0].ID != a.RecordID || snap.AwaitingCleanup != 0 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	// Mark it deleted-pending, as Lock does before it calls Cloudflare.
+	if err := r.st.UpdateCF(func(s *store.CFState) error { s.Tokens[0].Deleting = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	snap = r.m.Snapshot()
+	if len(snap.Tokens) != 0 || snap.AwaitingCleanup != 1 {
+		t.Fatalf("after marking: %+v", snap)
+	}
+}

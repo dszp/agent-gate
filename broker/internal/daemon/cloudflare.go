@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -722,6 +723,31 @@ func (b *broker) cfStartupCleanup() {
 	b.lockIdle()
 }
 
+// cfStatus lists the live Cloudflare tokens minted for origin (a remote's
+// name, "" for this host): a caller sees its own, never another's. Values
+// are never in the records. configured is false when no minter is set up.
+func (b *broker) cfStatus(origin string) (configured bool, out []rpc.CFStatus) {
+	if b.cfCfg.Load() == nil {
+		return false, nil
+	}
+	for _, t := range b.cf.Snapshot().Tokens {
+		if t.Origin != origin {
+			continue
+		}
+		out = append(out, rpc.CFStatus{Kind: t.Mode, Project: strings.TrimPrefix(t.Project, "remote:"+origin+":"), Change: t.Change, Minter: t.Minter, Expires: t.Expires})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Expires.Before(out[j].Expires) })
+	return true, out
+}
+
+// cfPageLock is the page's Lock for one Cloudflare token, or every one with
+// "". It never takes b.mu: the Cloudflare calls take their time (ruling F14).
+func (b *broker) cfPageLock(recordID string) error {
+	ctx, cancel := context.WithTimeout(b.ctx, cfLockTimeout)
+	defer cancel()
+	return b.cf.Lock(ctx, recordID)
+}
+
 // cfLockOp is "lock cf": every daily and per-change token is deleted at
 // Cloudflare before the answer. It runs without b.mu (ruling F14).
 func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
@@ -729,6 +755,7 @@ func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
 		return failure("not_found", "unknown lock target")
 	}
 	had := slices.ContainsFunc(b.store.CF().Tokens, func(t store.CFToken) bool { return t.Mode == "daily" || t.Mode == "change" })
+	armed := b.grants.Armed()
 	ctx, cancel := context.WithTimeout(b.ctx, cfLockTimeout)
 	defer cancel()
 	err := b.cf.Lock(ctx, "")
@@ -737,7 +764,9 @@ func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
 		e.Detail = cfErrText(err)
 	}
 	b.mu.Lock()
-	if had || err != nil {
+	// An armed lock stops the next mint (until the next arm) even when there
+	// was nothing to delete, so it is a real lock.
+	if had || err != nil || armed {
 		b.log(e)
 	} else {
 		// Nothing to delete costs no approval: rate-limited, out of

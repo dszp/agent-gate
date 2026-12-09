@@ -3,11 +3,17 @@ package web
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/cfscope"
+	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -188,4 +194,136 @@ func (s *server) buildCFRevoke(projects []string, p *approve.Payload, x *buildEx
 		x.cfRevoke[project] = v
 	}
 	return nil
+}
+
+// CFStateView is the Cloudflare part of /api/state: live tokens, the
+// configured minters and the approved scopes. No token value and no minter
+// secret is held anywhere it could be read from.
+type CFStateView struct {
+	Tokens  []cfTokenView  `json:"tokens"`
+	Minters []cfMinterView `json:"minters"`
+	Scopes  []cfScopeView  `json:"scopes"`
+	// AwaitingCleanup counts tokens opgate stopped serving but could not yet
+	// delete at Cloudflare.
+	AwaitingCleanup int `json:"awaitingCleanup"`
+}
+
+// cfTokenView is one live token: Title is the project path or the change ID.
+type cfTokenView struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"` // daily or change
+	Title       string `json:"title"`
+	Origin      string `json:"origin,omitempty"`
+	Minter      string `json:"minter"`
+	MinterLabel string `json:"minterLabel,omitempty"`
+	Expires     string `json:"expires"`
+}
+
+type cfMinterView struct {
+	Name      string `json:"name"`
+	Label     string `json:"label,omitempty"`
+	Kind      string `json:"kind"`
+	Status    string `json:"status"`
+	Expires   string `json:"expires,omitempty"`
+	LastError string `json:"lastError,omitempty"`
+}
+
+// cfScopeView is an approved scope as the pending row showed it. Project is
+// the exact key a revoke names; the page sends it back and never renders it.
+type cfScopeView struct {
+	Project string `json:"project"`
+	Title   string `json:"title"`
+	Origin  string `json:"origin,omitempty"`
+	CFView
+}
+
+// cfState builds the Cloudflare view, or nil when no minter is configured or
+// the daemon wired nothing.
+func (s *server) cfState() *CFStateView {
+	cfg := s.d.Items.Cloudflare
+	if cfg == nil || len(cfg.Minters) == 0 || s.d.Cloudflare == nil {
+		return nil
+	}
+	snap := s.d.Cloudflare()
+	label := func(minter string) string { return visible(cfg.Minters[minter].Label) }
+	out := &CFStateView{Tokens: []cfTokenView{}, Minters: []cfMinterView{}, Scopes: []cfScopeView{}, AwaitingCleanup: snap.AwaitingCleanup}
+	for _, t := range snap.Tokens {
+		title := t.Change
+		if t.Mode == "daily" {
+			title = t.Project
+			if p := remotePath(t.Project); p != "" {
+				title = p
+			}
+		}
+		out.Tokens = append(out.Tokens, cfTokenView{ID: t.ID, Kind: t.Mode, Title: visible(title), Origin: t.Origin,
+			Minter: visible(t.Minter), MinterLabel: label(t.Minter), Expires: stamp(t.Expires)})
+	}
+	for _, name := range sortedKeys(cfg.Minters) {
+		m, st := cfg.Minters[name], snap.Minters[name]
+		status := st.Status
+		if status == "" {
+			status = "not verified"
+		}
+		out.Minters = append(out.Minters, cfMinterView{Name: visible(name), Label: visible(m.Label), Kind: m.Kind, Status: visible(status),
+			Expires: stamp(st.Expires), LastError: visible(st.LastError)})
+	}
+	scopes := slices.Clone(s.d.Store.CF().Scopes)
+	sort.Slice(scopes, func(i, j int) bool { return scopes[i].Project < scopes[j].Project })
+	for _, a := range scopes {
+		v := &CFView{Minter: visible(a.Minter), MinterLabel: label(a.Minter), Mode: a.Mode, Account: a.AccountID, Lines: []cfLine{}}
+		if sc, err := cfscope.Parse(a.Scope); err == nil {
+			// The same minter group snapshot the pending row and the server
+			// check use; a group it no longer reports comes back Unresolved.
+			v, _ = s.cfView(a.Minter, sc, a.Mode)
+		}
+		title := a.Project
+		if p := remotePath(a.Project); p != "" {
+			title = p
+		}
+		out.Scopes = append(out.Scopes, cfScopeView{Project: a.Project, Title: visible(title), Origin: a.Origin, CFView: *v})
+	}
+	return out
+}
+
+// lockCF is the page's Lock for one Cloudflare token, or for all with an
+// empty record ID. The record must be one the page shows as live. The
+// Cloudflare calls run outside every broker lock.
+func (s *server) lockCF(w http.ResponseWriter, recordID string) {
+	if s.d.CFLock == nil || s.d.Cloudflare == nil {
+		apiError(w, http.StatusBadRequest, "unknown lock target")
+		return
+	}
+	if recordID != "" && !slices.ContainsFunc(s.d.Cloudflare().Tokens, func(t store.CFToken) bool { return t.ID == recordID }) {
+		apiError(w, http.StatusBadRequest, "unknown Cloudflare token")
+		return
+	}
+	err := s.d.CFLock(recordID)
+	ev := audit.Event{Type: "web-lock", Result: "ok", Tier: "cf", Detail: recordID}
+	if err != nil {
+		var ce *cfmint.Error
+		switch {
+		case errors.As(err, &ce) && ce.Word == "not_found":
+			apiError(w, http.StatusBadRequest, "unknown Cloudflare token")
+		case errors.As(err, &ce):
+			// Serving has stopped; the delete is retried by the broker.
+			ev.Result, ev.Detail = "error", strings.TrimSpace(recordID+" "+ce.Detail)
+			s.audit(ev)
+			apiError(w, http.StatusBadGateway, ce.Detail)
+		default:
+			apiError(w, http.StatusBadGateway, "the Cloudflare lock did not finish")
+		}
+		return
+	}
+	s.audit(ev)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// changeChips are the lifetimes a per-change request offers: whole hours
+// from one hour (the request's unit is whole hours, so a 30-minute chip
+// would send Hours: 0 and be refused; ruling F20).
+func changeChips(def, max time.Duration) []chip {
+	return slices.DeleteFunc(chips(def, max), func(c chip) bool {
+		d, err := config.ParseDuration(c.Value)
+		return err != nil || d < time.Hour || d%time.Hour != 0
+	})
 }

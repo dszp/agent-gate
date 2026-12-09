@@ -593,3 +593,32 @@ func (m *Manager) AwaitingCleanup() int {
 	}
 	return n
 }
+
+// Snapshot is what the page and status show of the minters: the tokens
+// being served now, every minter's last verification and the leftover count.
+type Snapshot struct {
+	Tokens          []store.CFToken
+	Minters         map[string]store.CFMinterStatus
+	AwaitingCleanup int
+}
+
+// Snapshot reads the records once. Tokens holds the daily and change tokens
+// that are still served: not marked for deletion, not replaced, not ended by
+// an epoch or by their expiry. Those a pass would delete are counted in
+// AwaitingCleanup instead. It makes no network call and takes no lock the
+// broker holds.
+func (m *Manager) Snapshot() Snapshot {
+	arm, now := m.d.Arm(), m.d.Now()
+	cf := m.d.Store.CF()
+	out := Snapshot{Minters: cf.Minters}
+	for _, t := range cf.Tokens {
+		switch {
+		case t.Mode != "daily" && t.Mode != "change":
+		case stale(t, arm, now, true):
+			out.AwaitingCleanup++
+		case t.GraceUntil.IsZero():
+			out.Tokens = append(out.Tokens, t)
+		}
+	}
+	return out
+}

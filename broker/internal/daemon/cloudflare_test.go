@@ -1318,3 +1318,92 @@ func TestCleanupDeferredUnderPRF(t *testing.T) {
 	f.approve(key, map[string]any{"arm": "1h"}, prf)
 	wantCFDeleted(t, f, fake, id)
 }
+
+// statusAs sends "status" as the local caller, or as the remote mapRemote
+// set up when remote is true.
+func statusAs(t *testing.T, f *fixture) rpc.Resp {
+	t.Helper()
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Close()
+	r, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{Op: "status"}, mf)
+	return r
+}
+
+// A caller sees its own origin's tokens, never another's; a broker with no
+// minter reports nothing.
+func TestStatusCFOrigin(t *testing.T) {
+	f := newFixture(t)
+	if r := f.send(rpc.Req{Op: "status"}); r.CFConfigured || len(r.CF) != 0 {
+		t.Fatalf("no minter configured: %+v", r)
+	}
+	f, _, _ = cfFixture(t)
+	if r := f.send(rpc.Req{Op: "status"}); !r.CFConfigured || len(r.CF) != 0 {
+		t.Fatalf("configured, no tokens: %+v", r)
+	}
+	f.arm()
+	_, epoch, all := f.b.grants.ArmState()
+	exp := time.Now().Add(time.Hour).Truncate(time.Second)
+	for _, tok := range []store.CFToken{
+		{ID: "t-local", Minter: "main", Project: "/example", Mode: "daily", ArmEpoch: epoch, AllEpoch: all, Expires: exp},
+		{ID: "t-change", Minter: "main", Project: "/example", Change: "chg-1", Mode: "change", AllEpoch: all, Expires: exp},
+		{ID: "t-remote", Minter: "main", Project: "remote:mac-dev:/p", Origin: "mac-dev", Mode: "daily", ArmEpoch: epoch, AllEpoch: all, Expires: exp},
+		// Replaced and awaiting deletion: not live.
+		{ID: "t-old", Minter: "main", Project: "/old", Mode: "daily", ArmEpoch: epoch, AllEpoch: all, Expires: exp, GraceUntil: exp},
+		{ID: "t-del", Minter: "main", Project: "/del", Mode: "daily", ArmEpoch: epoch, AllEpoch: all, Expires: exp, Deleting: true},
+	} {
+		addCFToken(t, f, tok)
+	}
+	local := f.send(rpc.Req{Op: "status"})
+	if len(local.CF) != 2 || local.CF[0].Kind != "daily" || local.CF[0].Project != "/example" || local.CF[1].Kind != "change" || local.CF[1].Change != "chg-1" ||
+		!local.CF[0].Expires.Equal(exp) {
+		t.Fatalf("local status: %+v", local.CF)
+	}
+	mapRemote(t, f)
+	remote := statusAs(t, f)
+	if !remote.CFConfigured || len(remote.CF) != 1 || remote.CF[0].Project != "/p" {
+		t.Fatalf("remote status: %+v", remote.CF)
+	}
+}
+
+// An armed lock cf is a real lock even with no token to delete: it stops
+// the next mint, so it is logged as a lock, not a no-op.
+func TestLockCFArmedNoTokensLogsLock(t *testing.T) {
+	f, _ := cfApprovedFixture(t)
+	f.arm()
+	wantOK(t, lockOp(f, "cf"))
+	if n := len(eventsOf(t, f, "lock")); n != 1 {
+		t.Fatalf("%d lock events, want 1", n)
+	}
+	if n := len(eventsOfAll(t, f, "lock-noop")); n != 0 {
+		t.Fatalf("%d lock-noop events", n)
+	}
+	wantWord(t, cfToken(f), "locked")
+}
+
+// The page's Lock deletes the one token it names, leaves the others, and
+// runs while another goroutine holds b.mu (ruling F14).
+func TestPageLockCFRecord(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	addCFToken(t, f, store.CFToken{ID: "other", Minter: "main", Project: "/other", Mode: "daily",
+		Expires: time.Now().Add(time.Hour)})
+	f.b.mu.Lock()
+	err := f.b.cfPageLock(id)
+	f.b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live := fake.Live(); len(live) != 0 {
+		t.Fatalf("live after page lock: %+v", live)
+	}
+	recs := f.b.store.CF().Tokens
+	if len(recs) != 1 || recs[0].ID != "other" {
+		t.Fatalf("records = %+v", recs)
+	}
+	var ce *cfmint.Error
+	if err := f.b.cfPageLock("missing"); !errors.As(err, &ce) || ce.Word != "not_found" {
+		t.Fatalf("unknown record: %v", err)
+	}
+}

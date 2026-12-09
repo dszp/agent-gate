@@ -43,6 +43,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
@@ -133,6 +134,15 @@ type Deps struct {
 	AdminPayload func(id string) (approve.Payload, bool)
 	// Lock serializes locking with authorization and secret release.
 	Lock func(what grants.Target) error
+	// Cloudflare reports the live minted tokens and the minters' state for the
+	// page. It reads state only: no network call, no broker lock. Nil, or no
+	// configured minter, leaves Cloudflare off the page.
+	Cloudflare func() cfmint.Snapshot
+	// CFLock deletes one Cloudflare token record, or every one when recordID
+	// is "", and stops further mints until the next daily arm. It runs the
+	// Cloudflare calls itself and must not take the broker lock (ruling F14);
+	// a *cfmint.Error with word "not_found" names an unknown record.
+	CFLock func(recordID string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -999,6 +1009,8 @@ type stateView struct {
 	// Activity lists at most activityMax of them.
 	ActivityCount int           `json:"activityCount"`
 	Passkeys      []passkeyView `json:"passkeys"`
+	// Cloudflare is nil, and absent from the JSON, when no minter is configured.
+	Cloudflare *CFStateView `json:"cloudflare,omitempty"`
 }
 
 // sortedPending lists sensitive requests first, newest first within each.
@@ -1121,6 +1133,8 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			v.Activity = append(v.Activity, eventViewOf(events[i]))
 		}
 	}
+
+	v.Cloudflare = s.cfState()
 
 	pks := s.d.Store.Passkeys()
 	v.Enroll = len(pks) == 0
@@ -2161,6 +2175,9 @@ func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ev.Item = target.Name
+	case "cf":
+		s.lockCF(w, target.Name)
+		return
 	default:
 		apiError(w, http.StatusBadRequest, "unknown lock target")
 		return

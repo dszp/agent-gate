@@ -240,7 +240,7 @@ func (s *session) dispatch(args []string) error {
 			if *asJSON || r.Status == nil {
 				return s.printOut(r)
 			}
-			out := FormatStatus(*r.Status, r.ItemKinds, r.ItemModes, time.Now())
+			out := FormatStatus(*r.Status, r.ItemKinds, r.ItemModes, r.CFConfigured, r.CF, time.Now())
 			if r.PageURL != "" {
 				out += "Page: " + clean(r.PageURL) + "\n"
 			}
