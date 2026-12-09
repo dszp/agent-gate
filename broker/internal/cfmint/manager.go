@@ -48,10 +48,12 @@ type Deps struct {
 type Manager struct {
 	d Deps
 
-	mu     sync.Mutex
-	loaded map[string][]byte              // decrypted minters
-	holds  map[string]map[string]struct{} // minter -> reasons to keep it loaded
-	seq    atomic.Uint64                  // private reasons for Verify
+	mu      sync.Mutex
+	loaded  map[string][]byte              // decrypted minters
+	holds   map[string]map[string]struct{} // minter -> reasons to keep it loaded
+	seq     atomic.Uint64                  // private reasons for Verify and mints
+	values  map[string]string              // token record ID -> minted value, memory only
+	minting map[string]*sync.Mutex         // project -> one daily mint at a time
 }
 
 // New returns a Manager. Now defaults to time.Now.
@@ -59,7 +61,8 @@ func New(d Deps) *Manager {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
-	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{}}
+	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
+		values: map[string]string{}, minting: map[string]*sync.Mutex{}}
 }
 
 // Load puts the minter in memory and records reason as a reason to keep it
@@ -194,6 +197,17 @@ func (m *Manager) Verify(ctx context.Context, minter string) (store.CFMinterStat
 	return st, nil
 }
 
+// ipRefusal is the spec's text for a minter its own IP filter refused.
+func (m *Manager) ipRefusal() string {
+	ip := "an unknown address"
+	if m.d.ClientIP != nil {
+		if v := m.d.ClientIP(); v != "" {
+			ip = v
+		}
+	}
+	return "minter refused from " + ip + "; edit the minter's IP filter in the Cloudflare dashboard"
+}
+
 // check runs the Cloudflare calls and builds the status to store. Every string
 // it takes from a lower layer is scrubbed of the minter.
 func (m *Manager) check(ctx context.Context, mc config.CFMinter, extraDeny []string, tok []byte) store.CFMinterStatus {
@@ -201,14 +215,8 @@ func (m *Manager) check(ctx context.Context, mc config.CFMinter, extraDeny []str
 	am := apiMinter(mc, tok)
 	fail := func(err error) store.CFMinterStatus {
 		if cfapi.IPRefused(err) {
-			ip := "an unknown address"
-			if m.d.ClientIP != nil {
-				if v := m.d.ClientIP(); v != "" {
-					ip = v
-				}
-			}
 			st.Status = "failed: refused by the minter's IP filter"
-			st.LastError = "minter refused from " + ip + "; edit the minter's IP filter in the Cloudflare dashboard"
+			st.LastError = m.ipRefusal()
 			return st
 		}
 		st.Status = "failed: " + scrub(err.Error(), tok)

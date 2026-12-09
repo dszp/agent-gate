@@ -5,6 +5,8 @@
 package grants
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"strings"
@@ -87,7 +89,9 @@ type State struct {
 	// armEpoch counts arm windows that have ended: it moves whenever a
 	// non-zero arm is lapsed, swept or locked, and never when a live arm is
 	// extended. allEpoch counts Lock(All()) calls. Cloudflare tokens record
-	// both at mint time, so a bump marks every token minted before it.
+	// both at mint time, so a bump marks every token minted before it. Both
+	// start at a random value per boot, so a record written before a restart
+	// never matches an epoch of this one.
 	armEpoch, allEpoch uint64
 }
 
@@ -95,6 +99,8 @@ type State struct {
 // state changes, never while the internal lock is held.
 func New(clock Clock, onChange func()) *State {
 	return &State{
+		armEpoch:  randEpoch(),
+		allEpoch:  randEpoch(),
 		clock:     clock,
 		onChange:  onChange,
 		open:      map[string]openWindow{},
@@ -220,14 +226,30 @@ func (s *State) setOpen(origin string, until time.Time, sets []string) {
 
 // ArmState returns when the arm ends (zero when it is not live) and the two
 // epochs. The arm epoch changes each time an arm window ends or is locked, so
-// a re-arm while armed keeps it.
+// a re-arm while armed keeps it. An arm that has lapsed but not yet been swept
+// already reports the epoch that Sweep, Lock or the next Apply will produce,
+// so epoch equality alone decides whether a token is still valid.
 func (s *State) ArmState() (until time.Time, armEpoch, allEpoch uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if live(s.arm, s.clock.Now()) {
+	armEpoch = s.armEpoch
+	switch {
+	case live(s.arm, s.clock.Now()):
 		until = s.arm
+	case !s.arm.IsZero():
+		armEpoch++
 	}
-	return until, s.armEpoch, s.allEpoch
+	return until, armEpoch, s.allEpoch
+}
+
+// randEpoch seeds an epoch. A failing system random source is not
+// survivable for the broker, which needs it for every request ID too.
+func randEpoch() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("grants: no system randomness: " + err.Error())
+	}
+	return binary.LittleEndian.Uint64(b[:])
 }
 
 func (s *State) Armed() bool {

@@ -86,3 +86,14 @@ func IPRefused(err error) bool {
 	}
 	return false
 }
+
+// Unreachable reports a failure before Cloudflare answered (dial, TLS,
+// timeout, a broken body) and returns its cause. The cause never carries the
+// bearer: it is a header, not part of any URL or transport error.
+func Unreachable(err error) (cause error, ok bool) {
+	var te *transportError
+	if errors.As(err, &te) {
+		return te.err, true
+	}
+	return nil, false
+}

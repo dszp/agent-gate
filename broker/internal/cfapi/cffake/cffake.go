@@ -60,6 +60,7 @@ type Server struct {
 	now        func() time.Time
 	expiryTake bool
 	seq        int
+	onCreate   func()
 }
 
 func New(t testing.TB) *Server {
@@ -180,6 +181,15 @@ func (s *Server) SetNow(now func() time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.now = now
+}
+
+// SetCreateHook runs f after each token is created and before the answer is
+// sent, so a test can change the world while a mint is in flight. f runs with
+// the fake's lock held: it must not call the fake.
+func (s *Server) SetCreateHook(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCreate = f
 }
 
 // SetExpiryUpdate(false) makes PUT succeed but keep expires_on, the way
@@ -544,6 +554,9 @@ func (s *Server) handleTokens(w http.ResponseWriter, req *http.Request, caller *
 			r.filter = f
 		}
 		s.byValue[r.value] = r
+		if s.onCreate != nil {
+			s.onCreate()
+		}
 		out := s.wire(r)
 		out["value"] = r.value
 		reply(w, 200, out, nil)

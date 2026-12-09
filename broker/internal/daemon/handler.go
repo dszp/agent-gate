@@ -211,6 +211,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		project = p.Root
 	}
 	event := audit.Event{Caller: &caller, Project: project}
+	if req.Op == "cf-token" {
+		// Logged as refused, so it stays out of decisions.jsonl (ruling F24).
+		event.Type = "cf-refused"
+	}
 	if utf8.RuneCountInString(req.Reason) <= 300 {
 		event.Reason = req.Reason
 	}

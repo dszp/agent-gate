@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 )
@@ -357,4 +358,20 @@ func Resolve(ctx context.Context, s Scope, groups []cfapi.PermissionGroup, d *De
 		ps[i] = p.policy
 	}
 	return ps, nil
+}
+
+// SummaryMax bounds the scope summary an audit event carries, in runes.
+const SummaryMax = 300
+
+// Summary is a scope's lines as one audit string, at most SummaryMax runes.
+func Summary(lines []Line) string {
+	parts := make([]string, 0, len(lines))
+	for _, l := range lines {
+		parts = append(parts, l.Group+" on "+strings.Join(l.Resources, ", "))
+	}
+	s := strings.Join(parts, "; ")
+	if utf8.RuneCountInString(s) > SummaryMax {
+		s = string([]rune(s)[:SummaryMax-1]) + "…"
+	}
+	return s
 }

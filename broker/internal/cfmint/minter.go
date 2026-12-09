@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
+	"github.com/dszp/agent-gate/broker/internal/cfscope"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -46,4 +47,14 @@ func GroupsOf(st store.CFMinterStatus) []cfapi.PermissionGroup {
 		out[i] = cfapi.PermissionGroup{ID: g.ID, Name: g.Name, Scopes: append([]string(nil), g.Scopes...)}
 	}
 	return out
+}
+
+// ScopeSummary describes an approved scope for the audit log, from the
+// minter's cached groups.
+func ScopeSummary(a store.CFScopeApproval, st store.CFMinterStatus) string {
+	s, err := cfscope.Parse(a.Scope)
+	if err != nil {
+		return ""
+	}
+	return cfscope.Summary(cfscope.Lines(s, GroupsOf(st)))
 }

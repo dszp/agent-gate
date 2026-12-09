@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
@@ -178,11 +177,36 @@ func (b *broker) cfVerifyAtArm() {
 	}
 }
 
-// cfServeApproved answers a cf-token request whose manifest matches the
-// approved scope. Minting the daily token is the next step's; until it lands
-// this answers locked, and tests see that the approved path was reached.
-var cfServeApproved = func(b *broker, ctx context.Context, caller audit.Caller, a store.CFScopeApproval) rpc.Resp {
-	return failure("locked", "daily mint arrives in a later step")
+// cfMintTimeout bounds one daily mint: the create, and the delete of a token
+// minted into a lock.
+const cfMintTimeout = 40 * time.Second
+
+// cfServe answers a cf-token request whose manifest matches the approved
+// scope with the project's daily token. The value goes into this response's
+// Values and nowhere else; the audit event names the token by its ID. The
+// remote mapping is checked again after the mint, which may take seconds.
+func (b *broker) cfServe(ctx context.Context, caller audit.Caller, entry config.Remote, a store.CFScopeApproval) rpc.Resp {
+	// The mint runs on the broker's context, not the caller's: other callers
+	// may wait on the same mint, and a token Cloudflare created must be
+	// recorded even if this caller has gone.
+	mctx, cancel := context.WithTimeout(b.ctx, cfMintTimeout)
+	defer cancel()
+	s, err := b.cf.Daily(mctx, a)
+	if err != nil {
+		return cfFailure(err)
+	}
+	b.mu.Lock()
+	revoked := b.remoteRevoked(entry)
+	b.mu.Unlock()
+	if revoked {
+		return errRemoteRevoked()
+	}
+	if ctx.Err() != nil {
+		return failure("unavailable", "connection closed")
+	}
+	b.log(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,
+		CF: &audit.CF{TokenID: s.RecordID, Minter: a.Minter, Mode: "daily", Expires: s.Expires}})
+	return rpc.Resp{OK: true, Values: map[string]string{"CLOUDFLARE_API_TOKEN": s.Token, "CLOUDFLARE_ACCOUNT_ID": s.AccountID}}
 }
 
 // cfRequest is a project's cloudflare entry, checked and in the form an
@@ -333,8 +357,12 @@ func (b *broker) cfTokenOp(ctx context.Context, caller audit.Caller, entry confi
 		}
 		approved, found := b.cfApproval(p.Root)
 		if found && approved.Digest == r.digest {
+			revoked := b.remoteRevoked(entry)
 			b.mu.Unlock()
-			return cfServeApproved(b, ctx, caller, approved)
+			if revoked {
+				return errRemoteRevoked()
+			}
+			return b.cfServe(ctx, caller, entry, approved)
 		}
 		denyKey := remoteDenyKey(caller.Remote, "cf:"+p.Root)
 		switch {
@@ -438,22 +466,6 @@ var errCFChanged = errors.New("a Cloudflare request changed; reload")
 // write fail.
 var cfUpdate = func(s *store.Store, f func(*store.CFState) error) error { return s.UpdateCF(f) }
 
-// cfSummaryMax bounds the scope summary an audit event carries.
-const cfSummaryMax = 300
-
-// cfSummary is a scope's lines as one audit string, at most cfSummaryMax runes.
-func cfSummary(lines []cfscope.Line) string {
-	parts := make([]string, 0, len(lines))
-	for _, l := range lines {
-		parts = append(parts, l.Group+" on "+strings.Join(l.Resources, ", "))
-	}
-	s := strings.Join(parts, "; ")
-	if utf8.RuneCountInString(s) > cfSummaryMax {
-		s = string([]rune(s)[:cfSummaryMax-1]) + "…"
-	}
-	return s
-}
-
 // prepareCF checks and resolves every Cloudflare decision in the plan. It
 // runs under b.mu inside the approval's budget, with the seal open: this is
 // the one place a Cloudflare call may run under b.mu (approval-time
@@ -545,7 +557,7 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 		if err != nil {
 			return err
 		}
-		plan.cf = append(plan.cf, cfApproved{d: d, origin: row.Origin, account: account, scope: s.Canonical(), policies: pj, summary: cfSummary(lines)})
+		plan.cf = append(plan.cf, cfApproved{d: d, origin: row.Origin, account: account, scope: s.Canonical(), policies: pj, summary: cfscope.Summary(lines)})
 	}
 	return nil
 }
@@ -614,7 +626,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 				marked = true
 			}
 			events = append(events, audit.Event{Type: "cf-scope-revoke", Result: "ok", Passkey: plan.pk.ID, Project: project,
-				CF: &audit.CF{Minter: old.Minter, Scope: b.cfStoredSummary(old, s.Minters[old.Minter]), Mode: old.Mode}})
+				CF: &audit.CF{Minter: old.Minter, Scope: cfmint.ScopeSummary(old, s.Minters[old.Minter]), Mode: old.Mode}})
 		}
 		return nil
 	})
@@ -630,17 +642,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	return nil
 }
 
-// cfStoredSummary describes an approved scope for the audit log, from the
-// minter's cached groups.
-func (b *broker) cfStoredSummary(a store.CFScopeApproval, st store.CFMinterStatus) string {
-	s, err := cfscope.Parse(a.Scope)
-	if err != nil {
-		return ""
-	}
-	return cfSummary(cfscope.Lines(s, cfmint.GroupsOf(st)))
-}
-
 // kickCF wakes the Cloudflare worker to act on tokens marked for deletion.
-// The worker (deletion and the hourly sweep) arrives with the daily mint;
-// until then marking a token Deleting is what stops it being served.
+// Until the worker (deletion and the hourly sweep) exists, marking a token
+// Deleting is what stops it being served.
 func (b *broker) kickCF() {}

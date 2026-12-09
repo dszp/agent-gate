@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfapi/cffake"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/cfscope"
+	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -470,9 +472,9 @@ func TestScopeApproveResolves(t *testing.T) {
 	approveCF(t, f, rows[0])
 	select {
 	case r := <-done:
-		// Serving the approved scope is the next step's: it answers locked.
+		// The approved scope is served under the daily arm, which is off.
 		wantWord(t, r, "locked")
-		if r.Detail != "daily mint arrives in a later step" {
+		if r.Detail != "daily arm is off" {
 			t.Fatalf("detail %q", r.Detail)
 		}
 	case <-time.After(5 * time.Second):
@@ -516,7 +518,7 @@ func TestScopeApproveResolves(t *testing.T) {
 	if f.b.seal.Unlocked() || f.b.cf.Loaded("main") {
 		t.Fatal("the seal or the minter stayed open after the approval")
 	}
-	// The approved scope now serves (next step), with no new row.
+	// The approved scope now goes to the daily mint, with no new row.
 	wantWord(t, cfToken(f), "locked")
 	if n := len(f.b.store.Pending()); n != 0 {
 		t.Fatalf("%d rows queued after approval", n)
@@ -875,5 +877,227 @@ func TestScopeChangedWaitExpires(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no answer")
+	}
+}
+
+// cfApprovedFixture is cfScopeFixture with the deploy scope approved.
+func cfApprovedFixture(t *testing.T) (*fixture, *cffake.Server) {
+	t.Helper()
+	f, fake, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	approveCF(t, f, cfRows(f)[0])
+	return f, fake
+}
+
+func cfPosts(fake *cffake.Server) int {
+	return fake.Calls("POST", "/accounts/"+cfTestAccount+"/tokens")
+}
+
+// stateText is every file in the broker's state directory, concatenated.
+func stateText(t *testing.T, f *fixture) string {
+	t.Helper()
+	var all []byte
+	err := filepath.WalkDir(filepath.Join(f.dir, "state"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		all = append(all, data...)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(all)
+}
+
+func TestCFTokenServed(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	f, fake := cfApprovedFixture(t)
+	f.arm()
+	r := cfToken(f)
+	if !r.OK || len(r.Out) != 0 {
+		t.Fatalf("cf-token: %+v", r)
+	}
+	tok := r.Values["CLOUDFLARE_API_TOKEN"]
+	if tok == "" || r.Values["CLOUDFLARE_ACCOUNT_ID"] != cfTestAccount || len(r.Values) != 2 {
+		t.Fatalf("values: %d entries, account %q", len(r.Values), r.Values["CLOUDFLARE_ACCOUNT_ID"])
+	}
+	live := fake.Live()
+	if len(live) != 1 || live[0].Name != "opgate host-a example daily "+time.Now().UTC().Format("2006-01-02") {
+		t.Fatalf("live = %+v", live)
+	}
+	recs := f.b.store.CF().Tokens
+	if len(recs) != 1 || recs[0].ID != live[0].ID || recs[0].Mode != "daily" || recs[0].Project != "/example" {
+		t.Fatalf("records = %+v", recs)
+	}
+	// A second call is served the same token, with no second mint.
+	if again := cfToken(f); !again.OK || again.Values["CLOUDFLARE_API_TOKEN"] != tok || cfPosts(fake) != 1 {
+		t.Fatalf("second call: ok=%v, %d mints", again.OK, cfPosts(fake))
+	}
+	serves := eventsOf(t, f, "cf-serve")
+	if len(serves) != 2 || serves[0].CF == nil || serves[0].CF.TokenID != live[0].ID || serves[0].Project != "/example" ||
+		serves[0].CF.Minter != "main" || serves[0].Caller == nil {
+		t.Fatalf("cf-serve events: %+v", serves)
+	}
+	if mints := eventsOf(t, f, "cf-mint"); len(mints) != 1 || mints[0].CF.TokenID != live[0].ID {
+		t.Fatalf("cf-mint events: %+v", mints)
+	}
+	// The value reaches the caller's response and nothing else.
+	for what, text := range map[string]string{"audit log": auditText(t, f), "state files": stateText(t, f), "process log": logs.String()} {
+		if strings.Contains(text, tok) {
+			t.Errorf("the token value is in the %s", what)
+		}
+	}
+}
+
+func TestCFTokenLockedWithoutArm(t *testing.T) {
+	f, fake := cfApprovedFixture(t)
+	r := cfToken(f)
+	wantWord(t, r, "locked")
+	if r.Detail != "daily arm is off" || len(r.Values) != 0 || cfPosts(fake) != 0 {
+		t.Fatalf("response %+v, %d mints", r, cfPosts(fake))
+	}
+	// The first refusal is the request that queued the scope.
+	if refused := eventsOfAll(t, f, "cf-refused"); len(refused) != 2 || refused[0].Word != "not_approved" || refused[1].Word != "locked" {
+		t.Fatalf("cf-refused events: %+v", refused)
+	}
+	// Locking the arm after a mint stops serving at once.
+	f.arm()
+	wantOK(t, cfToken(f))
+	f.b.mu.Lock()
+	if err := f.b.lock(grants.Tier("arm"), nil); err != nil {
+		t.Fatal(err)
+	}
+	f.b.mu.Unlock()
+	wantWord(t, cfToken(f), "locked")
+}
+
+func TestCFTokenRemoteCaller(t *testing.T) {
+	f, fake, _ := cfScopeFixture(t, cfDeployScope)
+	mapRemote(t, f)
+	call := func() rpc.Resp {
+		mf, err := os.Open(f.manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mf.Close()
+		r, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{
+			Op: "cf-token", ProjectLabel: "/p", Reason: "example reason",
+		}, mf)
+		return r
+	}
+	wantWord(t, call(), "not_approved")
+	approveCF(t, f, cfRows(f)[0])
+	f.arm()
+	r := call()
+	if !r.OK || r.Values["CLOUDFLARE_ACCOUNT_ID"] != cfTestAccount || r.Values["CLOUDFLARE_API_TOKEN"] == "" {
+		t.Fatalf("remote cf-token: ok=%v word=%s detail=%s", r.OK, r.Word, r.Detail)
+	}
+	recs := f.b.store.CF().Tokens
+	if len(recs) != 1 || recs[0].Origin != "mac-dev" || recs[0].Project != "remote:mac-dev:/p" {
+		t.Fatalf("records = %+v", recs)
+	}
+	if live := fake.Live(); len(live) != 1 || !strings.HasPrefix(live[0].Name, "opgate host-a mac-dev:p daily ") {
+		t.Fatalf("live = %+v", live)
+	}
+}
+
+// Task 5 carry: a remote removed after Handle mapped it is refused at the
+// serve, before anything is minted.
+func TestCFTokenRemoteRevokedAtServe(t *testing.T) {
+	f, fake, _ := cfScopeFixture(t, cfDeployScope)
+	mapRemote(t, f)
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Close()
+	if r, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{
+		Op: "cf-token", ProjectLabel: "/p", Reason: "example reason",
+	}, mf); r.Word != "not_approved" {
+		t.Fatalf("queue: %+v", r)
+	}
+	approveCF(t, f, cfRows(f)[0])
+	f.arm()
+	f.b.mu.Lock()
+	entry, ok := f.b.remoteFor(os.Getuid())
+	f.b.mu.Unlock()
+	if !ok {
+		t.Fatal("remote not mapped")
+	}
+	f.removeRemote()
+	p := &manifest.Project{Root: "remote:mac-dev:/p", Cloudflare: json.RawMessage(cfDeployScope)}
+	r := f.b.cfTokenOp(context.Background(), audit.Caller{UID: os.Getuid(), Remote: "mac-dev"}, entry, rpc.Req{Op: "cf-token", Reason: "example reason"}, p)
+	if r.Word != "unsupported" || r.Detail != "remote machine not configured" || r.OK {
+		t.Fatalf("response %+v", r)
+	}
+	if n := cfPosts(fake); n != 0 {
+		t.Fatalf("%d mints for a removed remote", n)
+	}
+}
+
+func wantOK(t *testing.T, r rpc.Resp) {
+	t.Helper()
+	if !r.OK {
+		t.Fatalf("want OK, got %s: %s", r.Word, r.Detail)
+	}
+}
+
+type loggedEvent struct {
+	Type, Word, Result string
+}
+
+// eventsOfAll reads every event of typ from the audit log, refusals
+// included (eventsOf sees only decisions).
+func eventsOfAll(t *testing.T, f *fixture, typ string) []loggedEvent {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(f.dir, "audit", "*"))
+	var out []loggedEvent
+	for _, p := range files {
+		if strings.Contains(filepath.Base(p), "decisions") {
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			var e loggedEvent
+			if json.Unmarshal(line, &e) == nil && e.Type == typ {
+				out = append(out, e)
+			}
+		}
+	}
+	return out
+}
+
+// A remote removed while its mint is in flight is not served the token.
+func TestCFTokenRemoteRevokedDuringMint(t *testing.T) {
+	f, fake, _ := cfScopeFixture(t, cfDeployScope)
+	mapRemote(t, f)
+	call := func() rpc.Resp {
+		mf, err := os.Open(f.manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mf.Close()
+		r, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{
+			Op: "cf-token", ProjectLabel: "/p", Reason: "example reason",
+		}, mf)
+		return r
+	}
+	wantWord(t, call(), "not_approved")
+	approveCF(t, f, cfRows(f)[0])
+	f.arm()
+	fake.SetCreateHook(func() { f.removeRemote() })
+	r := call()
+	if r.OK || r.Word != "unsupported" || r.Detail != "remote machine not configured" || len(r.Values) != 0 {
+		t.Fatalf("response ok=%v word=%s detail=%s values=%d", r.OK, r.Word, r.Detail, len(r.Values))
+	}
+	if n := cfPosts(fake); n != 1 {
+		t.Fatalf("%d mints, want the one in flight", n)
 	}
 }

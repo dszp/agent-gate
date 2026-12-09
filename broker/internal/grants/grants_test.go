@@ -483,22 +483,32 @@ func TestArmEpoch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Epochs start at a random value per boot, so each check is relative
+	// to the state's first reading.
+	bases := map[*State][2]uint64{}
+	fresh := func() (*State, *fakeClock) {
+		s, c, _ := newState()
+		_, a, al := epochs(s)
+		bases[s] = [2]uint64{a, al}
+		return s, c
+	}
 	want := func(s *State, step string, live bool, wantArm, wantAll uint64) {
 		t.Helper()
 		l, a, al := epochs(s)
+		a, al = a-bases[s][0], al-bases[s][1]
 		if l != live || a != wantArm || al != wantAll {
-			t.Fatalf("%s: live=%v armEpoch=%d allEpoch=%d; want live=%v armEpoch=%d allEpoch=%d", step, l, a, al, live, wantArm, wantAll)
+			t.Fatalf("%s: live=%v armEpoch=+%d allEpoch=+%d; want live=%v armEpoch=+%d allEpoch=+%d", step, l, a, al, live, wantArm, wantAll)
 		}
 	}
 
 	t.Run("never armed", func(t *testing.T) {
-		s, _, _ := newState()
+		s, _ := fresh()
 		want(s, "fresh", false, 0, 0)
 		s.Lock(Tier("arm"))
 		want(s, "lock with no arm", false, 0, 0)
 	})
 	t.Run("re-arm while armed keeps the epoch", func(t *testing.T) {
-		s, c, _ := newState()
+		s, c := fresh()
 		arm(s)
 		want(s, "first arm", true, 0, 0)
 		c.Advance(10 * time.Minute)
@@ -510,7 +520,7 @@ func TestArmEpoch(t *testing.T) {
 		}
 	})
 	t.Run("lock then re-arm bumps", func(t *testing.T) {
-		s, _, _ := newState()
+		s, _ := fresh()
 		arm(s)
 		s.Lock(Tier("arm"))
 		want(s, "after lock", false, 1, 0)
@@ -520,10 +530,10 @@ func TestArmEpoch(t *testing.T) {
 		want(s, "re-arm", true, 1, 0)
 	})
 	t.Run("expiry plus sweep bumps once", func(t *testing.T) {
-		s, c, _ := newState()
+		s, c := fresh()
 		arm(s)
 		c.Advance(2 * time.Hour)
-		want(s, "lapsed, unswept", false, 0, 0)
+		want(s, "lapsed, unswept", false, 1, 0) // the value Sweep will give
 		s.Sweep()
 		want(s, "swept", false, 1, 0)
 		s.Sweep()
@@ -531,7 +541,7 @@ func TestArmEpoch(t *testing.T) {
 		want(s, "re-arm after sweep", true, 1, 0)
 	})
 	t.Run("apply after a lapsed unswept arm bumps", func(t *testing.T) {
-		s, c, _ := newState()
+		s, c := fresh()
 		arm(s)
 		c.Advance(2 * time.Hour)
 		arm(s)
@@ -540,16 +550,16 @@ func TestArmEpoch(t *testing.T) {
 		want(s, "sweep of a live arm", true, 1, 0)
 	})
 	t.Run("apply without arm leaves epochs", func(t *testing.T) {
-		s, c, _ := newState()
+		s, c := fresh()
 		arm(s)
 		c.Advance(2 * time.Hour)
 		if err := s.Apply(Unlock{Items: map[string]time.Duration{"a": time.Hour}}, tiers, items); err != nil {
 			t.Fatal(err)
 		}
-		want(s, "item unlock over lapsed arm", false, 0, 0)
+		want(s, "item unlock over lapsed arm", false, 1, 0)
 	})
 	t.Run("lock all bumps both", func(t *testing.T) {
-		s, _, _ := newState()
+		s, _ := fresh()
 		arm(s)
 		s.Lock(All())
 		want(s, "lock all while armed", false, 1, 1)
@@ -557,12 +567,12 @@ func TestArmEpoch(t *testing.T) {
 		want(s, "lock all again, arm already clear", false, 1, 2)
 	})
 	t.Run("lock all bumps allEpoch with no arm", func(t *testing.T) {
-		s, _, _ := newState()
+		s, _ := fresh()
 		s.Lock(All())
 		want(s, "lock all, never armed", false, 0, 1)
 	})
 	t.Run("other locks leave epochs", func(t *testing.T) {
-		s, _, _ := newState()
+		s, _ := fresh()
 		arm(s)
 		if err := s.Apply(Unlock{Open: time.Hour, OpenSets: []string{"shared"}, Items: map[string]time.Duration{"a": time.Hour}}, tiers, items); err != nil {
 			t.Fatal(err)
@@ -571,4 +581,47 @@ func TestArmEpoch(t *testing.T) {
 		s.Lock(Item("a"))
 		want(s, "open and item locks", true, 0, 0)
 	})
+}
+
+// Records minted before a restart must never match the epochs of a new boot:
+// each State starts its epochs at a random value.
+func TestEpochsSeededPerBoot(t *testing.T) {
+	a, _, _ := newState()
+	b, _, _ := newState()
+	_, aArm, aAll := epochs(a)
+	_, bArm, bAll := epochs(b)
+	if aArm == bArm || aAll == bAll {
+		t.Fatalf("two boots share epochs: arm %d/%d all %d/%d", aArm, bArm, aAll, bAll)
+	}
+}
+
+// A lapsed arm that no sweep has seen already reports the epoch the sweep,
+// a lock or a re-arm will produce, so equality alone decides validity.
+func TestLapsedArmReportsNextEpoch(t *testing.T) {
+	for _, end := range []struct {
+		name string
+		do   func(s *State)
+	}{
+		{"sweep", func(s *State) { s.Sweep() }},
+		{"lock arm", func(s *State) { s.Lock(Tier("arm")) }},
+		{"lock all", func(s *State) { s.Lock(All()) }},
+		{"re-arm", func(s *State) { _ = s.Apply(Unlock{Arm: time.Hour}, tiers, items) }},
+	} {
+		t.Run(end.name, func(t *testing.T) {
+			s, c, _ := newState()
+			if err := s.Apply(Unlock{Arm: time.Hour}, tiers, items); err != nil {
+				t.Fatal(err)
+			}
+			_, live, _ := s.ArmState()
+			c.Advance(2 * time.Hour)
+			_, lapsed, _ := s.ArmState()
+			if lapsed != live+1 {
+				t.Fatalf("lapsed arm epoch %d, want %d", lapsed, live+1)
+			}
+			end.do(s)
+			if _, after, _ := s.ArmState(); after != lapsed {
+				t.Fatalf("after %s: epoch %d, want %d", end.name, after, lapsed)
+			}
+		})
+	}
 }

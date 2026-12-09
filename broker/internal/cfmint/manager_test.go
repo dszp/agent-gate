@@ -35,12 +35,16 @@ type rig struct {
 	cfg    *config.Cloudflare
 	sealed map[string][]byte
 	locked bool
+	dir    string
+	arm    cfmint.ArmState
+	now    func() time.Time
 }
 
 func newRig(t *testing.T, groups ...string) *rig {
 	t.Helper()
-	r := &rig{t: t, fake: cffake.New(t), sealed: map[string][]byte{}}
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	r := &rig{t: t, fake: cffake.New(t), sealed: map[string][]byte{}, now: time.Now}
+	r.dir = filepath.Join(t.TempDir(), "state")
+	st, err := store.Open(r.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,9 +73,9 @@ func (r *rig) build() {
 			return append([]byte(nil), v...), nil
 		},
 		Config: func() *config.Cloudflare { return r.cfg },
-		Arm:    func() cfmint.ArmState { return cfmint.ArmState{} },
+		Arm:    func() cfmint.ArmState { r.mu.Lock(); defer r.mu.Unlock(); return r.arm },
 		Log:    func(e audit.Event) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() },
-		Now:    time.Now,
+		Now:    func() time.Time { return r.now() },
 	})
 }
 
