@@ -51,8 +51,10 @@ type rig struct {
 	egressHook func(n int) string
 	// vault is the fake 1Password the stored-mode writer reaches.
 	vault *fakeVault
-	// saReads counts ProjectToken reads, by vault.
+	// saReads counts ProjectToken reads, by vault; saErr, when set, is
+	// what ProjectToken answers with the seal open.
 	saReads map[string]int
+	saErr   error
 }
 
 func newRig(t *testing.T, groups ...string) *rig {
@@ -109,6 +111,9 @@ func (r *rig) build() {
 			r.saReads[vaultID]++
 			if r.locked {
 				return nil, seal.ErrLocked
+			}
+			if r.saErr != nil {
+				return nil, r.saErr
 			}
 			return []byte("ops_example-service-account"), nil
 		},

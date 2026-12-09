@@ -499,7 +499,9 @@ func (s *server) cfState() *CFStateView {
 				sv.Item = cfmint.StoredRef(a.Vault, a.StoredItem)
 			}
 			for _, t := range cfState.Tokens {
-				if t.Mode == "stored" && t.Project == a.Project && !t.Deleting {
+				// The item's own token, once recorded; before that, any
+				// live one (an approval from before StoredToken).
+				if t.Mode == "stored" && t.Project == a.Project && !t.Deleting && (a.StoredToken == "" || t.ID == a.StoredToken) {
 					sv.Expires = stamp(t.Expires)
 					sv.FilterMismatch = !cfmint.StoredFilterMatches(cfg.Minters[t.Minter], t)
 				}

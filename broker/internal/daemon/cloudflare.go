@@ -58,7 +58,11 @@ func (b *broker) initCF(items *config.Items) {
 		ProjectToken: func(vaultID string) ([]byte, error) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			return b.projectToken(vaultID)
+			tok, err := b.projectToken(vaultID)
+			if errors.Is(err, errNotProjectVault) {
+				err = cfmint.ErrNotProjectVault
+			}
+			return tok, err
 		},
 	})
 }
@@ -771,7 +775,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 					Detail: a.d.ID, CF: &audit.CF{Minter: a.d.Minter, Scope: a.summary, Change: a.d.ID, Mode: "change", Expires: c.Until}})
 				continue
 			}
-			item := ""
+			item, itemToken := "", ""
 			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.d.Project }); i >= 0 {
 				prev := s.Scopes[i]
 				// A daily token outlives neither a new scope nor a move to
@@ -785,7 +789,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 				// new mint retires it once its own token is written.
 				sameVault := prev.Mode == "stored" && a.d.Mode == "stored" && prev.Vault == a.d.Vault
 				if sameVault {
-					item = prev.StoredItem
+					item, itemToken = prev.StoredItem, prev.StoredToken
 				}
 				if !sameVault || prev.Digest != a.d.Digest || prev.Minter != a.d.Minter {
 					dropStored(prev, sameVault, false)
@@ -798,7 +802,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 			}
 			event := &audit.CF{Minter: a.d.Minter, Scope: a.summary, Mode: a.d.Mode}
 			if a.d.Mode == "stored" {
-				approved.Vault, approved.Lifetime, approved.StoredItem = a.d.Vault, a.d.Lifetime, item
+				approved.Vault, approved.Lifetime, approved.StoredItem, approved.StoredToken = a.d.Vault, a.d.Lifetime, item, itemToken
 				event.Vault, event.Item, event.Expires = a.d.Vault, item, now.Add(a.d.Lifetime)
 				stored = append(stored, cfStoredStart{row: a.d.ID, approval: approved})
 			}

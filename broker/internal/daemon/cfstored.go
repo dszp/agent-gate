@@ -121,7 +121,8 @@ func opClass(err error) error {
 	case errors.Is(err, opcli.ErrNotFound):
 		return cfmint.ErrItemNotFound
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return &cfmint.WriteFailure{Class: "op timed out"}
+		// op was killed and may have written before it was.
+		return &cfmint.WriteFailure{Class: "op timed out", Unclear: true}
 	case errors.As(err, &xe):
 		return &cfmint.WriteFailure{Class: fmt.Sprintf("op exit %d", xe.Code)}
 	}

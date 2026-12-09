@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/cfapi/cffake"
+	"github.com/dszp/agent-gate/broker/internal/cfmint"
+	"github.com/dszp/agent-gate/broker/internal/opcli"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -417,5 +420,18 @@ func TestStoredItemRetriedWithSealOpen(t *testing.T) {
 	}
 	if n := strings.Count(string(log), "ARGV [item] [delete] ["+storedItemID+"] [--vault="+testVault+"]"); n != 2 {
 		t.Fatalf("item deletes %d:\n%s", n, log)
+	}
+}
+
+// Only a timeout leaves it unclear whether op wrote the item.
+func TestOpClassUnclear(t *testing.T) {
+	var wf *cfmint.WriteFailure
+	for _, err := range []error{context.DeadlineExceeded, context.Canceled} {
+		if !errors.As(opClass(err), &wf) || wf.Class != "op timed out" || !wf.Unclear {
+			t.Fatalf("%v -> %+v", err, opClass(err))
+		}
+	}
+	if !errors.As(opClass(&opcli.ExitError{Code: 1}), &wf) || wf.Class != "op exit 1" || wf.Unclear {
+		t.Fatalf("exit 1 -> %+v", wf)
 	}
 }

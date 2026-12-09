@@ -23,6 +23,10 @@ type CFScopeApproval struct {
 	ApprovedAt                                                          time.Time
 	Passkey                                                             string
 	StoredError                                                         string `json:",omitempty"`
+	// StoredToken is the ID of the token StoredItem holds, recorded with
+	// it once the item write succeeded. A refresh replaces this token, and
+	// no other.
+	StoredToken string `json:",omitempty"`
 }
 
 // CFToken is a minted token the broker still tracks. It never holds the

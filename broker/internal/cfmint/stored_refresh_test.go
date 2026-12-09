@@ -243,7 +243,7 @@ func TestStoredRevoke(t *testing.T) {
 	}
 	tok := r.eventIndex(func(e audit.Event) bool { return e.Type == "cf-delete" && e.Result == "ok" && e.CF.TokenID == tokID })
 	item := r.eventIndex(func(e audit.Event) bool { return e.Type == "cf-delete" && e.Result == "ok" && e.CF.Item == itemID })
-	rev := r.eventIndex(func(e audit.Event) bool { return e.Type == "cf-scope-revoke" && e.Result == "ok" })
+	rev := r.eventIndex(func(e audit.Event) bool { return e.Type == "cf-scope-revoke" && e.Result == "ok" && e.Word == "done" })
 	if tok < 0 || item < 0 || rev < 0 || tok > item || item > rev {
 		t.Fatalf("want token delete, item delete, cf-scope-revoke in that order:\n%s", r.allEvents())
 	}
@@ -356,4 +356,182 @@ func (r *rig) eventIndex(match func(audit.Event) bool) int {
 		}
 	}
 	return -1
+}
+
+// createStored makes a stored-named token at the fake expiring at exp, as a
+// mint would, and returns its ID and value.
+func (r *rig) createStored(exp time.Time) (string, string) {
+	r.t.Helper()
+	tok, err := r.api.Create(context.Background(), cfapi.Minter{Name: "main", Kind: cfapi.KindAccount, AccountID: acct, Token: []byte(r.token)},
+		cfapi.TokenSpec{Name: "opgate host-a proj stored " + exp.Format("2006-01-02"), Policies: r.policies(), ExpiresOn: exp})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return tok.ID, tok.Value
+}
+
+// liveOnly fails unless exactly the token id is live at the fake.
+func (r *rig) liveOnly(id string) {
+	r.t.Helper()
+	if live := r.fake.Live(); len(live) != 1 || live[0].ID != id {
+		r.t.Fatalf("live = %+v, want only %s", live, id)
+	}
+}
+
+// A refresh that stopped after recording its token, before the item was
+// written, leaves the item holding the old token. The approval names the
+// item's token, so the next pass refreshes that one, and retires both.
+func TestStoredRefreshAfterCrashRefreshesItemToken(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, t1, itemID := r.storedLive("/home/x/proj")
+	r.armedLong()
+	r.at(now, 0.81)
+	exp := now.Add(10 * 24 * time.Hour)
+	t2, _ := r.createStored(exp)
+	if err := r.st.UpdateCF(func(s *store.CFState) error {
+		s.Tokens = append(s.Tokens, store.CFToken{ID: t2, Minter: "main", Name: "opgate host-a proj stored", Project: "/home/x/proj",
+			Mode: "stored", Expires: exp})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.restart()
+	r.armedLong()
+	r.at(now, 0.82)
+	r.m.Reconcile(context.Background())
+	if r.posts() != 3 { // the first mint, T2's create, the refresh
+		t.Fatalf("posts %d: the item's token was not refreshed", r.posts())
+	}
+	a := r.st.CF().Scopes[0]
+	if a.StoredToken == t1 || a.StoredToken == t2 || a.StoredItem != itemID {
+		t.Fatalf("approval = %+v", a)
+	}
+	r.liveOnly(a.StoredToken)
+	if !r.itemLive(itemID) {
+		t.Fatal("the item does not hold a live token")
+	}
+	r.wantGone(t1)
+	r.wantGone(t2)
+}
+
+// An item update that may have written (op killed at a timeout) never
+// deletes the new token: both stay, and the next refresh writes the item
+// again and retires both.
+func TestStoredRefreshUpdateTimeoutKeepsNew(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, t1, itemID := r.storedLive("/home/x/proj")
+	r.armedLong()
+	r.at(now, 0.85)
+	r.vault.failAll = &cfmint.WriteFailure{Class: "op timed out", Unclear: true}
+	r.m.Reconcile(context.Background())
+	cf := r.st.CF()
+	if r.posts() != 2 || len(r.fake.Live()) != 2 || len(cf.Tokens) != 2 || cf.Tokens[0].Deleting || cf.Tokens[1].Deleting {
+		t.Fatalf("posts %d, live %+v, records %+v", r.posts(), r.fake.Live(), cf.Tokens)
+	}
+	t2 := cf.Tokens[1].ID
+	if cf.Scopes[0].StoredToken != t1 || !strings.Contains(cf.Scopes[0].StoredError, "op timed out") {
+		t.Fatalf("approval = %+v", cf.Scopes[0])
+	}
+	r.vault.failAll = nil
+	*now = now.Add(cfmint.SweepEvery)
+	r.m.Reconcile(context.Background())
+	a := r.st.CF().Scopes[0]
+	if r.posts() != 3 || a.StoredError != "" {
+		t.Fatalf("posts %d, approval %+v", r.posts(), a)
+	}
+	r.liveOnly(a.StoredToken)
+	if !r.itemLive(itemID) {
+		t.Fatal("the item does not hold a live token")
+	}
+	r.wantGone(t1)
+	r.wantGone(t2)
+}
+
+// A re-approval that changes only the lifetime keeps the item. One that
+// lands while a refresh is writing the item must not delete the token the
+// item now holds: the new approval's mint writes the item again and
+// retires it.
+func TestStoredLifetimeReapprovalDuringRefresh(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, t1, itemID := r.storedLive("/home/x/proj")
+	r.armedLong()
+	r.at(now, 0.85)
+	done := false
+	r.vault.onUpdate = func(string) {
+		if done {
+			return
+		}
+		done = true
+		// What commitCF writes for it: same scope, minter, vault, item and
+		// item token; a new ApprovedAt and lifetime.
+		if err := r.st.UpdateCF(func(s *store.CFState) error {
+			s.Scopes[0].ApprovedAt, s.Scopes[0].Lifetime = now.Add(time.Second), 20*24*time.Hour
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	r.m.Reconcile(context.Background())
+	cf := r.st.CF()
+	if r.posts() != 2 || len(cf.Tokens) != 2 || cf.Tokens[1].Deleting || len(r.fake.Live()) != 2 {
+		t.Fatalf("posts %d, records %+v", r.posts(), cf.Tokens)
+	}
+	t2 := cf.Tokens[1].ID
+	if !r.itemLive(itemID) {
+		t.Fatal("the item holds a dead token")
+	}
+	if _, err := r.stored("/home/x/proj"); err != nil {
+		t.Fatal(err)
+	}
+	a := r.st.CF().Scopes[0]
+	r.liveOnly(a.StoredToken)
+	if !r.itemLive(itemID) || a.StoredItem != itemID {
+		t.Fatalf("approval %+v", a)
+	}
+	r.wantGone(t1)
+	r.wantGone(t2)
+}
+
+// A first mint that stopped before its item was recorded leaves a token no
+// item holds; the next mint for the project retires it.
+func TestStoredFirstMintRetiresOrphan(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.storedApproval("/home/x/proj", "", 10)
+	orphan, _ := r.createStored(time.Now().Add(24 * time.Hour))
+	if err := r.st.UpdateCF(func(s *store.CFState) error {
+		s.Tokens = append(s.Tokens, store.CFToken{ID: orphan, Minter: "main", Project: "/home/x/proj", Mode: "stored", Expires: time.Now().Add(24 * time.Hour)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.stored("/home/x/proj"); err != nil {
+		t.Fatal(err)
+	}
+	r.wantGone(orphan)
+	r.liveOnly(r.st.CF().Scopes[0].StoredToken)
+}
+
+// A vault that can no longer give its token (no longer a project vault) is
+// recorded on the item left, and audited once.
+func TestStoredItemRetryNotProjectVault(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, _, _ := r.storedLive("/home/x/proj")
+	r.vault.failDelete = &cfmint.WriteFailure{Class: "op exit 3"}
+	r.revoke("/home/x/proj")
+	r.saErr = cfmint.ErrNotProjectVault
+	failed := func() int {
+		n := 0
+		for _, e := range r.eventsOf("cf-delete") {
+			if strings.Contains(e, "Result:failed") && strings.Contains(e, cfmint.ErrNotProjectVault.Error()) {
+				n++
+			}
+		}
+		return n
+	}
+	r.m.Reconcile(context.Background())
+	*now = now.Add(cfmint.SweepEvery)
+	r.m.Reconcile(context.Background())
+	if left := r.st.CF().ItemsLeft; len(left) != 1 || left[0].Error != cfmint.ErrNotProjectVault.Error() || failed() != 1 {
+		t.Fatalf("ItemsLeft %+v, failed events %d", left, failed())
+	}
 }
