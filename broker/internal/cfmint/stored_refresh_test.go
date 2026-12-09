@@ -87,7 +87,7 @@ func TestStoredRefreshAt20Percent(t *testing.T) {
 	}
 	// The replacement lives a full lifetime from now, with today's name.
 	if want := now.Add(10 * 24 * time.Hour); live[0].ExpiresOn.Unix() != want.Unix() ||
-		live[0].Name != "opgate host-a proj stored "+now.Format("2006-01-02") {
+		live[0].Name != "opgate host-a proj stored "+now.UTC().Format("2006-01-02") {
 		t.Fatalf("replacement = %+v", live[0])
 	}
 	cf := r.st.CF()
