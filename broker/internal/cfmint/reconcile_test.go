@@ -2,6 +2,8 @@ package cfmint_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/cfapi/cffake"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
+	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -501,4 +504,158 @@ func (a afterCreate) Create(ctx context.Context, m cfapi.Minter, spec cfapi.Toke
 	t, err := a.Client.Create(ctx, m, spec)
 	a.f()
 	return t, err
+}
+
+// Fix round 1, item 1: a lock while disarmed must not outlive the next arm,
+// which starts at the same epoch.
+func TestLockWhileDisarmedDoesNotBlockNextArm(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.setArm(time.Time{}, 7, 3)
+	if err := r.m.Lock(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	r.setArm(time.Now().Add(time.Hour).Truncate(time.Second), 7, 3) // arming from off keeps the epoch
+	r.mint("/home/x/a")
+	// Lock(recordID) while disarmed: the record is from an ended arm.
+	s := r.mint("/home/x/b")
+	r.setArm(time.Time{}, 8, 3) // Lock arm
+	if err := r.m.Lock(context.Background(), s.RecordID); err != nil {
+		t.Fatal(err)
+	}
+	r.wantGone(s.RecordID)
+	r.setArm(time.Now().Add(time.Hour).Truncate(time.Second), 8, 3)
+	if again := r.mint("/home/x/b"); again.RecordID == s.RecordID {
+		t.Fatal("served the deleted token")
+	}
+}
+
+// Fix round 1, item 3: Lock does not delete again what a pass deleted
+// while Lock waited for its turn.
+func TestLockSkipsRecordsAPassDeleted(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	s := r.mint("/home/x/a")
+	r.bumpArm() // the record is now stale for a pass too
+	// Something else keeps the minter in memory after the pass deletes the
+	// record, as another live token would.
+	if err := r.m.Load("main", "other holder"); err != nil {
+		t.Fatal(err)
+	}
+	unlock := cfmint.HoldPass(r.m)
+	done := make(chan error, 1)
+	go func() { done <- r.m.Lock(context.Background(), "") }()
+	waitFor(t, "Lock never marked the record", func() bool {
+		recs := r.records()
+		return len(recs) == 1 && recs[0].Deleting
+	})
+	time.Sleep(20 * time.Millisecond) // Lock is now waiting for the pass
+	cfmint.PassHeld(r.m, context.Background())
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	r.wantGone(s.RecordID)
+	if n := r.fake.Calls("DELETE", "/accounts/"); n != 1 {
+		t.Fatalf("%d DELETEs, want 1", n)
+	}
+	if ev := r.eventsOf("cf-delete"); len(ev) != 1 {
+		t.Fatalf("cf-delete events: %v", ev)
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Fix round 1, item 4: with no [cloudflare] (shutdown of an unconfigured
+// host), and with nothing to lock, Lock writes no state.
+func TestLockWritesNothingWhenIdle(t *testing.T) {
+	r := newRig(t, allGroups...)
+	path := filepath.Join(r.dir, "cloudflare.json")
+	r.cfg = nil
+	if err := r.m.Lock(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("an unconfigured Lock wrote %s: %v", path, err)
+	}
+	r.cfg = &config.Cloudflare{HostLabel: "host-a", Minters: map[string]config.CFMinter{
+		"main": {Name: "main", Kind: "account", Label: "Cloudflare: main", AccountID: acct},
+	}}
+	r.armed()
+	if err := r.m.Lock(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("a Lock with nothing to lock wrote %s: %v", path, err)
+	}
+}
+
+// Fix round 1, item 5: a failing delete or extension is retried at most
+// once per RetryEvery however often passes run; Lock still acts at once.
+func TestRetryBackoff(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now := r.clock(time.Now().Truncate(time.Second))
+	r.setArm(now.Add(3*time.Hour), 7, 3)
+	a := r.mint("/home/x/a")
+	b := r.mint("/home/x/b")
+	deletes := func() int { return r.fake.Calls("DELETE", "/accounts/") }
+	r.fake.FailNextMethod("DELETE", 1000, 503)
+	if err := r.m.Lock(context.Background(), a.RecordID); err == nil {
+		t.Fatal("Lock reported success")
+	}
+	if deletes() != 1 {
+		t.Fatalf("%d DELETEs", deletes())
+	}
+	for range 5 {
+		r.m.Reconcile(context.Background())
+	}
+	*now = now.Add(cfmint.RetryEvery - time.Second)
+	r.m.Reconcile(context.Background())
+	if deletes() != 1 {
+		t.Fatalf("%d DELETEs within the retry interval, want 1", deletes())
+	}
+	// A newly locked record is acted on at once.
+	if err := r.m.Lock(context.Background(), b.RecordID); err == nil {
+		t.Fatal("Lock reported success")
+	}
+	if deletes() != 2 {
+		t.Fatalf("%d DELETEs after a new Lock, want 2", deletes())
+	}
+	*now = now.Add(time.Second)
+	r.m.Reconcile(context.Background())
+	r.m.Reconcile(context.Background())
+	if deletes() != 3 {
+		t.Fatalf("%d DELETEs after the interval, want 3 (one retry of a)", deletes())
+	}
+	r.fake.FailNextMethod("DELETE", 0, 0)
+	*now = now.Add(cfmint.RetryEvery)
+	r.m.Reconcile(context.Background())
+	r.wantGone(a.RecordID)
+	r.wantGone(b.RecordID)
+
+	// Extensions: a 503 on the PUT is retried at most once per interval.
+	c := r.mint("/home/x/c")
+	_ = c
+	puts := func() int { return r.fake.Calls("PUT", "/accounts/") }
+	r.fake.FailNextMethod("PUT", 1000, 503)
+	r.setArm(now.Add(5*time.Hour), 7, 3)
+	for range 4 {
+		r.m.Reconcile(context.Background())
+	}
+	if puts() != 1 {
+		t.Fatalf("%d PUTs, want 1", puts())
+	}
+	*now = now.Add(cfmint.RetryEvery)
+	r.m.Reconcile(context.Background())
+	if puts() != 2 {
+		t.Fatalf("%d PUTs after the interval, want 2", puts())
+	}
 }

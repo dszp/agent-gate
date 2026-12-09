@@ -62,6 +62,9 @@ type Manager struct {
 	cleaned map[string]bool
 	// lastSweep is when the hourly part of a pass last ran.
 	lastSweep time.Time
+	// delRetry and extRetry hold, by record ID, when a failed delete or
+	// expiry update may next be tried. Guarded by pass.
+	delRetry, extRetry map[string]time.Time
 
 	// pass serializes Reconcile, Lock's deletes and Cleanup, so no token is
 	// deleted twice. gate is held shared by every mint from its create to
@@ -77,7 +80,8 @@ func New(d Deps) *Manager {
 		d.Now = time.Now
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
-		values: map[string]string{}, minting: map[string]chan struct{}{}, locked: map[string]uint64{}, cleaned: map[string]bool{}}
+		values: map[string]string{}, minting: map[string]chan struct{}{}, locked: map[string]uint64{}, cleaned: map[string]bool{},
+		delRetry: map[string]time.Time{}, extRetry: map[string]time.Time{}}
 }
 
 // Load puts the minter in memory and records reason as a reason to keep it

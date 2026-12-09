@@ -26,6 +26,10 @@ const ReplaceGrace = 15 * time.Minute
 // retried on every pass (ruling F9).
 const SweepEvery = time.Hour
 
+// RetryEvery bounds how often a pass retries one record's failed delete or
+// expiry update, so a failing Cloudflare is not hit on every wake.
+const RetryEvery = time.Minute
+
 // cleanupReason holds a minter from LoadForCleanup until it has no daily or
 // change record left.
 const cleanupReason = "cleanup"
@@ -57,23 +61,29 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	}
 	m.pass.Lock()
 	defer m.pass.Unlock()
-	m.reconcile(ctx, false)
+	m.reconcile(ctx, false, false)
 	m.dropIdle()
 }
 
-func (m *Manager) reconcile(ctx context.Context, sweep bool) {
+// reconcile is one pass; the caller holds m.pass. A record whose delete
+// failed is retried at most once per RetryEvery unless force is set
+// (cleanup at a seal opening); a Lock deletes what it marks at once.
+func (m *Manager) reconcile(ctx context.Context, sweep, force bool) {
 	now := m.d.Now()
 	if now.Sub(m.lastSweep) >= SweepEvery {
 		sweep = true
 	}
 	arm := m.d.Arm()
-	for minter, recs := range m.byMinter(m.doomed(arm, now, sweep)) {
+	doomed := slices.DeleteFunc(m.doomed(arm, now, sweep), func(t store.CFToken) bool {
+		return !force && now.Before(m.delRetry[t.ID])
+	})
+	for minter, recs := range m.byMinter(doomed) {
 		m.deleteAll(ctx, minter, recs, "")
 	}
 	if sweep {
 		m.lastSweep = now
 	}
-	m.extend(ctx, arm)
+	m.extend(ctx, arm, now)
 }
 
 // doomed is every daily or change record a pass deletes now.
@@ -182,8 +192,11 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 	if err := m.d.API.Delete(ctx, am, t.ID); err != nil {
 		event.Result, event.Detail = "failed", why+"; delete failed: "+scrub(err.Error(), am.Token)
 		m.d.Log(event)
+		m.delRetry[t.ID] = m.d.Now().Add(RetryEvery)
 		return false
 	}
+	delete(m.delRetry, t.ID)
+	delete(m.extRetry, t.ID)
 	m.d.Log(event)
 	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
 		s.Tokens = slices.DeleteFunc(s.Tokens, func(x store.CFToken) bool { return x.ID == t.ID })
@@ -222,13 +235,13 @@ func (m *Manager) summaryFor(t store.CFToken) string {
 }
 
 // extend moves each current daily token's expiry to the arm's end.
-func (m *Manager) extend(ctx context.Context, arm ArmState) {
+func (m *Manager) extend(ctx context.Context, arm ArmState, now time.Time) {
 	if arm.Until.IsZero() {
 		return
 	}
 	for _, t := range m.d.Store.CF().Tokens {
 		if t.Mode != "daily" || t.Deleting || !t.GraceUntil.IsZero() || t.ArmEpoch != arm.Epoch ||
-			t.AllEpoch != arm.AllEpoch || t.Expires.Equal(arm.Until) {
+			t.AllEpoch != arm.AllEpoch || t.Expires.Equal(arm.Until) || now.Before(m.extRetry[t.ID]) {
 			continue
 		}
 		m.extendOne(ctx, t, arm)
@@ -305,6 +318,7 @@ func (m *Manager) replace(ctx context.Context, t store.CFToken, arm ArmState, ev
 	defer func() { <-turn }()
 	s, err := m.mintDaily(ctx, st.Scopes[i], arm, t.ID)
 	if err != nil {
+		m.extRetry[t.ID] = m.d.Now().Add(RetryEvery)
 		var me *Error
 		errors.As(err, &me)
 		event.Result, event.Detail = "failed", "replacement not minted"
@@ -319,6 +333,7 @@ func (m *Manager) replace(ctx context.Context, t store.CFToken, arm ArmState, ev
 }
 
 func (m *Manager) extendFailed(event audit.Event, err error, tok []byte) {
+	m.extRetry[event.CF.TokenID] = m.d.Now().Add(RetryEvery)
 	event.Result, event.Detail = "failed", scrub(err.Error(), tok)
 	m.d.Log(event)
 }
@@ -387,39 +402,61 @@ func (m *Manager) dropIdle() {
 // records are marked Deleting first. A delete Cloudflare refuses is kept
 // and retried by the next pass; Lock then returns an error naming how many.
 func (m *Manager) Lock(ctx context.Context, recordID string) error {
+	if m.d.Config() == nil {
+		// Cloudflare is not configured: nothing to lock, nothing written.
+		return nil
+	}
 	arm := m.d.Arm()
+	toks := m.d.Store.CF().Tokens
 	var target store.CFToken
 	if recordID != "" {
-		i := slices.IndexFunc(m.d.Store.CF().Tokens, func(t store.CFToken) bool { return t.ID == recordID })
+		i := slices.IndexFunc(toks, func(t store.CFToken) bool { return t.ID == recordID })
 		if i < 0 {
 			return &Error{"not_found", "no Cloudflare token " + recordID}
 		}
-		target = m.d.Store.CF().Tokens[i]
+		target = toks[i]
 	}
 	// Mints check this inside their record write, so one in flight either
 	// lands before the write below (and is marked there) or is discarded.
-	m.mu.Lock()
-	if recordID == "" {
-		m.locked[""] = arm.Epoch
-	} else if target.Mode == "daily" {
-		m.locked[target.Project] = arm.Epoch
-	}
-	m.mu.Unlock()
-	var marked []store.CFToken
-	if err := m.d.Store.UpdateCF(func(s *store.CFState) error {
-		marked = nil
-		for i, t := range s.Tokens {
-			if (recordID == "" && (t.Mode == "daily" || t.Mode == "change")) || t.ID == recordID {
-				s.Tokens[i].Deleting = true
-				marked = append(marked, s.Tokens[i])
-			}
+	// A disarmed broker mints nothing, and the next arm may start at this
+	// same epoch, so there is nothing to stop then.
+	if !arm.Until.IsZero() {
+		m.mu.Lock()
+		if recordID == "" {
+			m.locked[""] = arm.Epoch
+		} else if target.Mode == "daily" {
+			m.locked[target.Project] = arm.Epoch
 		}
-		return nil
-	}); err != nil {
-		return &Error{"unavailable", "the Cloudflare token records could not be written"}
+		m.mu.Unlock()
+	}
+	selected := func(t store.CFToken) bool {
+		return (recordID == "" && (t.Mode == "daily" || t.Mode == "change")) || t.ID == recordID
+	}
+	var marked []store.CFToken
+	// A record written after this check saw the stop above and discards its
+	// token, so skipping the write when nothing matches loses nothing.
+	if slices.ContainsFunc(m.d.Store.CF().Tokens, selected) {
+		if err := m.d.Store.UpdateCF(func(s *store.CFState) error {
+			marked = nil
+			for i, t := range s.Tokens {
+				if selected(t) {
+					s.Tokens[i].Deleting = true
+					marked = append(marked, s.Tokens[i])
+				}
+			}
+			return nil
+		}); err != nil {
+			return &Error{"unavailable", "the Cloudflare token records could not be written"}
+		}
 	}
 	m.pass.Lock()
 	defer m.pass.Unlock()
+	// A pass may have deleted some of them while Lock waited for its turn.
+	present := map[string]bool{}
+	for _, t := range m.d.Store.CF().Tokens {
+		present[t.ID] = true
+	}
+	marked = slices.DeleteFunc(marked, func(t store.CFToken) bool { return !present[t.ID] })
 	failed := 0
 	for minter, recs := range m.byMinter(marked) {
 		failed += m.deleteAll(ctx, minter, recs, "locked")
@@ -473,7 +510,7 @@ func (m *Manager) Cleanup(ctx context.Context) (remaining int) {
 	}
 	m.pass.Lock()
 	defer m.pass.Unlock()
-	m.reconcile(ctx, true)
+	m.reconcile(ctx, true, true)
 	for _, name := range slices.Sorted(maps.Keys(cfg.Minters)) {
 		m.mu.Lock()
 		done := m.cleaned[name]
