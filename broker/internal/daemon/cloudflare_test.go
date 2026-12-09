@@ -1548,6 +1548,7 @@ func pageStateBody(t *testing.T, f *fixture) string {
 type missingMinterState struct {
 	CFMissingMinters []struct {
 		Minter, Problem, Uses string
+		Tokens                int
 	} `json:"cfMissingMinters"`
 }
 
@@ -1618,11 +1619,11 @@ func TestStartupFlagsRepointedMinter(t *testing.T) {
 	f.b.cfFlagMinters()
 	f.b.cfStartupCleanup()
 	events := minterMissingEvents(t, f)
-	if e, ok := events["main"]; !ok || len(events) != 1 || !strings.Contains(e.Detail, "another account") {
+	if e, ok := events["main"]; !ok || len(events) != 1 || !strings.Contains(e.Detail, "another kind or account") {
 		t.Fatalf("cf-minter-missing events: %+v", events)
 	}
 	st := missingMinters(t, f)
-	if len(st.CFMissingMinters) != 1 || st.CFMissingMinters[0].Problem != "account" {
+	if len(st.CFMissingMinters) != 1 || st.CFMissingMinters[0].Problem != "changed" || st.CFMissingMinters[0].Tokens != 1 {
 		t.Fatalf("page: %+v", st)
 	}
 	// The pass and a lock both try the delete; neither reaches Cloudflare.
@@ -1662,10 +1663,123 @@ func TestDailyMintRefusedAfterAccountChange(t *testing.T) {
 	f.arm()
 	r := cfToken(f)
 	wantWord(t, r, "mint_failed")
-	if !strings.Contains(r.Detail, "main") || !strings.Contains(r.Detail, "account changed") {
+	if !strings.Contains(r.Detail, "main") || !strings.Contains(r.Detail, "account changed") || !strings.Contains(r.Detail, "approve it again") {
 		t.Fatalf("detail %q", r.Detail)
 	}
 	if n := fake.Calls("POST", "/"); n != 0 {
 		t.Fatalf("%d creates reached Cloudflare", n)
+	}
+}
+
+// movedStart mints a daily token, restarts the broker with items (which
+// keeps the records but changes main), and runs the startup steps.
+func movedStart(t *testing.T, items string, edit func(*store.CFState)) (*fixture, *cffake.Server, string) {
+	t.Helper()
+	f, fake, id := mintedFixture(t)
+	if edit != nil {
+		if err := f.b.store.UpdateCF(func(s *store.CFState) error { edit(s); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putFile(t, f.items, items, 0600)
+	restartCF(f, fake)
+	f.b.cfFlagMinters()
+	f.b.cfStartupCleanup()
+	return f, fake, id
+}
+
+// After a start with main moved to another account, reloading with the
+// account its records were made in is allowed, and their deletes go out.
+func TestReloadRestoresMovedMinter(t *testing.T) {
+	f, fake, id := movedStart(t, cfItems("another-account", true, true), nil)
+	eventually(t, "the minter was not loaded for cleanup", func() bool { return f.b.cf.Loaded("main") })
+	putFile(t, f.items, cfItems(cfTestAccount, true, true), 0600)
+	if err := reloadCF(f); err != nil {
+		t.Fatalf("reload restoring the account = %v", err)
+	}
+	if st := missingMinters(t, f); len(st.CFMissingMinters) != 0 {
+		t.Fatalf("page still flags: %+v", st)
+	}
+	wantOK(t, lockOp(f, "cf"))
+	wantCFDeleted(t, f, fake, id)
+}
+
+// Moving a minter on reload is still refused while records name the
+// account it has now.
+func TestReloadRefusesMoveAwayFromRecords(t *testing.T) {
+	f, _, _ := mintedFixture(t)
+	putFile(t, f.items, cfItems("another-account", true, true), 0600)
+	if err := reloadCF(f); err == nil {
+		t.Fatal("reload moved a minter its token was made in")
+	}
+}
+
+// A record whose minter is gone, or now reaches another account, is
+// dropped without a delete once Cloudflare has ended it at its expiry.
+func TestEndedRecordDroppedWithoutDelete(t *testing.T) {
+	past := func(s *store.CFState) { s.Tokens[0].Expires = time.Now().Add(-time.Minute) }
+	for name, items := range map[string]string{
+		"minter removed":  cfItems(cfTestAccount, false, true),
+		"section removed": "",
+		"account moved":   cfItems("another-account", true, true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, fake, id := movedStart(t, items, past)
+			f.b.cf.Reconcile(context.Background())
+			eventually(t, "the ended record stayed", func() bool { return len(f.b.store.CF().Tokens) == 0 })
+			var dropped bool
+			for _, e := range eventsOf(t, f, "cf-delete") {
+				if e.CF != nil && e.CF.TokenID == id && e.Result == "dropped" {
+					dropped = true
+				}
+			}
+			if !dropped {
+				t.Fatal("no dropped cf-delete event")
+			}
+			if n := fake.Calls("DELETE", "/"); n != 0 {
+				t.Fatalf("%d deletes reached Cloudflare", n)
+			}
+		})
+	}
+}
+
+// A minter whose kind changed at startup is flagged, and its tokens are not
+// deleted through the user-token path.
+func TestStartupFlagsKindChange(t *testing.T) {
+	items := "[cloudflare]\nhost_label = \"host-a\"\n[cloudflare.minter.main]\nkind = \"user\"\nlabel = \"Cloudflare: main\"\n"
+	f, fake, id := movedStart(t, items, nil)
+	if e, ok := minterMissingEvents(t, f)["main"]; !ok || !strings.Contains(e.Detail, "1 token") {
+		t.Fatalf("events: %+v", minterMissingEvents(t, f))
+	}
+	eventually(t, "the minter was not loaded for cleanup", func() bool { return f.b.cf.Loaded("main") })
+	time.Sleep(100 * time.Millisecond)
+	_ = lockOp(f, "cf")
+	if n := fake.Calls("DELETE", "/"); n != 0 {
+		t.Fatalf("%d deletes reached Cloudflare", n)
+	}
+	if cf := f.b.store.CF(); len(cf.Tokens) != 1 || cf.Tokens[0].ID != id {
+		t.Fatalf("tokens: %+v", cf.Tokens)
+	}
+}
+
+// A record from before MinterKind and Account gets them at startup from
+// its approval, so the guard holds after the approval is revoked.
+func TestStartupBackfillsLegacyToken(t *testing.T) {
+	legacy := func(s *store.CFState) { s.Tokens[0].MinterKind, s.Tokens[0].Account = "", "" }
+	f, fake, id := movedStart(t, cfItems("another-account", true, true), legacy)
+	tok := f.b.store.CF().Tokens[0]
+	if tok.ID != id || tok.MinterKind != "account" || tok.Account != cfTestAccount {
+		t.Fatalf("not backfilled: kind %q, account set %v", tok.MinterKind, tok.Account != "")
+	}
+	if err := f.b.store.UpdateCF(func(s *store.CFState) error { s.Scopes = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the minter was not loaded for cleanup", func() bool { return f.b.cf.Loaded("main") })
+	_ = lockOp(f, "cf")
+	if n := fake.Calls("DELETE", "/"); n != 0 {
+		t.Fatalf("%d deletes reached Cloudflare", n)
+	}
+	if len(f.b.store.CF().Tokens) != 1 {
+		t.Fatal("the record went")
 	}
 }

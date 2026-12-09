@@ -12,9 +12,10 @@ func TestMinterProblems(t *testing.T) {
 	now := time.Now()
 	st := store.CFState{
 		Tokens: []store.CFToken{
-			{ID: "t1", Minter: "acct", Mode: "daily", Project: "/a", Account: "old-account"},
-			// From before Account: the approval's account stands in.
+			{ID: "t1", Minter: "acct", Mode: "daily", Project: "/a", MinterKind: "account", Account: "old-account"},
+			// From before MinterKind: unknown, counted only when strict.
 			{ID: "t2", Minter: "acct", Mode: "daily", Project: "/b"},
+			{ID: "t3", Minter: "fine", Mode: "daily", Project: "/d", MinterKind: "user"},
 		},
 		Scopes: []store.CFScopeApproval{
 			{Project: "/b", Minter: "acct", AccountID: "old-account"},
@@ -32,20 +33,27 @@ func TestMinterProblems(t *testing.T) {
 		"fine": {Name: "fine", Kind: "account", AccountID: "new-account"},
 	}}
 	got := MinterProblems(cfg, st, now)
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Fatalf("problems: %+v", got)
 	}
-	if p := got[0]; p.Minter != "acct" || p.Missing || p.Use != (MinterUse{Tokens: 2, Scopes: 1}) || p.Use.String() != "2 tokens, 1 approved scope" {
+	if p := got[0]; p.Minter != "acct" || p.Missing || p.Use != (MinterUse{Tokens: 1, Scopes: 1}) || p.Use.String() != "1 token, 1 approved scope" {
 		t.Fatalf("moved minter: %+v %q", p, p.Use.String())
 	}
+	if u := MinterMismatch(st, "acct", cfg.Minters["acct"], now, true); u.Tokens != 2 {
+		t.Fatalf("strict: %+v", u)
+	}
+	// A token minted by a user minter that is now an account minter.
+	if p := got[1]; p.Minter != "fine" || p.Missing || p.Use != (MinterUse{Tokens: 1}) {
+		t.Fatalf("kind changed: %+v", p)
+	}
 	// The locked change and the ended one count for nothing.
-	if p := got[1]; p.Minter != "gone" || !p.Missing || p.Use != (MinterUse{Scopes: 1}) {
+	if p := got[2]; p.Minter != "gone" || !p.Missing || p.Use != (MinterUse{Scopes: 1}) {
 		t.Fatalf("missing minter: %+v", p)
 	}
 	if len(MinterProblems(nil, store.CFState{}, now)) != 0 {
 		t.Fatal("empty records flagged")
 	}
 	if n := len(MinterProblems(nil, st, now)); n != 3 {
-		t.Fatalf("with no Cloudflare section, %d problems, want 3", n)
+		t.Fatalf("with no Cloudflare section, %d problems, want 3 (acct, fine, gone)", n)
 	}
 }

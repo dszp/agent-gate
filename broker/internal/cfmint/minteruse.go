@@ -54,65 +54,94 @@ func (u MinterUse) String() string {
 	return strings.Join(parts, ", ")
 }
 
-// MinterUses counts the records that name minter: token records, approved
-// scopes, per-change requests neither locked nor past their Until, and
-// stored items awaiting deletion. A locked change strands nothing: its
-// token, if it has one, is counted as a token.
-//
-// With account set, only records known to be made in another account
-// count, and items left do not (they are 1Password's, not Cloudflare's):
-// those are the records a minter moved to account would not reach.
-func MinterUses(st store.CFState, minter, account string, now time.Time) MinterUse {
-	other := func(a string) bool { return account == "" || (a != "" && a != account) }
+// MinterUses counts every record that names minter: token records,
+// approved scopes, per-change requests neither locked nor past their Until,
+// and stored items awaiting deletion. A locked change strands nothing: its
+// token, if it has one, is counted as a token. These are what a config
+// without the minter strands.
+func MinterUses(st store.CFState, minter string, now time.Time) MinterUse {
 	var u MinterUse
 	for _, t := range st.Tokens {
-		if t.Minter == minter && other(TokenAccount(st, t)) {
+		if t.Minter == minter {
 			u.Tokens++
 		}
 	}
 	for _, a := range st.Scopes {
-		if a.Minter == minter && other(a.AccountID) {
+		if a.Minter == minter {
 			u.Scopes++
 		}
 	}
 	for _, c := range st.Changes {
-		if c.Minter == minter && !c.Locked && now.Before(c.Until) && other(c.AccountID) {
+		if c.Minter == minter && liveChange(c, now) {
 			u.Changes++
 		}
 	}
-	if account == "" {
-		for _, l := range st.ItemsLeft {
-			if l.Minter == minter {
-				u.ItemsLeft++
-			}
+	for _, l := range st.ItemsLeft {
+		if l.Minter == minter {
+			u.ItemsLeft++
 		}
 	}
 	return u
 }
 
-// TokenAccount is the account a token record was minted in, "" when it is
-// not known: its own Account, or for a record written before that field,
-// the account of the approval or change it was minted from while that
-// stands. A user minter's multi-account change has none.
-func TokenAccount(st store.CFState, t store.CFToken) string {
-	if t.Account != "" {
-		return t.Account
+func liveChange(c store.CFChange, now time.Time) bool { return !c.Locked && now.Before(c.Until) }
+
+// Reaches reports whether a minter of kind and account (as configured now)
+// reaches the token: the token was minted by that kind and, for an account
+// minter, in that account. known is false for a record from before
+// MinterKind was recorded.
+func Reaches(kind cfapi.Kind, account string, t store.CFToken) (ok, known bool) {
+	if t.MinterKind == "" {
+		return true, false
 	}
-	if t.Mode == "change" {
-		if i := slices.IndexFunc(st.Changes, func(c store.CFChange) bool { return c.ID == t.Change && c.Minter == t.Minter }); i >= 0 {
-			return st.Changes[i].AccountID
+	return cfapi.Kind(t.MinterKind) == kind && (kind != cfapi.KindAccount || t.Account == account), true
+}
+
+// accountReaches reports whether an approval or change made for account
+// (its stored AccountID) mints through mc: always for a user minter, and
+// for an account minter only in its own account. known is false for a
+// change that names no single account.
+func accountReaches(mc config.CFMinter, account string) (ok, known bool) {
+	if cfapi.Kind(mc.Kind) != cfapi.KindAccount {
+		return true, true
+	}
+	if account == "" {
+		return true, false
+	}
+	return account == mc.AccountID, true
+}
+
+// MinterMismatch counts the records naming minter that mc (the minter as
+// configured now, or as a reload would configure it) does not reach:
+// tokens minted by another kind or in another account, and approvals and
+// live changes made for another account. Items left are 1Password's and
+// never count. With strict, a record whose kind or account is not known
+// counts too: a reload must not move a minter away from records it cannot
+// place.
+func MinterMismatch(st store.CFState, minter string, mc config.CFMinter, now time.Time, strict bool) MinterUse {
+	miss := func(ok, known bool) bool { return (known && !ok) || (strict && !known) }
+	var u MinterUse
+	for _, t := range st.Tokens {
+		if t.Minter == minter && miss(Reaches(cfapi.Kind(mc.Kind), mc.AccountID, t)) {
+			u.Tokens++
 		}
-		return ""
 	}
-	if i := slices.IndexFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Project == t.Project && a.Minter == t.Minter }); i >= 0 {
-		return st.Scopes[i].AccountID
+	for _, a := range st.Scopes {
+		if a.Minter == minter && miss(accountReaches(mc, a.AccountID)) {
+			u.Scopes++
+		}
 	}
-	return ""
+	for _, c := range st.Changes {
+		if c.Minter == minter && liveChange(c, now) && miss(accountReaches(mc, c.AccountID)) {
+			u.Changes++
+		}
+	}
+	return u
 }
 
 // MinterProblem is a minter the records need that the config does not give
 // as they were made: Missing when the config has no such minter, otherwise
-// an account minter whose records were made in another account.
+// one whose kind or account changed under its records.
 type MinterProblem struct {
 	Minter  string
 	Missing bool
@@ -121,8 +150,7 @@ type MinterProblem struct {
 
 // MinterProblems checks the records against cfg (nil: no Cloudflare
 // section), by minter name. A reload that would cause a problem is refused
-// (MinterUses through the daemon's reload check); this finds the ones a
-// broker started with.
+// (the daemon's reload check); this finds the ones a broker started with.
 func MinterProblems(cfg *config.Cloudflare, st store.CFState, now time.Time) []MinterProblem {
 	names := map[string]bool{}
 	for _, t := range st.Tokens {
@@ -144,16 +172,58 @@ func MinterProblems(cfg *config.Cloudflare, st store.CFState, now time.Time) []M
 		if cfg != nil {
 			mc, ok = cfg.Minters[name]
 		}
-		switch {
-		case !ok:
-			if u := MinterUses(st, name, "", now); u.Any() {
+		if !ok {
+			if u := MinterUses(st, name, now); u.Any() {
 				out = append(out, MinterProblem{Minter: name, Missing: true, Use: u})
 			}
-		case cfapi.Kind(mc.Kind) == cfapi.KindAccount:
-			if u := MinterUses(st, name, mc.AccountID, now); u.Any() {
-				out = append(out, MinterProblem{Minter: name, Use: u})
-			}
+		} else if u := MinterMismatch(st, name, mc, now, false); u.Any() {
+			out = append(out, MinterProblem{Minter: name, Use: u})
 		}
 	}
 	return out
+}
+
+// BackfillTokens gives each token record from before MinterKind and
+// Account both, once, at startup and before MinterProblems: the account
+// from the approval or change it was minted from (while it stands), the
+// kind from the minter as configured now when that is consistent with it.
+// Recorded, the delete guard holds after the approval is revoked. A record
+// whose minter is not configured, or whose approval is gone, stays unknown.
+func (m *Manager) BackfillTokens() {
+	cfg := m.d.Config()
+	if cfg == nil || !slices.ContainsFunc(m.d.Store.CF().Tokens, func(t store.CFToken) bool { return t.MinterKind == "" }) {
+		return
+	}
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		for i := range s.Tokens {
+			t := &s.Tokens[i]
+			mc, ok := cfg.Minters[t.Minter]
+			if t.MinterKind != "" || !ok {
+				continue
+			}
+			if cfapi.Kind(mc.Kind) == cfapi.KindUser {
+				t.MinterKind = mc.Kind
+				continue
+			}
+			if acct := approvalAccount(*s, *t); acct != "" {
+				t.MinterKind, t.Account = mc.Kind, acct
+			}
+		}
+		return nil
+	})
+}
+
+// approvalAccount is the account of the approval or change t was minted
+// from, "" when that is gone or names no single account.
+func approvalAccount(st store.CFState, t store.CFToken) string {
+	if t.Mode == "change" {
+		if i := slices.IndexFunc(st.Changes, func(c store.CFChange) bool { return c.ID == t.Change && c.Minter == t.Minter }); i >= 0 {
+			return st.Changes[i].AccountID
+		}
+		return ""
+	}
+	if i := slices.IndexFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Project == t.Project && a.Minter == t.Minter }); i >= 0 {
+		return st.Scopes[i].AccountID
+	}
+	return ""
 }

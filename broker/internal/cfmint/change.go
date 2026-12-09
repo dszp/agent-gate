@@ -271,7 +271,7 @@ func (m *Manager) mintChange(ctx context.Context, c store.CFChange, arm ArmState
 	event.Result, event.CF.TokenID = "ok", created.ID
 	m.d.Log(event)
 
-	rec := store.CFToken{ID: created.ID, Minter: c.Minter, Account: am.AccountID, Name: name, Project: c.Project, Origin: c.Origin,
+	rec := store.CFToken{ID: created.ID, Minter: c.Minter, MinterKind: string(am.Kind), Account: am.AccountID, Name: name, Project: c.Project, Origin: c.Origin,
 		Change: c.ID, Mode: "change", Expires: c.Until, AllEpoch: arm.AllEpoch, IP: ip, Filter: cidrs}
 	// The change is checked inside the store write that makes the record
 	// visible: a Lock either marks the change before it (and the token is

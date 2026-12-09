@@ -337,9 +337,9 @@ func (b *broker) checkCFScope(s cfscope.Scope) rpc.Resp {
 }
 
 // checkCFMinters refuses a config that removes a minter, or changes its
-// kind or account, while anything opgate keeps names it (cfmint.MinterUses):
-// a token record, an approved scope, a per-change request neither locked
-// nor ended, or a stored item still to delete. Those tokens are deleted
+// kind or account, in a way that strands what opgate keeps: a token record,
+// an approved scope, a per-change request neither locked nor ended, or a
+// stored item still to delete. Those tokens are deleted
 // through the minter as configured: without it they would never be, and
 // through a minter moved to another account a delete would answer not
 // found, which counts as done. A broker that starts with such a config is
@@ -358,7 +358,14 @@ func checkCFMinters(old, next *config.Cloudflare, st store.CFState, now time.Tim
 		if ok && n.Kind == o.Kind && n.AccountID == o.AccountID {
 			continue
 		}
-		u := cfmint.MinterUses(st, name, "", now)
+		// Removed: everything that names it is stranded. Moved or of
+		// another kind: what the new form would not reach, and what
+		// cannot be placed (cfmint.MinterMismatch, strict). Moving it
+		// back to the form its records were made with is allowed.
+		u := cfmint.MinterUses(st, name, now)
+		if ok {
+			u = cfmint.MinterMismatch(st, name, n, now, true)
+		}
 		if !u.Any() {
 			continue
 		}
@@ -375,14 +382,16 @@ func checkCFMinters(old, next *config.Cloudflare, st store.CFState, now time.Tim
 // refuse cannot be: refusing to start would block every secret, not just
 // Cloudflare. Each minter the records need but the config lacks, or that
 // now names another account, gets one cf-minter-missing event with what
-// uses it, by count; the page shows it while it lasts. The records are
+// uses it, by count; the page shows it while it lasts. Token records from
+// before the minter's kind and account were recorded get them first. The records are
 // kept: a missing minter's tokens wait for cleanup, and a moved one's
 // deletes are not sent (cfmint deleteOne).
 func (b *broker) cfFlagMinters() {
+	b.cf.BackfillTokens()
 	for _, p := range cfmint.MinterProblems(b.cfCfg.Load(), b.store.CF(), time.Now()) {
 		detail := p.Use.String() + " use this minter, which the config no longer has"
 		if !p.Missing {
-			detail = p.Use.String() + " were made in another account than this minter's account_id"
+			detail = p.Use.String() + " were made under another kind or account than this minter has now"
 		}
 		b.log(audit.Event{Type: "cf-minter-missing", Result: "flagged", Detail: detail, CF: &audit.CF{Minter: p.Minter}})
 	}

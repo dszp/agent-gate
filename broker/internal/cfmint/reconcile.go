@@ -62,6 +62,10 @@ func ChangeReason(changeID string) string { return "change " + changeID }
 func (m *Manager) Reconcile(ctx context.Context) {
 	// Not Active(): cleanup still runs after the last minter is removed from config.
 	if m.d.Config() == nil {
+		// No Cloudflare section: only records Cloudflare has ended can go.
+		m.pass.Lock()
+		m.dropEnded(m.d.Now())
+		m.pass.Unlock()
 		return
 	}
 	m.pass.Lock()
@@ -76,6 +80,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 // (cleanup at a seal opening); a Lock deletes what it marks at once.
 func (m *Manager) reconcile(ctx context.Context, sweep, force bool) {
 	now := m.d.Now()
+	m.dropEnded(now)
 	if now.Sub(m.lastSweep) >= SweepEvery {
 		sweep = true
 	}
@@ -211,14 +216,17 @@ func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFT
 // memory and the token's hold on the minter all go; on failure the record
 // stays, marked Deleting, and so does the hold.
 func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToken, why string) bool {
-	if am.Kind == cfapi.KindAccount {
-		if acct := TokenAccount(m.d.Store.CF(), t); acct != "" && acct != am.AccountID {
-			// The minter now names another account, which would answer
-			// not found, counted as deleted. Keep the record; the startup
-			// check flagged the minter (MinterProblems).
-			m.delRetry[t.ID] = m.d.Now().Add(RetryEvery)
-			return false
+	if ok, _ := Reaches(am.Kind, am.AccountID, t); !ok {
+		// The minter is now another kind or names another account, which
+		// would answer not found, counted as deleted. Keep the record (the
+		// startup check flagged the minter) until Cloudflare has ended
+		// the token at its expiry.
+		if !m.d.Now().Before(t.Expires) {
+			m.drop(t, "its minter's kind or account changed")
+			return true
 		}
+		m.delRetry[t.ID] = m.d.Now().Add(RetryEvery)
+		return false
 	}
 	if why == "" {
 		why = deleteWhy(t, m.d.Arm(), m.d.Now())
@@ -243,6 +251,50 @@ func (m *Manager) deleteOne(ctx context.Context, am cfapi.Minter, t store.CFToke
 	m.mu.Unlock()
 	m.Release(t.Minter, TokenReason(t.ID))
 	return true
+}
+
+// dropEnded drops, without a delete, each record past its expiry that no
+// configured minter reaches: its minter is gone, or is now another kind or
+// names another account. Cloudflare ended the token at its expiry, and
+// nothing could delete it, so the record would stay forever. The caller
+// holds m.pass.
+func (m *Manager) dropEnded(now time.Time) {
+	cfg := m.d.Config()
+	for _, t := range m.d.Store.CF().Tokens {
+		if now.Before(t.Expires) {
+			continue
+		}
+		var mc config.CFMinter
+		if cfg != nil {
+			mc = cfg.Minters[t.Minter]
+		}
+		switch {
+		case mc.Name == "":
+			m.drop(t, "its minter is not configured")
+		case !func() bool { ok, _ := Reaches(cfapi.Kind(mc.Kind), mc.AccountID, t); return ok }():
+			m.drop(t, "its minter's kind or account changed")
+		}
+	}
+}
+
+// drop forgets a record without a delete at Cloudflare, which ended the
+// token at its expiry, and logs why.
+func (m *Manager) drop(t store.CFToken, why string) {
+	if m.d.Store.UpdateCF(func(s *store.CFState) error {
+		s.Tokens = slices.DeleteFunc(s.Tokens, func(x store.CFToken) bool { return x.ID == t.ID })
+		return nil
+	}) != nil {
+		return
+	}
+	delete(m.delRetry, t.ID)
+	delete(m.extRetry, t.ID)
+	m.d.Log(audit.Event{Type: "cf-delete", Result: "dropped", Project: t.Project,
+		Detail: "record dropped with no delete sent: " + why + "; Cloudflare ended the token at its expiry",
+		CF:     &audit.CF{TokenID: t.ID, Minter: t.Minter, Mode: t.Mode, Change: t.Change, Expires: t.Expires}})
+	m.mu.Lock()
+	delete(m.values, t.ID)
+	m.mu.Unlock()
+	m.Release(t.Minter, TokenReason(t.ID))
 }
 
 // deleteWhy names, for the audit log, why a pass deletes t.

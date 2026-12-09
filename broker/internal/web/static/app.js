@@ -571,10 +571,13 @@ function renderCloudflare() {
   const mb = section('cf-minters');
   for (const m of missing) {
     // The records are kept: a missing minter's deletes wait for it, and a
-    // moved one's are not sent (the new account would answer not found).
+    // changed one's are not sent (they would answer not found). A token
+    // record goes only through the minter or at its expiry, so revoking is
+    // offered only when no token is left.
+    const fix = m.tokens ? 'restore it there and reload.' : 'restore it there and reload, or revoke what uses it.';
     const text = m.problem === 'missing'
-      ? `Minter ${m.minter} is missing from items.toml: restore it there, or revoke or lock what uses it.`
-      : `Minter ${m.minter} now names another account than its tokens were made in: restore its account_id in items.toml, or revoke or lock what uses it.`;
+      ? `Minter ${m.minter} is missing from items.toml: ${fix}`
+      : `Minter ${m.minter} has another kind or account_id in items.toml than what uses it was made with: ${fix}`;
     mb.append(el('div', { class: 'card' }, el('div', { class: 'bad' }, text), el('div', { class: 'meta' }, `Used by ${m.uses}`)));
   }
   if (!cf) return;

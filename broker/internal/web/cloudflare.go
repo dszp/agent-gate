@@ -539,11 +539,14 @@ func (s *server) cfState() *CFStateView {
 
 // cfMissingMinterView is a minter that records still name but the config
 // no longer gives as they were made: Problem is "missing" (not configured)
-// or "account" (configured for another account). Uses counts the records.
+// or "changed" (another kind or account). Uses counts the records; Tokens
+// is the token records among them, which only restoring the minter clears
+// before they expire.
 type cfMissingMinterView struct {
 	Minter  string `json:"minter"`
 	Problem string `json:"problem"`
 	Uses    string `json:"uses"`
+	Tokens  int    `json:"tokens"`
 }
 
 // cfMissingMinters checks the records against the config on every read, so
@@ -551,11 +554,11 @@ type cfMissingMinterView struct {
 func (s *server) cfMissingMinters() []cfMissingMinterView {
 	var out []cfMissingMinterView
 	for _, p := range cfmint.MinterProblems(s.d.Items.Cloudflare, s.d.Store.CF(), s.d.Clock.Now()) {
-		problem := "account"
+		problem := "changed"
 		if p.Missing {
 			problem = "missing"
 		}
-		out = append(out, cfMissingMinterView{Minter: visible(p.Minter), Problem: problem, Uses: p.Use.String()})
+		out = append(out, cfMissingMinterView{Minter: visible(p.Minter), Problem: problem, Uses: p.Use.String(), Tokens: p.Use.Tokens})
 	}
 	return out
 }

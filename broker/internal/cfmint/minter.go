@@ -72,7 +72,7 @@ func ScopeSummary(a store.CFScopeApproval, st store.CFMinterStatus) string {
 // makes no network call.
 func (m *Manager) mintAllowed(cfg *config.Cloudflare, minter, account string, policies []cfapi.Policy) *Error {
 	if mc := cfg.Minters[minter]; cfapi.Kind(mc.Kind) == cfapi.KindAccount && account != "" && account != mc.AccountID {
-		return &Error{"mint_failed", "the Cloudflare minter " + minter + "'s account changed since the approval; restore its account_id, or approve the scope again"}
+		return &Error{"mint_failed", "the Cloudflare minter " + minter + "'s account changed since the approval; restore its account_id, or approve it again"}
 	}
 	st := m.d.Store.CF().Minters[minter]
 	if st.Status != "active" {
