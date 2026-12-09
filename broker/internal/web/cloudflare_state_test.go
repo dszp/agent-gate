@@ -3,7 +3,9 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -272,5 +274,155 @@ func TestLockCFFailureAudited(t *testing.T) {
 	}
 	if failed != 2 {
 		t.Fatalf("%d failed web-lock events, want 2", failed)
+	}
+}
+
+const (
+	projectVaultID = "pppppppppppppppppppppppppp"
+	sharedVaultID  = "hhhhhhhhhhhhhhhhhhhhhhhhhh"
+	mixedVaultID   = "mmmmmmmmmmmmmmmmmmmmmmmmmm"
+	storedItemID   = "iiiiiiiiiiiiiiiiiiiiiiiiii"
+)
+
+// storedEnv is cfEnv with stored-mode bounds and an inventory holding one
+// project vault, one shared vault and one both sets reach.
+func storedEnv(t *testing.T) *env {
+	t.Helper()
+	e := cfEnv(t, func(c *config.Cloudflare) { c.StoredDefault, c.StoredMax = 90*24*time.Hour, 180*24*time.Hour })
+	proj, shared := []store.TokenRef{{Account: "example", Set: "project"}}, []store.TokenRef{{Account: "example", Set: "shared"}}
+	if err := e.st.SetNames(store.NameCache{
+		Vaults:        map[string]string{projectVaultID: "Deploy", sharedVaultID: "Team", mixedVaultID: "Both"},
+		AccountVaults: map[string]map[string]string{"example": {projectVaultID: "Deploy", sharedVaultID: "Team", mixedVaultID: "Both"}},
+		Routes: map[string]map[string][]store.TokenRef{
+			projectVaultID: {"project": proj},
+			sharedVaultID:  {"shared": shared},
+			mixedVaultID:   {"project": proj, "shared": shared},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func storedSel(row store.Pending, vault string, days int) map[string]any {
+	return map[string]any{"cf": map[string]any{row.ID: map[string]any{"mode": "stored", "digest": row.Digest, "vault": vault, "days": days}}}
+}
+
+// A scope row offers stored mode with the project vaults only, and day
+// chips capped at stored_max.
+func TestCFStoredPendingView(t *testing.T) {
+	e := storedEnv(t)
+	e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	var st struct {
+		Pending []struct {
+			CF *struct {
+				Modes         []string                     `json:"modes"`
+				ProjectVaults []struct{ ID, Label string } `json:"projectVaults"`
+				Days          []struct {
+					Days    int  `json:"days"`
+					Default bool `json:"default"`
+				} `json:"days"`
+			} `json:"cf"`
+		} `json:"pending"`
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	v := st.Pending[0].CF
+	if !slices.Equal(v.Modes, []string{"daily", "stored"}) || len(v.ProjectVaults) != 1 || v.ProjectVaults[0].ID != projectVaultID || v.ProjectVaults[0].Label != "Deploy" {
+		t.Fatalf("view = %+v", v)
+	}
+	var days []int
+	def := 0
+	for _, d := range v.Days {
+		days = append(days, d.Days)
+		if d.Default {
+			def = d.Days
+		}
+	}
+	if !slices.Equal(days, []int{30, 90, 180}) || def != 90 {
+		t.Fatalf("days = %v, default %d", days, def)
+	}
+
+	// With no project vault, stored mode is not offered.
+	if err := e.st.SetNames(store.NameCache{}); err != nil {
+		t.Fatal(err)
+	}
+	st.Pending = nil
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	if v := st.Pending[0].CF; !slices.Equal(v.Modes, []string{"daily"}) || len(v.ProjectVaults) != 0 || len(v.Days) != 0 {
+		t.Fatalf("view without project vaults = %+v", v)
+	}
+}
+
+// A stored selection signs the mode, the vault and the lifetime; any vault
+// outside the project set, or a lifetime past stored_max, is refused.
+func TestCFStoredSelection(t *testing.T) {
+	e := storedEnv(t)
+	e.withPasskey()
+	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	var b struct {
+		Payload string `json:"payload"`
+		Summary []struct {
+			CF *struct{ Mode, Vault, Lifetime string } `json:"cf"`
+		} `json:"summary"`
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", storedSel(row, projectVaultID, 30)), http.StatusOK, &b)
+	if c := b.Summary[0].CF; c.Mode != "stored" || c.Vault != "Deploy" || c.Lifetime != "30d" {
+		t.Fatalf("summary = %+v", c)
+	}
+	for _, want := range []string{`"mode":"stored"`, `"vault":"` + projectVaultID + `"`, fmt.Sprintf(`"lifetime_ns":%d`, int64(30*24*time.Hour))} {
+		if !strings.Contains(b.Payload, want) {
+			t.Errorf("payload lacks %s: %s", want, b.Payload)
+		}
+	}
+	for name, sel := range map[string]map[string]any{
+		"shared vault":   storedSel(row, sharedVaultID, 30),
+		"mixed vault":    storedSel(row, mixedVaultID, 30),
+		"no vault":       storedSel(row, "", 30),
+		"past max":       storedSel(row, projectVaultID, 181),
+		"no days":        storedSel(row, projectVaultID, 0),
+		"daily w/ vault": {"cf": map[string]any{row.ID: map[string]any{"mode": "daily", "digest": row.Digest, "vault": projectVaultID}}},
+	} {
+		if w := e.do(http.MethodPost, "/api/begin", sel); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+}
+
+// An approved stored scope shows its vault, lifetime, the item's ref and
+// its token's end time, and flags an IP filter that no longer matches.
+func TestCFStoredScopeView(t *testing.T) {
+	l := newCFLive(t)
+	l.items.Cloudflare.StoredDefault, l.items.Cloudflare.StoredMax = 90*24*time.Hour, 365*24*time.Hour
+	if err := l.st.SetNames(store.NameCache{Vaults: map[string]string{projectVaultID: "Deploy"},
+		Routes: map[string]map[string][]store.TokenRef{projectVaultID: {"project": {{Account: "example", Set: "project"}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	row := l.cfRow("/work/site", `{"minter":"main","account":["Workers Editor"]}`)
+	exp := t0.Add(90 * 24 * time.Hour)
+	if err := l.st.UpdateCF(func(s *store.CFState) error {
+		s.Scopes = []store.CFScopeApproval{{Project: "/work/site", Minter: "main", Mode: "stored", AccountID: cfAccount, Scope: row.CFScope, Digest: row.Digest,
+			Vault: projectVaultID, Lifetime: 90 * 24 * time.Hour, StoredItem: storedItemID, ApprovedAt: t0}}
+		s.Tokens = []store.CFToken{{ID: "rec-s", Minter: "main", Project: "/work/site", Mode: "stored", Expires: exp, Filter: []string{"192.0.2.0/24"}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Cloudflare struct {
+			Tokens []struct{ ID string } `json:"tokens"`
+			Scopes []struct {
+				Mode, Vault, Lifetime, Item, Expires string
+				FilterMismatch                       bool `json:"filterMismatch"`
+			} `json:"scopes"`
+		} `json:"cloudflare"`
+	}
+	l.json(l.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	sc := st.Cloudflare.Scopes[0]
+	if sc.Mode != "stored" || sc.Vault != "Deploy" || sc.Lifetime != "90d" || sc.Item != "op://"+projectVaultID+"/"+storedItemID+"/credential" ||
+		sc.Expires != exp.Format(time.RFC3339) || !sc.FilterMismatch {
+		t.Fatalf("scope = %+v", sc)
+	}
+	if len(st.Cloudflare.Tokens) != 0 {
+		t.Fatalf("a stored token is listed as lockable: %+v", st.Cloudflare.Tokens)
 	}
 }

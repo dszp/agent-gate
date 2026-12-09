@@ -11,12 +11,18 @@ import (
 // Cloudflare scope. Scope and Policies hold the cfscope and cfapi forms as
 // JSON so this package does not import them. Digest names exactly what was
 // approved; a manifest that digests differently needs a new approval.
+//
+// In stored mode, Vault is the project vault the token is written to and
+// Lifetime its lifetime from ApprovedAt. StoredItem is the 1Password item
+// ID opgate created there, the only item it ever edits or deletes;
+// StoredError is why the last stored mint or item write failed.
 type CFScopeApproval struct {
 	Project, Origin, Minter, Digest, AccountID, Mode, Vault, StoredItem string
 	Scope, Policies                                                     json.RawMessage
 	Lifetime                                                            time.Duration
 	ApprovedAt                                                          time.Time
 	Passkey                                                             string
+	StoredError                                                         string `json:",omitempty"`
 }
 
 // CFToken is a minted token the broker still tracks. It never holds the
@@ -128,4 +134,17 @@ func (s *Store) UpdateCF(f func(*CFState) error) error {
 		return err
 	}
 	return s.writeSnapshot(fileCF, next, func() { s.cf = next })
+}
+
+// ProjectRoute reports whether vaultID may hold stored-mode Cloudflare
+// tokens, and the route that writes it: exactly one account's project token
+// reaches it, no shared or sensitive token does, and it is not sensitive. A
+// long-lived token in a vault a shared token also reads would be served to
+// every project, so such a vault is refused. routes is a NameCache.Routes.
+func ProjectRoute(routes map[string]map[string][]TokenRef, sensitive map[string]bool, vaultID string) (TokenRef, bool) {
+	r := routes[vaultID]
+	if vaultID == "" || sensitive[vaultID] || len(r["shared"]) > 0 || len(r["sensitive"]) > 0 || len(r["project"]) != 1 {
+		return TokenRef{}, false
+	}
+	return r["project"][0], true
 }

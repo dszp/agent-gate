@@ -53,6 +53,7 @@ func (b *broker) initCF(items *config.Items) {
 		Now: time.Now,
 		// Only minters with minted_ip = "egress" ever call this.
 		Egress: func(ctx context.Context) (netip.Addr, error) { return cfapi.Egress(ctx, nil, cfapi.TraceURL) },
+		Vault:  b.cfStoredVault,
 	})
 }
 
@@ -382,8 +383,13 @@ func (b *broker) cfTokenOp(ctx context.Context, caller audit.Caller, entry confi
 		if found && approved.Digest == r.digest {
 			revoked := b.remoteRevoked(entry)
 			b.mu.Unlock()
-			if revoked {
+			switch {
+			case revoked:
 				return errRemoteRevoked()
+			case approved.Mode == "stored":
+				// opgate holds no value to serve: the token is in the
+				// project vault, served like any other secret ref.
+				return failure("unsupported", "stored mode: list the token's ref in secrets and use opgate run")
 			}
 			return b.cfServe(ctx, caller, entry, approved)
 		}
@@ -531,6 +537,9 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 		switch d.Kind {
 		case "scope":
 			s, account, err = checkScopeDecision(cfg, d, row)
+			if err == nil && d.Mode == "stored" {
+				_, err = b.projectVault(d.Vault)
+			}
 		case "change":
 			s, account, err = checkChangeDecision(cfg, d, row)
 		default:
@@ -590,8 +599,18 @@ func checkScopeDecision(cfg *config.Cloudflare, d approve.CFDecision, row store.
 	if row.Kind != store.KindCFScope || row.Project != d.Project || row.CFMinter != d.Minter || row.Digest != d.Digest {
 		return cfscope.Scope{}, "", errCFChanged
 	}
-	if d.Mode != "daily" {
-		return cfscope.Scope{}, "", errors.New("only daily mode is available")
+	switch d.Mode {
+	case "daily":
+		if d.Vault != "" || d.Lifetime != 0 {
+			return cfscope.Scope{}, "", errors.New("daily mode takes no vault and no lifetime")
+		}
+	case "stored":
+		const day = 24 * time.Hour
+		if d.Lifetime < day || d.Lifetime%day != 0 || d.Lifetime > cfg.StoredMax {
+			return cfscope.Scope{}, "", fmt.Errorf("a stored token's lifetime must be whole days from 1d to %dd", cfg.StoredMax/day)
+		}
+	default:
+		return cfscope.Scope{}, "", errors.New("choose daily or stored mode")
 	}
 	s, err := cfscope.Parse(row.CFScope)
 	if err != nil || s.Digest() != d.Digest || s.Minter != d.Minter {
@@ -685,9 +704,10 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	_, _, allEpoch := b.grants.ArmState()
 	var events []audit.Event
 	var changes []store.CFChange
+	var stored []cfStoredStart
 	marked := false
 	err := cfUpdate(b.store, func(s *store.CFState) error {
-		events, changes, marked = nil, nil, false
+		events, changes, stored, marked = nil, nil, nil, false
 		for _, a := range plan.cf {
 			if a.d.Kind == "change" {
 				c := store.CFChange{ID: a.d.ID, Project: a.d.Project, Origin: a.origin, Minter: a.d.Minter, Digest: a.d.Digest,
@@ -699,18 +719,34 @@ func (b *broker) commitCF(plan *applyPlan) error {
 					Detail: a.d.ID, CF: &audit.CF{Minter: a.d.Minter, Scope: a.summary, Change: a.d.ID, Mode: "change", Expires: c.Until}})
 				continue
 			}
+			item := ""
 			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.d.Project }); i >= 0 {
-				if s.Scopes[i].Digest != a.d.Digest && markDaily(s, a.d.Project) {
+				prev := s.Scopes[i]
+				// A daily token outlives neither a new scope nor a move to
+				// stored mode.
+				if (prev.Digest != a.d.Digest || a.d.Mode != "daily") && markDaily(s, a.d.Project) {
 					marked = true
+				}
+				// The same vault keeps its item: the new token is written
+				// over the old one.
+				if prev.Mode == "stored" && a.d.Mode == "stored" && prev.Vault == a.d.Vault {
+					item = prev.StoredItem
 				}
 				s.Scopes = slices.Delete(s.Scopes, i, i+1)
 			}
-			s.Scopes = append(s.Scopes, store.CFScopeApproval{
+			approved := store.CFScopeApproval{
 				Project: a.d.Project, Origin: a.origin, Minter: a.d.Minter, Digest: a.d.Digest, AccountID: a.account,
 				Mode: a.d.Mode, Scope: a.scope, Policies: a.policies, ApprovedAt: now, Passkey: plan.pk.ID,
-			})
+			}
+			event := &audit.CF{Minter: a.d.Minter, Scope: a.summary, Mode: a.d.Mode}
+			if a.d.Mode == "stored" {
+				approved.Vault, approved.Lifetime, approved.StoredItem = a.d.Vault, a.d.Lifetime, item
+				event.Vault, event.Item, event.Expires = a.d.Vault, item, now.Add(a.d.Lifetime)
+				stored = append(stored, cfStoredStart{row: a.d.ID, approval: approved})
+			}
+			s.Scopes = append(s.Scopes, approved)
 			events = append(events, audit.Event{Type: "cf-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
-				Detail: a.d.ID, CF: &audit.CF{Minter: a.d.Minter, Scope: a.summary, Mode: a.d.Mode}})
+				Detail: a.d.ID, CF: event})
 		}
 		for _, project := range plan.p.CFRevoke {
 			i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == project })
@@ -748,7 +784,63 @@ func (b *broker) commitCF(plan *applyPlan) error {
 		// its own result (cf-mint, or MintError on the change).
 		go b.mintChange(c.ID)
 	}
+	for _, st := range stored {
+		b.startStored(st)
+	}
 	return nil
+}
+
+// cfStoredStart is a stored-mode approval commitCF recorded, and the row it
+// came from.
+type cfStoredStart struct {
+	row      string
+	approval store.CFScopeApproval
+}
+
+// cfStoredTimeout bounds one stored mint: the Cloudflare create and the
+// 1Password item write, each with its own timeout.
+const cfStoredTimeout = 2 * cfmint.MintTimeout
+
+// startStored takes, while the seal is still open, everything a stored mint
+// needs from it: the minter, held under a reason of this approval's own,
+// and the vault's project service-account token. The mint itself runs in a
+// goroutine that never needs the seal (ruling F22), and releases both.
+// Needs b.mu.
+func (b *broker) startStored(st cfStoredStart) {
+	a := st.approval
+	fail := func(detail string) {
+		b.log(audit.Event{Type: "cf-mint", Result: "failed", Project: a.Project, Detail: detail,
+			CF: &audit.CF{Minter: a.Minter, Mode: "stored", Vault: a.Vault, Item: a.StoredItem, Expires: a.ApprovedAt.Add(a.Lifetime)}})
+		_ = cfUpdate(b.store, func(s *store.CFState) error {
+			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.Project }); i >= 0 &&
+				s.Scopes[i].ApprovedAt.Equal(a.ApprovedAt) {
+				s.Scopes[i].StoredError = "mint_failed: " + detail
+			}
+			return nil
+		})
+	}
+	key, err := b.projectVault(a.Vault)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	sa, err := b.seal.Get(tokenName(b.cfg, key))
+	if err != nil {
+		fail("the vault's project service-account token could not be read")
+		return
+	}
+	hold := "stored " + st.row
+	if err := b.cf.Load(a.Minter, hold); err != nil {
+		clear(sa)
+		fail("the minter could not be held: " + cfErrText(err))
+		return
+	}
+	job := cfmint.StoredJob{Project: a.Project, Minter: a.Minter, Hold: hold, SAToken: sa}
+	go func() {
+		ctx, cancel := context.WithTimeout(b.ctx, cfStoredTimeout)
+		defer cancel()
+		_ = b.cf.Stored(ctx, job)
+	}()
 }
 
 // mintChange mints an approved change's token in the background.

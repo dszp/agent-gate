@@ -51,6 +51,8 @@ function facts(list) {
   return el('dl', { class: 'facts' }, ...list.flatMap((f) => [field('dt', null, f.label), field('dd', 'fact', f.value)]));
 }
 
+const CF_MODES = { daily: 'Daily', stored: 'Stored' };
+
 // cfScope renders a Cloudflare scope: the minter and account, then one entry
 // per permission group with every resource it covers and its broad marks.
 function cfScope(v) {
@@ -58,7 +60,8 @@ function cfScope(v) {
   const minter = v.minterLabel ? `${v.minterLabel} (${v.minter})` : v.minter;
   return el('div', { class: 'cf' },
     el('div', {}, 'Minter ', field('code', 'minter', minter), v.account ? ' · Account ' : null, field('code', 'account', v.account)),
-    v.mode && el('div', {}, 'Mode ', field('span', 'mode', v.mode === 'daily' ? 'Daily' : v.mode)),
+    v.mode && el('div', {}, 'Mode ', field('span', 'mode', CF_MODES[v.mode] || v.mode)),
+    v.vault && el('div', {}, 'Vault ', field('span', 'vault', v.vault)),
     v.lifetime && el('div', {}, 'Lifetime ', field('span', 'lifetime', v.lifetime)),
     cfLines(v));
 }
@@ -143,6 +146,8 @@ const sel = {
   presets: {}, // name -> { on, dur }
   cfMode: {},  // Cloudflare pending ID -> chosen mode
   cfHours: {}, // Cloudflare change request ID -> chosen hours
+  cfVault: {}, // Cloudflare pending ID -> chosen vault ID, stored mode
+  cfDays: {},  // Cloudflare pending ID -> chosen lifetime in days, stored mode
 };
 
 // --- origins: a tab per machine ---
@@ -432,13 +437,34 @@ function cfHoursRow(p) {
       onclick: () => { sel.cfHours[p.id] = c.hours; renderPending(); selectionChanged(); } }, c.label)));
 }
 
-// cfModeRow is the mode choice for a Cloudflare row.
+// cfModeRow is the mode choice for a Cloudflare row. Stored mode adds the
+// vault the token is written to and its lifetime in days.
 function cfModeRow(p) {
-  const labels = { daily: 'Daily' };
-  const cur = sel.cfMode[p.id] || p.cf.modes[0];
-  return el('div', { class: 'chips', role: 'group', 'aria-label': 'Token mode' },
+  const cur = cfModeOf(p);
+  const pick = (key, v) => () => { sel[key][p.id] = v; renderPending(); selectionChanged(); };
+  const row = el('div', {}, el('div', { class: 'chips', role: 'group', 'aria-label': 'Token mode' },
     ...p.cf.modes.map((m) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(m === cur),
-      onclick: () => { sel.cfMode[p.id] = m; renderPending(); selectionChanged(); } }, labels[m] || m)));
+      onclick: pick('cfMode', m) }, CF_MODES[m] || m))));
+  if (cur !== 'stored') return row;
+  const vault = cfVaultOf(p), days = cfDaysOf(p);
+  row.append(
+    el('div', { class: 'chips', role: 'group', 'aria-label': 'Vault for the stored token' },
+      ...(p.cf.projectVaults || []).map((v) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(v.id === vault),
+        onclick: pick('cfVault', v.id) }, v.label))),
+    el('div', { class: 'chips', role: 'group', 'aria-label': 'Stored token lifetime' },
+      ...(p.cf.days || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.days === days),
+        onclick: pick('cfDays', c.days) }, c.label))),
+    el('p', { class: 'hint' }, 'opgate writes the token to an item in this vault; locking does not delete it.'));
+  return row;
+}
+
+// The owner's stored-mode choices for row p, or the defaults the page shows.
+const cfModeOf = (p) => sel.cfMode[p.id] || p.cf.modes[0];
+const cfVaultOf = (p) => sel.cfVault[p.id] || (p.cf.projectVaults && p.cf.projectVaults[0] ? p.cf.projectVaults[0].id : '');
+function cfDaysOf(p) {
+  const chips = p.cf.days || [];
+  const d = chips.find((c) => c.default) || chips[0];
+  return sel.cfDays[p.id] || (d ? d.days : 0);
 }
 
 function unlockRow(title, sub, state, chips, extra) {
@@ -534,11 +560,18 @@ function renderCloudflare() {
   if (!cf.scopes.length) sb.append(el('p', { class: 'empty' }, 'No Cloudflare scopes are approved.'));
   for (const sc of cf.scopes) {
     const where = sc.origin ? `${originLabel(sc.origin)}${configured(sc.origin) ? '' : ' (remote, not configured)'}: ${sc.title}` : sc.title;
+    const day = (iso) => new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
     sb.append(el('div', { class: 'card' },
       el('div', { class: 'spread' },
-        el('div', { class: 'title' }, `${where} · ${sc.minterLabel || sc.minter} · ${sc.mode === 'daily' ? 'Daily' : sc.mode}`),
+        el('div', { class: 'title' }, `${where} · ${sc.minterLabel || sc.minter} · ${CF_MODES[sc.mode] || sc.mode}`),
         // sc.project is the key the server revokes by; it is never shown.
         el('button', { type: 'button', class: 'danger', onclick: () => runAction({ cfRevoke: [sc.project] }, 'Revoked.') }, 'Revoke')),
+      sc.mode === 'stored' && el('div', { class: 'meta' }, [sc.vault && `Vault ${sc.vault}`, sc.lifetime, sc.expires && `ends ${day(sc.expires)}`].filter(Boolean).join(' · ')),
+      sc.item && el('div', {}, 'Ref ', field('code', 'ref', sc.item)),
+      sc.item && el('p', { class: 'hint' }, "List this ref in the project's secrets to use the token."),
+      sc.mode === 'stored' && !sc.item && !sc.storedError && el('p', { class: 'hint' }, 'The token is being written to the vault.'),
+      sc.storedError && el('div', { class: 'bad' }, `Last failure: ${sc.storedError}`),
+      sc.filterMismatch && el('p', { class: 'hint' }, "The minter's IP filter changed since this token was minted."),
       el('div', { class: 'cf' }, cfLines(sc))));
   }
   const mb = section('cf-minters');
@@ -602,7 +635,9 @@ function selection() {
   if (ids.length) out.approve = ids.sort();
   const cf = {};
   for (const p of ticked.filter((p) => p.cf)) {
-    cf[p.id] = p.cf.change ? { hours: cfHours(p), digest: p.cf.digest } : { mode: sel.cfMode[p.id] || p.cf.modes[0], digest: p.cf.digest };
+    if (p.cf.change) cf[p.id] = { hours: cfHours(p), digest: p.cf.digest };
+    else if (cfModeOf(p) === 'stored') cf[p.id] = { mode: 'stored', vault: cfVaultOf(p), days: cfDaysOf(p), digest: p.cf.digest };
+    else cf[p.id] = { mode: cfModeOf(p), digest: p.cf.digest };
   }
   if (Object.keys(cf).length) out.cf = cf;
   const o = sel.open[activeOrigin];

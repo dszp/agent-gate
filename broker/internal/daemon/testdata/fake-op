@@ -1,0 +1,33 @@
+#!/bin/sh
+# Test double for the 1Password CLI in stored-mode tests. It records every
+# call's argv and stdin in $HOME/fake-op.log (HOME is the broker's ophome;
+# the runner passes no other environment), and answers:
+#   vault list         the fixture's project or sensitive vault
+#   item create        a fixed item ID, after reading the template on stdin
+#   item edit          {} after reading the template on stdin
+#   item delete        nothing
+#   item get, read     the fixture's example item and value
+mkdir -p "$HOME"
+log="$HOME/fake-op.log"
+{
+	printf 'ARGV'
+	for a in "$@"; do printf ' [%s]' "$a"; done
+	printf '\n'
+} >>"$log"
+stdin=""
+case "$1:$2" in
+item:create | item:edit)
+	stdin=$(cat)
+	printf 'STDIN %s\n' "$stdin" >>"$log"
+	;;
+esac
+case "$1:$2:$OP_SERVICE_ACCOUNT_TOKEN" in
+vault:*:project-token) printf '[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Example project"}]' ;;
+vault:*:sensitive-token) printf '[{"id":"cccccccccccccccccccccccccc","name":"Example sensitive"}]' ;;
+item:create:project-token) printf '{"id":"ssssssssssssssssssssssssss","title":"stored","fields":[{"id":"credential","value":"not-parsed"}]}' ;;
+item:edit:project-token) printf '{}' ;;
+item:delete:project-token) ;;
+item:get:*) printf '{"id":"%s","vault":{"id":"%s"},"title":"Example item","fields":[{"id":"password","label":"Password","value":"example-value"}]}' "$3" "${4#--vault=}" ;;
+read:*) printf 'example-value' ;;
+*) echo "fake-op: unexpected call $1 $2" >&2; exit 1 ;;
+esac

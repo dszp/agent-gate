@@ -21,8 +21,16 @@ type Cloudflare struct {
 	// ChangeDefault and ChangeMax bound a per-change token's lifetime. Both
 	// are whole hours, at least one.
 	ChangeDefault, ChangeMax time.Duration
+	// StoredTags are the 1Password tags on a stored-mode token's item.
+	// StoredDefault and StoredMax bound a stored token's lifetime: whole
+	// days, at most StoredLimit.
+	StoredTags               []string
+	StoredDefault, StoredMax time.Duration
 	Minters                  map[string]CFMinter
 }
+
+// StoredLimit is the longest stored-mode lifetime stored_max may allow.
+const StoredLimit = 365 * 24 * time.Hour
 
 // CFMinter is one configured minting token holder. The token itself lives in
 // the seal, never in config.
@@ -41,6 +49,9 @@ type rawCloudflare struct {
 	Deny          []string               `toml:"deny"`
 	ChangeDefault string                 `toml:"change_default"`
 	ChangeMax     string                 `toml:"change_max"`
+	StoredTags    []string               `toml:"stored_tags"` // nil when absent
+	StoredDefault string                 `toml:"stored_default"`
+	StoredMax     string                 `toml:"stored_max"`
 	Minter        map[string]rawCFMinter `toml:"minter"`
 }
 
@@ -84,6 +95,28 @@ func loadCloudflare(r *rawCloudflare) (*Cloudflare, error) {
 	}
 	if c.ChangeDefault > c.ChangeMax {
 		return nil, fmt.Errorf("cloudflare: change_default %v exceeds change_max %v", c.ChangeDefault, c.ChangeMax)
+	}
+	if c.StoredDefault, err = cfDays("stored_default", r.StoredDefault, 90*day); err != nil {
+		return nil, err
+	}
+	if c.StoredMax, err = cfDays("stored_max", r.StoredMax, StoredLimit); err != nil {
+		return nil, err
+	}
+	if c.StoredMax > StoredLimit {
+		return nil, fmt.Errorf("cloudflare: stored_max must be at most 365d")
+	}
+	if c.StoredDefault > c.StoredMax {
+		return nil, fmt.Errorf("cloudflare: stored_default %dd exceeds stored_max %dd", c.StoredDefault/day, c.StoredMax/day)
+	}
+	c.StoredTags = []string{"opgate", "cloudflare"}
+	if r.StoredTags != nil {
+		c.StoredTags = []string{}
+		for _, tag := range r.StoredTags {
+			if strings.TrimSpace(tag) == "" || strings.IndexFunc(tag, unicode.IsControl) >= 0 || utf8.RuneCountInString(tag) > cfLabelMax {
+				return nil, fmt.Errorf("cloudflare: stored_tags entries must be non-empty tags of at most %d characters", cfLabelMax)
+			}
+			c.StoredTags = append(c.StoredTags, tag)
+		}
 	}
 	names := make([]string, 0, len(r.Minter))
 	for n := range r.Minter {
@@ -182,6 +215,20 @@ func cfHours(key, s string, def time.Duration) (time.Duration, error) {
 	}
 	if d < time.Hour || d%time.Hour != 0 {
 		return 0, fmt.Errorf("cloudflare: %s must be whole hours, at least 1h", key)
+	}
+	return d, nil
+}
+
+const day = 24 * time.Hour
+
+// cfDays parses a stored-mode lifetime bound: whole days, at least one.
+func cfDays(key, s string, def time.Duration) (time.Duration, error) {
+	d, err := durOr(key, s, def)
+	if err != nil {
+		return 0, fmt.Errorf("cloudflare: %w", err)
+	}
+	if d < day || d%day != 0 {
+		return 0, fmt.Errorf("cloudflare: %s must be whole days, at least 1d", key)
 	}
 	return d, nil
 }

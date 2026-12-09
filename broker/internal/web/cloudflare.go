@@ -18,8 +18,27 @@ import (
 )
 
 // cfModes are the modes the owner can pick for a project scope. Stored mode
-// arrives later; until then a selection naming it is refused.
-var cfModes = []string{"daily"}
+// is offered only when some vault can take a stored token.
+var cfModes = []string{"daily", "stored"}
+
+// storedDayChips are the stored-mode lifetimes the page offers, in days, up
+// to the configured stored_max.
+var storedDayChips = []int{30, 90, 180, 365}
+
+const day = 24 * time.Hour
+
+// VaultOption is a vault a stored-mode token can be written to.
+type VaultOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// dayChip is one lifetime a stored-mode token can be approved for.
+type dayChip struct {
+	Label   string `json:"label"`
+	Days    int    `json:"days"`
+	Default bool   `json:"default,omitempty"`
+}
 
 // cfLine is one permission group of a scope as the owner sees it: the
 // group's real name, every resource it applies to, and its broad marks.
@@ -34,13 +53,20 @@ type cfLine struct {
 // confirmation: the minter, the account and one line per group. Lifetime is
 // a per-change token's: the one asked for on a pending row, the one chosen
 // in the confirmation.
+//
+// A stored-mode scope also names its vault (the label) and, once written,
+// Item, the ref a project lists in secrets. ProjectVaults, on a pending scope
+// row, are the vaults the owner can pick for stored mode.
 type CFView struct {
-	Minter      string   `json:"minter"`
-	MinterLabel string   `json:"minterLabel,omitempty"`
-	Account     string   `json:"account,omitempty"`
-	Mode        string   `json:"mode,omitempty"`
-	Lifetime    string   `json:"lifetime,omitempty"`
-	Lines       []cfLine `json:"lines"`
+	Minter        string        `json:"minter"`
+	MinterLabel   string        `json:"minterLabel,omitempty"`
+	Account       string        `json:"account,omitempty"`
+	Mode          string        `json:"mode,omitempty"`
+	Lifetime      string        `json:"lifetime,omitempty"`
+	Vault         string        `json:"vault,omitempty"`
+	Item          string        `json:"item,omitempty"`
+	ProjectVaults []VaultOption `json:"projectVaults,omitempty"`
+	Lines         []cfLine      `json:"lines"`
 }
 
 // cfPendingView is a pending Cloudflare row: its scope, the digest the page
@@ -48,12 +74,15 @@ type CFView struct {
 // approved in one of Modes; a per-change request (Change) for one of Hours,
 // whole hours up to the lifetime asked. Problem says why it cannot be
 // approved as shown.
+//
+// Days are the stored-mode lifetimes on offer, when stored is one of Modes.
 type cfPendingView struct {
 	CFView
 	Digest  string     `json:"digest"`
 	Modes   []string   `json:"modes,omitempty"`
 	Change  bool       `json:"change,omitempty"`
 	Hours   []hourChip `json:"hours,omitempty"`
+	Days    []dayChip  `json:"days,omitempty"`
 	Problem string     `json:"problem,omitempty"`
 }
 
@@ -65,12 +94,77 @@ type hourChip struct {
 }
 
 // cfSel is the owner's choice for one Cloudflare row: a mode for a project
-// scope, hours for a per-change request. Digest is the one the page showed;
-// a row whose digest differs is refused.
+// scope (with a vault and days for stored mode), hours for a per-change
+// request. Digest is the one the page showed; a row whose digest differs is
+// refused.
 type cfSel struct {
 	Mode   string `json:"mode"`
 	Digest string `json:"digest"`
 	Hours  int    `json:"hours"`
+	Vault  string `json:"vault"`
+	Days   int    `json:"days"`
+}
+
+// projectVaults are the vaults a stored token can be written to: those
+// store.ProjectRoute admits, whose account's sensitive vaults are known.
+// The broker checks the chosen one again at approval.
+func (s *server) projectVaults() []VaultOption {
+	names := s.d.Store.Names()
+	out := []VaultOption{}
+	for id := range names.Routes {
+		r, ok := store.ProjectRoute(names.Routes, names.SensitiveVaults, id)
+		if !ok || slices.Contains(names.SensitiveUnknown, r.Account) {
+			continue
+		}
+		label := names.AccountVaults[r.Account][id]
+		if label == "" {
+			label = names.Vaults[id]
+		}
+		if label == "" {
+			label = id
+		}
+		out = append(out, VaultOption{ID: id, Label: visible(label)})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Label != out[j].Label {
+			return out[i].Label < out[j].Label
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// vaultLabel names a vault for the confirmation and the approved scope.
+func (s *server) vaultLabel(id string) string {
+	for _, v := range s.projectVaults() {
+		if v.ID == id {
+			return v.Label
+		}
+	}
+	return visible(id)
+}
+
+// dayChips are the stored lifetimes on offer: the standard chips up to
+// stored_max, and stored_max itself; the configured default is marked.
+func dayChips(cf *config.Cloudflare) []dayChip {
+	maxDays, defDays := int(cf.StoredMax/day), int(cf.StoredDefault/day)
+	days := []int{}
+	for _, d := range storedDayChips {
+		if d <= maxDays {
+			days = append(days, d)
+		}
+	}
+	for _, d := range []int{defDays, maxDays} {
+		if !slices.Contains(days, d) {
+			days = append(days, d)
+		}
+	}
+	slices.Sort(days)
+	out := make([]dayChip, 0, len(days))
+	for _, d := range days {
+		out = append(out, dayChip{Label: fmt.Sprintf("%dd", d), Days: d, Default: d == defDays})
+	}
+	return out
 }
 
 var errCFNotVerified = errors.New("the Cloudflare minter has not been verified, so its permission groups can't be shown by name")
@@ -133,9 +227,12 @@ func (s *server) cfView(minter string, sc cfscope.Scope, mode string) (*CFView, 
 
 // cfPending is the view of a pending Cloudflare row.
 func (s *server) cfPending(p store.Pending) *cfPendingView {
-	pv := &cfPendingView{Digest: p.Digest, Modes: cfModes}
+	pv := &cfPendingView{Digest: p.Digest, Modes: cfModes[:1]}
+	var vaults []VaultOption
 	if p.Kind == store.KindCFChange {
 		pv.Modes, pv.Change, pv.Hours = nil, true, hourChips(p.CFLifetime)
+	} else if vaults = s.projectVaults(); len(vaults) > 0 && s.d.Items.Cloudflare != nil {
+		pv.Modes, pv.Days = cfModes, dayChips(s.d.Items.Cloudflare)
 	}
 	sc, err := cfScopeOf(p)
 	if err != nil {
@@ -144,6 +241,7 @@ func (s *server) cfPending(p store.Pending) *cfPendingView {
 	}
 	v, err := s.cfView(p.CFMinter, sc, "")
 	pv.CFView = *v
+	pv.ProjectVaults = vaults
 	if pv.Change {
 		pv.Lifetime = fmtDur(p.CFLifetime)
 	}
@@ -204,8 +302,23 @@ func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra
 		if choice.Hours != 0 {
 			return bad("a Cloudflare scope request takes a mode, not hours")
 		}
-		if choice.Mode != "daily" {
-			return bad("choose daily mode for the Cloudflare request")
+		var lifetime time.Duration
+		switch choice.Mode {
+		case "daily":
+			if choice.Vault != "" || choice.Days != 0 {
+				return bad("daily mode takes no vault and no lifetime")
+			}
+		case "stored":
+			cf := s.d.Items.Cloudflare
+			if cf == nil || !slices.ContainsFunc(s.projectVaults(), func(v VaultOption) bool { return v.ID == choice.Vault }) {
+				return bad("choose a project vault for the stored token")
+			}
+			if maxDays := int(cf.StoredMax / day); choice.Days < 1 || choice.Days > maxDays {
+				return bad("approve the stored token for 1 to %d days", maxDays)
+			}
+			lifetime = time.Duration(choice.Days) * day
+		default:
+			return bad("choose daily or stored mode for the Cloudflare request")
 		}
 		sc, err := cfScopeOf(pe)
 		if err != nil {
@@ -215,7 +328,11 @@ func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra
 		if err != nil {
 			return bad("cannot approve the Cloudflare request: %s", err.Error())
 		}
-		p.CF = append(p.CF, approve.CFDecision{ID: id, Kind: "scope", Project: pe.Project, Minter: pe.CFMinter, Digest: pe.Digest, Mode: choice.Mode})
+		if choice.Mode == "stored" {
+			v.Vault, v.Lifetime = s.vaultLabel(choice.Vault), fmt.Sprintf("%dd", choice.Days)
+		}
+		p.CF = append(p.CF, approve.CFDecision{ID: id, Kind: "scope", Project: pe.Project, Minter: pe.CFMinter, Digest: pe.Digest,
+			Mode: choice.Mode, Vault: choice.Vault, Lifetime: lifetime})
 		p.Pending = append(p.Pending, id)
 		x.cf[id] = v
 	}
@@ -307,10 +424,17 @@ type cfMinterView struct {
 
 // cfScopeView is an approved scope as the pending row showed it. Project is
 // the exact key a revoke names; the page sends it back and never renders it.
+//
+// A stored-mode scope also carries its token's end time, the last failure
+// to write it, and FilterMismatch when the minter's IP filter no longer
+// matches the one the token was minted with.
 type cfScopeView struct {
-	Project string `json:"project"`
-	Title   string `json:"title"`
-	Origin  string `json:"origin,omitempty"`
+	Project        string `json:"project"`
+	Title          string `json:"title"`
+	Origin         string `json:"origin,omitempty"`
+	Expires        string `json:"expires,omitempty"`
+	StoredError    string `json:"storedError,omitempty"`
+	FilterMismatch bool   `json:"filterMismatch,omitempty"`
 	CFView
 }
 
@@ -344,7 +468,8 @@ func (s *server) cfState() *CFStateView {
 		out.Minters = append(out.Minters, cfMinterView{Name: visible(name), Label: visible(m.Label), Kind: m.Kind, Status: visible(status),
 			Expires: stamp(st.Expires), LastError: visible(st.LastError)})
 	}
-	scopes := slices.Clone(s.d.Store.CF().Scopes)
+	cfState := s.d.Store.CF()
+	scopes := slices.Clone(cfState.Scopes)
 	sort.Slice(scopes, func(i, j int) bool { return scopes[i].Project < scopes[j].Project })
 	for _, a := range scopes {
 		v := &CFView{Minter: visible(a.Minter), MinterLabel: label(a.Minter), Mode: a.Mode, Account: a.AccountID, Lines: []cfLine{}}
@@ -357,7 +482,20 @@ func (s *server) cfState() *CFStateView {
 		if p := remotePath(a.Project); p != "" {
 			title = p
 		}
-		out.Scopes = append(out.Scopes, cfScopeView{Project: a.Project, Title: visible(title), Origin: a.Origin, CFView: *v})
+		sv := cfScopeView{Project: a.Project, Title: visible(title), Origin: a.Origin, CFView: *v}
+		if a.Mode == "stored" {
+			sv.Vault, sv.Lifetime, sv.StoredError = s.vaultLabel(a.Vault), fmt.Sprintf("%dd", a.Lifetime/day), visible(a.StoredError)
+			if a.StoredItem != "" {
+				sv.Item = cfmint.StoredRef(a.Vault, a.StoredItem)
+			}
+			for _, t := range cfState.Tokens {
+				if t.Mode == "stored" && t.Project == a.Project && !t.Deleting {
+					sv.Expires = stamp(t.Expires)
+					sv.FilterMismatch = !cfmint.StoredFilterMatches(cfg.Minters[t.Minter], t)
+				}
+			}
+		}
+		out.Scopes = append(out.Scopes, sv)
 	}
 	return out
 }

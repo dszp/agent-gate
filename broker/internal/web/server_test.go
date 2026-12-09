@@ -1739,12 +1739,15 @@ const cfAccount = "0123456789abcdef0123456789abcdef"
 
 // cfEnv is a page with minter "main" configured and its permission groups
 // cached, as a verification leaves them.
-func cfEnv(t *testing.T) *env {
+func cfEnv(t *testing.T, mods ...func(*config.Cloudflare)) *env {
 	t.Helper()
 	e := newEnvWith(t, func(d *Deps) {
 		d.Items.Cloudflare = &config.Cloudflare{HostLabel: "host-a", Minters: map[string]config.CFMinter{
 			"main": {Name: "main", Kind: "account", Label: "Cloudflare: main", AccountID: cfAccount},
 		}}
+		for _, mod := range mods {
+			mod(d.Items.Cloudflare)
+		}
 	})
 	acct, zone := []string{"com.cloudflare.api.account"}, []string{"com.cloudflare.api.account.zone"}
 	groups := []store.CFGroup{

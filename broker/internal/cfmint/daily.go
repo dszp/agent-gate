@@ -54,6 +54,9 @@ func TokenReason(recordID string) string { return "token " + recordID }
 // record is written before Daily returns, and the minter is held in memory
 // for as long as the record lives.
 func (m *Manager) Daily(ctx context.Context, a store.CFScopeApproval) (Served, error) {
+	if a.Mode == "stored" {
+		return Served{}, errStoredDaily
+	}
 	if m.d.Arm().Until.IsZero() {
 		return Served{}, errArmOff
 	}

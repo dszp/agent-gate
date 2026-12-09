@@ -49,11 +49,13 @@ type rig struct {
 	// egressHook runs in each probe, outside r.mu, given the call number; a
 	// non-empty result replaces the address that probe reports.
 	egressHook func(n int) string
+	// vault is the fake 1Password the stored-mode writer reaches.
+	vault *fakeVault
 }
 
 func newRig(t *testing.T, groups ...string) *rig {
 	t.Helper()
-	r := &rig{t: t, fake: cffake.New(t), sealed: map[string][]byte{}, now: time.Now}
+	r := &rig{t: t, fake: cffake.New(t), sealed: map[string][]byte{}, now: time.Now, vault: &fakeVault{items: map[string]cfmint.StoredItem{}}}
 	r.dir = filepath.Join(t.TempDir(), "state")
 	st, err := store.Open(r.dir)
 	if err != nil {
@@ -93,8 +95,9 @@ func (r *rig) build() {
 			}
 			return r.arm
 		},
-		Log: func(e audit.Event) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() },
-		Now: func() time.Time { return r.now() },
+		Log:   func(e audit.Event) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() },
+		Now:   func() time.Time { return r.now() },
+		Vault: r.vault.writer,
 		Egress: func(context.Context) (netip.Addr, error) {
 			r.mu.Lock()
 			r.egressCalls++

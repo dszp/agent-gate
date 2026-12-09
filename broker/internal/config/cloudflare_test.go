@@ -38,6 +38,9 @@ label = "  Cloudflare: user  "
 		Deny:          []string{"Zone Settings Write", "DNS Write"},
 		ChangeDefault: 2 * time.Hour,
 		ChangeMax:     12 * time.Hour,
+		StoredTags:    []string{"opgate", "cloudflare"},
+		StoredDefault: 90 * 24 * time.Hour,
+		StoredMax:     365 * 24 * time.Hour,
 		Minters: map[string]CFMinter{
 			"main":     {Name: "main", Kind: "account", Label: "Cloudflare: main account", AccountID: "acct-main"},
 			"personal": {Name: "personal", Kind: "user", Label: "Cloudflare: user"},
@@ -172,5 +175,44 @@ func TestMintedIPParse(t *testing.T) {
 				t.Fatalf("MintedIP %v egress %v, want %v %v", m.MintedIP, m.MintedEgress, c.cidrs, c.egress)
 			}
 		})
+	}
+}
+
+func TestStoredConfigDefaults(t *testing.T) {
+	items, err := loadCF(t, "[cloudflare]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := items.Cloudflare
+	if !slices.Equal(c.StoredTags, []string{"opgate", "cloudflare"}) || c.StoredDefault != 90*24*time.Hour || c.StoredMax != 365*24*time.Hour {
+		t.Fatalf("stored defaults: tags %v, default %v, max %v", c.StoredTags, c.StoredDefault, c.StoredMax)
+	}
+	items, err = loadCF(t, "[cloudflare]\nstored_tags = [\"deploy\"]\nstored_default = \"30d\"\nstored_max = \"180d\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = items.Cloudflare
+	if !slices.Equal(c.StoredTags, []string{"deploy"}) || c.StoredDefault != 30*24*time.Hour || c.StoredMax != 180*24*time.Hour {
+		t.Fatalf("stored explicit: tags %v, default %v, max %v", c.StoredTags, c.StoredDefault, c.StoredMax)
+	}
+	// An empty list is no tags, not the default.
+	items, err = loadCF(t, "[cloudflare]\nstored_tags = []\n")
+	if err != nil || items.Cloudflare.StoredTags == nil || len(items.Cloudflare.StoredTags) != 0 {
+		t.Fatalf("empty stored_tags: %+v %v", items, err)
+	}
+}
+
+func TestStoredMaxRefused(t *testing.T) {
+	for _, body := range []string{
+		"stored_max = \"366d\"",
+		"stored_max = \"12h\"",
+		"stored_default = \"36h\"",
+		"stored_default = \"200d\"\nstored_max = \"100d\"",
+		"stored_tags = [\"\"]",
+		"stored_tags = [\"a\\nb\"]",
+	} {
+		if _, err := loadCF(t, "[cloudflare]\n"+body+"\n"); err == nil || !strings.Contains(err.Error(), "stored_") {
+			t.Errorf("%q: err = %v", body, err)
+		}
 	}
 }

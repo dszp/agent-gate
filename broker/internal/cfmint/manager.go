@@ -47,6 +47,11 @@ type Deps struct {
 	// It is a network call, made outside every lock. Nil means the address
 	// cannot be learned, and egress-filtered mints fail.
 	Egress func(ctx context.Context) (netip.Addr, error)
+	// Vault returns the writer for stored-mode items, bound to one vault's
+	// project service-account token. The caller of Stored owns that token
+	// and Stored zeroes it; the writer must not keep it past the call. Nil
+	// means stored mode cannot write.
+	Vault func(saToken []byte) StoredWriter
 }
 
 // Manager owns the minters' in-memory state.

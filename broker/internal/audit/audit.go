@@ -67,6 +67,9 @@ type CF struct {
 	Change  string    `json:"change,omitempty"`
 	Mode    string    `json:"mode,omitempty"`
 	Expires time.Time `json:"expires,omitzero"` // RFC 3339
+	// Vault and Item name a stored-mode token's 1Password vault and item.
+	Vault string `json:"vault,omitempty"`
+	Item  string `json:"item,omitempty"`
 }
 
 // MarshalJSON writes Expires in UTC, whatever zone the caller's time carries.

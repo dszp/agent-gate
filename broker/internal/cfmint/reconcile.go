@@ -116,10 +116,13 @@ func (m *Manager) doomed(arm ArmState, now time.Time, sweep bool) []store.CFToke
 	return out
 }
 
-// stale reports whether a pass deletes t. Stored-mode records are not a
-// pass's business.
+// stale reports whether a pass deletes t. A stored-mode record is deleted
+// only once something marked it Deleting (it was replaced, or its write
+// failed); epochs, expiry and locks are not a pass's business for it.
 func stale(t store.CFToken, arm ArmState, now time.Time, sweep bool) bool {
 	switch t.Mode {
+	case "stored":
+		return t.Deleting
 	case "daily":
 		if arm.Until.IsZero() || t.ArmEpoch != arm.Epoch || t.AllEpoch != arm.AllEpoch {
 			return true
@@ -444,6 +447,10 @@ func (m *Manager) Lock(ctx context.Context, recordID string) error {
 			return &Error{"not_found", "no Cloudflare token " + recordID}
 		}
 		target = toks[i]
+		if target.Mode == "stored" {
+			// A stored token lives in 1Password; Lock never reaches it.
+			return &Error{"not_found", "no Cloudflare token " + recordID}
+		}
 	}
 	// Mints check this inside their record write, so one in flight either
 	// lands before the write below (and is marked there) or is discarded.
@@ -621,9 +628,9 @@ func jsonQuote(s string) string {
 	return string(b)
 }
 
-// AwaitingCleanup counts the daily and change records a pass would delete
-// but has not: their minter is not in memory, or Cloudflare refused the
-// delete. The page shows it as "N Cloudflare tokens awaiting cleanup".
+// AwaitingCleanup counts the records a pass would delete but has not (daily
+// and change records, and stored records marked Deleting): their minter is
+// not in memory, or Cloudflare refused the delete. The page shows it as "N Cloudflare tokens awaiting cleanup".
 func (m *Manager) AwaitingCleanup() int {
 	arm, now := m.d.Arm(), m.d.Now()
 	n := 0
@@ -654,9 +661,10 @@ func (m *Manager) Snapshot() Snapshot {
 	out := Snapshot{Minters: cf.Minters}
 	for _, t := range cf.Tokens {
 		switch {
-		case t.Mode != "daily" && t.Mode != "change":
 		case stale(t, arm, now, true):
 			out.AwaitingCleanup++
+		case t.Mode != "daily" && t.Mode != "change":
+			// A live stored token is shown with its approved scope.
 		case t.GraceUntil.IsZero():
 			out.Tokens = append(out.Tokens, t)
 		}
