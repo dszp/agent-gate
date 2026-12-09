@@ -1,6 +1,6 @@
 # opgate: minted Cloudflare API tokens
 
-Status: design, not yet built. Date: 2026-12-08. Replaces the "Cloudflare
+Status: built; the decisions made during the build are recorded at the end. Date: 2026-12-08. Replaces the "Cloudflare
 tokens" bullet under Phase 2 of `2026-11-29-opgate-broker-design.md`.
 
 ## Why
@@ -381,3 +381,103 @@ as written), `not_approved` (no approved scope yet), `mint_failed`
 - How per-change tokens bind to the requesting project on remote machines,
   following the remote-clients design.
 - Page layout within the sections listed above.
+
+## Decisions made during the build
+
+Where the build departed from the sections above, or settled what they
+left open, the code does the following. Where this section and an earlier
+one disagree, this section holds.
+
+**Manifest and scope schema.** A scope names its permission groups per
+resource: `workers: {<name>: [<groups>]}`, `zones: {<zone>: [<groups>]}`,
+`account: [<groups>]` and `all_zones: [<groups>]`, with an optional
+`account_id`; a per-change scope for a user minter can instead name
+`{minter, accounts: [...]}`. There is no flat `workers` list beside a
+`permissions` list.
+
+**Enrolment command.** A minter is enrolled with
+`opgate-admin enroll-cf-minter <name>`, not `opgate enroll-cf-minter`: it is
+an admin request like the other enrolments.
+
+**A per-change token whose IP or filter changes is deleted, not re-minted.**
+When this host's egress address moves, or the minter's `minted_ip` changes
+in a reload, the per-change token is deleted and the next request answers
+`mint_failed` asking for a new change. A change is minted once; a second
+token for it would be a mint the owner never approved.
+
+**Revoke removes the approval at once.** There is no `revoking` flag on a
+kept approval. The approval goes in the commit; its tokens are marked for
+deletion and retried by the worker; a stored token's 1Password item is
+tracked in a list of items left and retried, token first, while the seal is
+open. The page says "1Password item <ref> is not deleted yet" until it is.
+
+**A lock holds until the next arm.** After `lock cf` while armed, daily
+and per-change minting resumes only at the next daily arm, not on the next
+call. A page Lock of one project's daily token likewise stops that
+project's daily mints until the next arm epoch. A locked per-change token
+is never minted again.
+
+**Stored item fields.** The item is an API Credential titled
+`Cloudflare token: <project>`, its token in `credential` and its notes in
+`notesPlain`. `opgate cf token` and `opgate cf run` answer `unsupported`
+for a stored-mode project: its token is listed as a ref in `secrets`.
+
+**A manifest may hold only a `cloudflare` entry.** A project that needs no
+1Password secrets has no `secrets` list.
+
+**A changed manifest entry is a new request.** When the entry no longer
+matches the approved scope, the request answers `scope_changed` and queues
+a row. The old approval stays valid for the old manifest content;
+restoring the entry restores it.
+
+**`cf request` needs a project.** It is refused without a manifest in the
+working directory, which binds the change to that project. `--minter`
+wins over a `minter` in the scope; a scope that names a different minter
+than `--minter` is `bad_request`.
+
+**An approved change holds its minter until it ends.** A per-change
+request holds the minter in memory from approval until it ends or is
+locked, whether or not a token was minted, so a failed mint can be retried
+with the seal closed. The page lists such a change with its mint error and
+a Lock that ends it by its ID.
+
+**Expiry updates are detected per minter.** Whether Cloudflare accepts a
+new expiry in place is found at runtime: opgate updates the token, reads it
+back, and records the result for the minter as its expiry-update mode.
+When the expiry did not move, the token is replaced instead.
+
+**Stored mode needs a vault one project token reaches.** The vault must be
+reached by exactly one account's project service-account token and by no
+shared or sensitive token. A vault more than one token reaches could be
+read by more than the project.
+
+**Unknown groups wait for verification.** A request that names a
+permission group by ID, or by a name opgate doesn't know, is refused
+`scope_unsupported` until the minter has been verified and its group list
+can check it.
+
+**Status is per origin.** `opgate status` shows only the tokens minted for
+the caller's own origin: a remote machine sees its own, never this host's
+or another remote's.
+
+**A stored refresh needs the seal as well as the arm.** The refresh writes
+1Password through the vault's project service-account token, which needs
+the seal open. The replacement lives a full lifetime from the refresh, not
+from the approval.
+
+**The deny list and the minter's status are checked at every mint.** A
+mint is refused before it reaches Cloudflare when the minter's last
+verification is not active, or when a permission group in the approved
+policies is on the deny list as configured now. A deny entry added by a
+reload stops tokens approved before it.
+
+**A minter in use can't be removed or moved.** A reload that removes a
+minter, or changes its kind or account, is refused while an approval, a
+change, a token record or a stored item still to delete names it. Its
+tokens are deleted through that minter as configured. Revoke or lock first.
+
+**A shorter stored lifetime replaces the token.** A stored re-approval
+with a shorter lifetime ends the old token at once, as a new scope would;
+the item stays and the new mint writes it. A stored mint that failed or
+stopped, at approval or after a restart, is retried by the next armed pass
+with the seal open.
