@@ -27,6 +27,10 @@ type CFToken struct {
 	Expires, GraceUntil                             time.Time
 	ArmEpoch, AllEpoch                              uint64
 	Deleting                                        bool
+	// IP is the public address this host had when the token was minted with
+	// minted_ip = "egress": the token is filtered to it. "" for a token with
+	// no egress filter (none, configured CIDRs, or a remote caller's).
+	IP string
 }
 
 // CFChange is an approved per-change token request, kept until its Until

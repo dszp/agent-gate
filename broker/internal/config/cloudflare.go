@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strings"
@@ -27,8 +28,10 @@ type Cloudflare struct {
 // the seal, never in config.
 type CFMinter struct {
 	Name, Kind, Label, AccountID string
-	// MintedIP and MintedEgress are filled in by the minted_ip parser; until
-	// then any minted_ip value is refused.
+	// MintedIP is the CIDR list minted tokens are filtered to, masked and in
+	// order, at most MaxMintedIP long. MintedEgress filters local callers'
+	// tokens to this host's public address instead. At most one is set;
+	// neither means no filter.
 	MintedIP     []string
 	MintedEgress bool
 }
@@ -114,8 +117,8 @@ func loadCloudflare(r *rawCloudflare) (*Cloudflare, error) {
 		if m.Label == "" || utf8.RuneCountInString(m.Label) > cfLabelMax {
 			return nil, fmt.Errorf("cloudflare minter %q: label is required and at most %d characters", name, cfLabelMax)
 		}
-		if rm.MintedIP != nil {
-			return nil, fmt.Errorf("cloudflare minter %q: minted_ip is not supported yet", name)
+		if m.MintedIP, m.MintedEgress, err = parseMintedIP(name, rm.MintedIP); err != nil {
+			return nil, err
 		}
 		c.Minters[name] = m
 	}
@@ -126,6 +129,49 @@ func loadCloudflare(r *rawCloudflare) (*Cloudflare, error) {
 		return nil, fmt.Errorf("cloudflare: host_label must be 1 to 32 characters of a-z, 0-9 and -")
 	}
 	return c, nil
+}
+
+// MaxMintedIP bounds a minted_ip list.
+const MaxMintedIP = 16
+
+// parseMintedIP reads a minter's minted_ip: absent or "none" for no filter,
+// "egress", or a list of CIDRs. Each CIDR is masked to its network.
+func parseMintedIP(minter string, v any) (cidrs []string, egress bool, err error) {
+	bad := func(format string, a ...any) ([]string, bool, error) {
+		return nil, false, fmt.Errorf("cloudflare minter %q: minted_ip "+format, append([]any{minter}, a...)...)
+	}
+	switch x := v.(type) {
+	case nil:
+		return nil, false, nil
+	case string:
+		switch x {
+		case "none":
+			return nil, false, nil
+		case "egress":
+			return nil, true, nil
+		}
+		return bad("%q must be \"none\", \"egress\" or a list of CIDRs", x)
+	case []any:
+		if len(x) == 0 {
+			return bad("is an empty list; use \"none\" for no filter")
+		}
+		if len(x) > MaxMintedIP {
+			return bad("has %d entries, at most %d are allowed", len(x), MaxMintedIP)
+		}
+		for i, e := range x {
+			str, ok := e.(string)
+			if !ok {
+				return bad("entry %d is not a string", i+1)
+			}
+			p, perr := netip.ParsePrefix(str)
+			if perr != nil {
+				return bad("entry %d, %q, is not a CIDR such as 192.0.2.0/24", i+1, str)
+			}
+			cidrs = append(cidrs, p.Masked().String())
+		}
+		return cidrs, false, nil
+	}
+	return bad("must be \"none\", \"egress\" or a list of CIDRs")
 }
 
 // cfHours parses a per-change lifetime bound: whole hours, at least one.

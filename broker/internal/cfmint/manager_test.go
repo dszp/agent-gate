@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,10 @@ type rig struct {
 	// onArm runs inside each Arm call, with r.mu held, given the call count.
 	onArm    func(call int)
 	armCalls int
+	// egress is what the injected probe reports: egressIP, or egressErr.
+	egressIP    string
+	egressErr   error
+	egressCalls int
 }
 
 func newRig(t *testing.T, groups ...string) *rig {
@@ -87,6 +92,15 @@ func (r *rig) build() {
 		},
 		Log: func(e audit.Event) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() },
 		Now: func() time.Time { return r.now() },
+		Egress: func(context.Context) (netip.Addr, error) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.egressCalls++
+			if r.egressErr != nil {
+				return netip.Addr{}, r.egressErr
+			}
+			return netip.ParseAddr(r.egressIP)
+		},
 	})
 }
 

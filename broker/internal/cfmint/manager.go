@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -42,6 +43,10 @@ type Deps struct {
 	// ClientIP names this host's public address for the IP-refusal text. It
 	// may be nil or return "" when the address is not known.
 	ClientIP func() string
+	// Egress learns this host's public address, for minted_ip = "egress".
+	// It is a network call, made outside every lock. Nil means the address
+	// cannot be learned, and egress-filtered mints fail.
+	Egress func(ctx context.Context) (netip.Addr, error)
 }
 
 // Manager owns the minters' in-memory state.
@@ -60,6 +65,12 @@ type Manager struct {
 	// cleaned names the minters whose previous-boot leftovers have been
 	// listed and deleted; cleanup runs once per minter per boot.
 	cleaned map[string]bool
+	// egIP, egAt and egOK are the last public address learned and when; egMu
+	// guards only them, never a probe.
+	egMu sync.Mutex
+	egIP netip.Addr
+	egAt time.Time
+	egOK bool
 	// lastSweep is when the hourly part of a pass last ran.
 	lastSweep time.Time
 	// delRetry and extRetry hold, by record ID, when a failed delete or

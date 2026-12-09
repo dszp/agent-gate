@@ -67,8 +67,10 @@ func (m *Manager) MintChange(ctx context.Context, changeID string) error {
 	case <-ctx.Done():
 		return &Error{"unavailable", "connection closed"}
 	}
-	defer func() { <-turn }()
-	_, err := m.changeHeld(ctx, changeID)
+	var retired []store.CFToken
+	_, err := m.changeHeld(ctx, changeID, &retired)
+	<-turn
+	m.retire(ctx, retired, "this host's public IP changed")
 	return err
 }
 
@@ -86,7 +88,9 @@ func (m *Manager) Change(ctx context.Context, changeID, project string) (Served,
 	if err := m.changeEnded(c, arm); err != nil {
 		return Served{}, err
 	}
-	if s, ok := m.liveChange(c, arm); ok {
+	// A token with an egress filter is checked against this host's address
+	// under the turn, below; any other is served from memory at once.
+	if s, t, ok := m.liveChange(c, arm); ok && t.IP == "" {
 		return s, nil
 	}
 	turn := m.projectTurn(ChangeReason(changeID))
@@ -95,15 +99,18 @@ func (m *Manager) Change(ctx context.Context, changeID, project string) (Served,
 	case <-ctx.Done():
 		return Served{}, &Error{"unavailable", "connection closed"}
 	}
-	defer func() { <-turn }()
 	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MintTimeout)
 	defer cancel()
-	return m.changeHeld(mctx, changeID)
+	var retired []store.CFToken
+	s, err := m.changeHeld(mctx, changeID, &retired)
+	<-turn
+	m.retire(mctx, retired, "this host's public IP changed")
+	return s, err
 }
 
 // liveChange finds c's token, if it may still be served and its value is in
 // memory.
-func (m *Manager) liveChange(c store.CFChange, arm ArmState) (Served, bool) {
+func (m *Manager) liveChange(c store.CFChange, arm ArmState) (Served, store.CFToken, bool) {
 	now := m.d.Now()
 	for _, t := range m.d.Store.CF().Tokens {
 		if t.Mode != "change" || t.Change != c.ID || t.Deleting || t.AllEpoch != arm.AllEpoch || !now.Before(t.Expires) {
@@ -113,10 +120,10 @@ func (m *Manager) liveChange(c store.CFChange, arm ArmState) (Served, bool) {
 		v, ok := m.values[t.ID]
 		m.mu.Unlock()
 		if ok {
-			return Served{Token: v, AccountID: c.AccountID, RecordID: t.ID, Expires: t.Expires}, true
+			return Served{Token: v, AccountID: c.AccountID, RecordID: t.ID, Expires: t.Expires}, t, true
 		}
 	}
-	return Served{}, false
+	return Served{}, store.CFToken{}, false
 }
 
 // ChangeCurrent reports whether a change token may still be handed out:
@@ -131,15 +138,18 @@ func (m *Manager) ChangeCurrent(recordID string) bool {
 		return false
 	}
 	t := st.Tokens[i]
-	if t.Mode != "change" || t.Deleting || t.AllEpoch != arm.AllEpoch || !now.Before(t.Expires) {
+	if t.Mode != "change" || t.Deleting || t.AllEpoch != arm.AllEpoch || !now.Before(t.Expires) || m.ipStale(t) {
 		return false
 	}
 	j := slices.IndexFunc(st.Changes, func(c store.CFChange) bool { return c.ID == t.Change })
 	return j >= 0 && !st.Changes[j].Locked && now.Before(st.Changes[j].Until)
 }
 
-// changeHeld serves or mints change id; the caller holds its turn.
-func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
+// changeHeld serves or mints change id; the caller holds its turn. A token
+// whose egress address moved is marked Deleting and appended to retired, for
+// the caller to delete once it has released the turn; the change is not
+// minted again (ruling F16), and says why.
+func (m *Manager) changeHeld(ctx context.Context, id string, retired *[]store.CFToken) (Served, error) {
 	c, ok := m.findChange(id)
 	if !ok {
 		return Served{}, &Error{"not_found", "no Cloudflare change " + id}
@@ -148,10 +158,27 @@ func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
 	if err := m.changeEnded(c, arm); err != nil {
 		return Served{}, err
 	}
-	if s, ok := m.liveChange(c, arm); ok {
-		return s, nil
+	if s, t, ok := m.liveChange(c, arm); ok {
+		var mc config.CFMinter
+		if cfg := m.d.Config(); cfg != nil {
+			mc = cfg.Minters[c.Minter]
+		}
+		moved, perr := m.egressMoved(ctx, mc, c.Origin, t.IP)
+		switch {
+		case perr != nil:
+			return Served{}, perr
+		case !moved:
+			return s, nil
+		}
+		m.markDeleting(t)
+		*retired = append(*retired, t)
+		m.setMintError(c.ID, errPublicIPChanged)
+		return Served{}, errPublicIPChanged
 	}
 	if c.TokenID != "" {
+		if c.MintError == errPublicIPChanged.Word+": "+errPublicIPChanged.Detail {
+			return Served{}, errPublicIPChanged
+		}
 		// Minted once already: its token was locked, deleted or lost to
 		// a restart. A change is never minted twice (ruling F16).
 		return Served{}, errChangeLocked
@@ -213,7 +240,13 @@ func (m *Manager) mintChange(ctx context.Context, c store.CFChange, arm ArmState
 	summary := ChangeSummary(c, m.d.Store.CF().Minters[c.Minter])
 	event := audit.Event{Type: "cf-mint", Project: c.Project,
 		CF: &audit.CF{Minter: c.Minter, Scope: summary, Change: c.ID, Mode: "change", Expires: c.Until}}
-	created, err := m.d.API.Create(ctx, am, cfapi.TokenSpec{Name: name, Policies: policies, ExpiresOn: c.Until})
+	cidrs, ip, ferr := m.mintFilter(ctx, mc, c.Origin)
+	if ferr != nil {
+		event.Result, event.Word, event.Detail = "failed", ferr.Word, ferr.Detail
+		m.d.Log(event)
+		return fail(ferr)
+	}
+	created, err := m.d.API.Create(ctx, am, cfapi.TokenSpec{Name: name, Policies: policies, IPIn: cidrs, ExpiresOn: c.Until})
 	if err != nil {
 		me := m.mintError(err, tok, policies)
 		event.Result, event.Word, event.Detail = "failed", me.Word, me.Detail
@@ -224,7 +257,7 @@ func (m *Manager) mintChange(ctx context.Context, c store.CFChange, arm ArmState
 	m.d.Log(event)
 
 	rec := store.CFToken{ID: created.ID, Minter: c.Minter, Name: name, Project: c.Project, Origin: c.Origin,
-		Change: c.ID, Mode: "change", Expires: c.Until, AllEpoch: arm.AllEpoch}
+		Change: c.ID, Mode: "change", Expires: c.Until, AllEpoch: arm.AllEpoch, IP: ip}
 	// The change is checked inside the store write that makes the record
 	// visible: a Lock either marks the change before it (and the token is
 	// discarded) or finds the record after it.

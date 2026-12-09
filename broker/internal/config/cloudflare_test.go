@@ -1,7 +1,9 @@
 package config
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -84,7 +86,13 @@ func TestCloudflareRejects(t *testing.T) {
 		{"empty deny entry", "[cloudflare]\ndeny=[\"DNS Write\", \" \"]", "deny"},
 		{"unknown key", "[cloudflare]\nhost_label=\"h\"\nbogus=1", "bogus"},
 		{"unknown minter key", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"user\"\nlabel=\"A\"\ntoken=\"x\"", "token"},
-		{"minted_ip not yet supported", "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"user\"\nlabel=\"A\"\nminted_ip=\"egress\"", "minted_ip"},
+		{"minted_ip unknown word", cfIP(`"everywhere"`), `"everywhere"`},
+		{"minted_ip bad CIDR names the entry", cfIP(`["192.0.2.0/24", "192.0.2.300/24"]`), `"192.0.2.300/24"`},
+		{"minted_ip bare address", cfIP(`["192.0.2.7"]`), `"192.0.2.7"`},
+		{"minted_ip non-string entry", cfIP(`["192.0.2.0/24", 7]`), "entry 2"},
+		{"minted_ip not a string or list", cfIP(`7`), "minted_ip"},
+		{"minted_ip empty list", cfIP(`[]`), "minted_ip"},
+		{"minted_ip 17 entries", cfIP(`[` + strings.TrimSuffix(strings.Repeat(`"192.0.2.0/24",`, 17), ",") + `]`), "at most 16"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -125,5 +133,44 @@ func TestNoCloudflareSectionNil(t *testing.T) {
 func TestCloudflareValidateFile(t *testing.T) {
 	if err := ValidateFile("items", write(t, "items.toml", "[cloudflare]\nchange_default=\"90m\"")); err == nil {
 		t.Fatal("ValidateFile accepted a bad [cloudflare] section")
+	}
+}
+
+func cfIP(v string) string {
+	return "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"user\"\nlabel=\"A\"\nminted_ip=" + v
+}
+
+func TestMintedIPParse(t *testing.T) {
+	long := make([]string, 16)
+	for i := range long {
+		long[i] = fmt.Sprintf("198.51.100.%d/32", i)
+	}
+	cases := []struct {
+		name, v string
+		cidrs   []string
+		egress  bool
+	}{
+		{"absent", "", nil, false},
+		{"none", `"none"`, nil, false},
+		{"egress", `"egress"`, nil, true},
+		{"cidrs", `["192.0.2.0/24", "2001:db8::/32"]`, []string{"192.0.2.0/24", "2001:db8::/32"}, false},
+		{"host bits are masked", `["192.0.2.77/24"]`, []string{"192.0.2.0/24"}, false},
+		{"sixteen entries", `["` + strings.Join(long, `","`) + `"]`, long, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := "[cloudflare]\nhost_label=\"h\"\n[cloudflare.minter.a]\nkind=\"user\"\nlabel=\"A\"\n"
+			if c.v != "" {
+				body += "minted_ip=" + c.v
+			}
+			items, err := loadCF(t, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := items.Cloudflare.Minters["a"]
+			if !slices.Equal(m.MintedIP, c.cidrs) || m.MintedEgress != c.egress {
+				t.Fatalf("MintedIP %v egress %v, want %v %v", m.MintedIP, m.MintedEgress, c.cidrs, c.egress)
+			}
+		})
 	}
 }

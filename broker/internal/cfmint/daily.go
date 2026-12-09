@@ -65,22 +65,49 @@ func (m *Manager) Daily(ctx context.Context, a store.CFScopeApproval) (Served, e
 	case <-ctx.Done():
 		return Served{}, &Error{"unavailable", "connection closed"}
 	}
-	defer func() { <-turn }()
+	s, retired, err := m.dailyHeld(ctx, a)
+	<-turn
+	// A token whose egress address moved is deleted once the turn is free.
+	m.retire(ctx, retired, "this host's public IP changed")
+	return s, err
+}
+
+// dailyHeld serves or mints a's daily token; the caller holds the project's
+// turn. retired is any token it marked Deleting because this host's address
+// moved: the caller deletes it after releasing the turn.
+func (m *Manager) dailyHeld(ctx context.Context, a store.CFScopeApproval) (s Served, retired []store.CFToken, err error) {
 	// Another caller may have minted, or the arm ended, while this one
 	// waited.
 	arm := m.d.Arm()
 	if arm.Until.IsZero() {
-		return Served{}, errArmOff
+		return Served{}, nil, errArmOff
 	}
 	if m.lockedFor(a.Project, arm) {
-		return Served{}, errCFLocked
+		return Served{}, nil, errCFLocked
 	}
-	if s, ok := m.reusable(a, arm); ok {
-		return s, nil
-	}
+	// The probe, like the mint, runs on its own context: it completes and
+	// is recorded even when this caller has gone.
 	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MintTimeout)
 	defer cancel()
-	return m.mintDaily(mctx, a, arm, "")
+	if s, rec, ok := m.reusable(a, arm); ok {
+		var mc config.CFMinter
+		if cfg := m.d.Config(); cfg != nil {
+			mc = cfg.Minters[a.Minter]
+		}
+		moved, perr := m.egressMoved(mctx, mc, a.Origin, rec.IP)
+		switch {
+		case perr != nil:
+			return Served{}, nil, perr
+		case !moved:
+			return s, nil, nil
+		}
+		// The address changed: this token is unservable from here on, and
+		// the one minted below replaces it.
+		m.markDeleting(rec)
+		retired = []store.CFToken{rec}
+	}
+	s, err = m.mintDaily(mctx, a, arm, "")
+	return s, retired, err
 }
 
 var errCFLocked = &Error{"locked", "Cloudflare tokens were locked; they mint again after the next daily arm"}
@@ -122,7 +149,7 @@ func (m *Manager) Current(recordID string) bool {
 	for _, t := range m.d.Store.CF().Tokens {
 		if t.ID == recordID {
 			return t.Mode == "daily" && !t.Deleting && t.GraceUntil.IsZero() &&
-				t.ArmEpoch == arm.Epoch && t.AllEpoch == arm.AllEpoch && m.d.Now().Before(t.Expires)
+				t.ArmEpoch == arm.Epoch && t.AllEpoch == arm.AllEpoch && m.d.Now().Before(t.Expires) && !m.ipStale(t)
 		}
 	}
 	return false
@@ -131,7 +158,7 @@ func (m *Manager) Current(recordID string) bool {
 // reusable finds a daily record for a that may still be served: minted
 // under these epochs, not being replaced (ruling F13) or deleted, not past
 // its expiry, and with its value in memory.
-func (m *Manager) reusable(a store.CFScopeApproval, arm ArmState) (Served, bool) {
+func (m *Manager) reusable(a store.CFScopeApproval, arm ArmState) (Served, store.CFToken, bool) {
 	now := m.d.Now()
 	for _, t := range m.d.Store.CF().Tokens {
 		if t.Mode != "daily" || t.Project != a.Project || t.Minter != a.Minter ||
@@ -143,10 +170,10 @@ func (m *Manager) reusable(a store.CFScopeApproval, arm ArmState) (Served, bool)
 		v, ok := m.values[t.ID]
 		m.mu.Unlock()
 		if ok {
-			return Served{Token: v, AccountID: a.AccountID, RecordID: t.ID, Expires: t.Expires}, true
+			return Served{Token: v, AccountID: a.AccountID, RecordID: t.ID, Expires: t.Expires}, t, true
 		}
 	}
-	return Served{}, false
+	return Served{}, store.CFToken{}, false
 }
 
 // errScopeMoved and errArmMoved stop the record write when the approval or
@@ -192,7 +219,13 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	summary := ScopeSummary(a, m.d.Store.CF().Minters[a.Minter])
 	event := audit.Event{Type: "cf-mint", Project: a.Project,
 		CF: &audit.CF{Minter: a.Minter, Scope: summary, Mode: "daily", Expires: arm.Until}}
-	created, err := m.d.API.Create(ctx, am, cfapi.TokenSpec{Name: name, Policies: policies, ExpiresOn: arm.Until})
+	cidrs, ip, ferr := m.mintFilter(ctx, mc, a.Origin)
+	if ferr != nil {
+		event.Result, event.Word, event.Detail = "failed", ferr.Word, ferr.Detail
+		m.d.Log(event)
+		return Served{}, ferr
+	}
+	created, err := m.d.API.Create(ctx, am, cfapi.TokenSpec{Name: name, Policies: policies, IPIn: cidrs, ExpiresOn: arm.Until})
 	if err != nil {
 		me := m.mintError(err, tok, policies)
 		event.Result, event.Word, event.Detail = "failed", me.Word, me.Detail
@@ -203,7 +236,7 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	m.d.Log(event)
 
 	rec := store.CFToken{ID: created.ID, Minter: a.Minter, Name: name, Project: a.Project, Origin: a.Origin,
-		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch}
+		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, IP: ip}
 	moved := func() bool {
 		now := m.d.Arm()
 		return now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() || m.lockedFor(a.Project, now)

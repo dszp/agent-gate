@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -50,6 +51,8 @@ func (b *broker) initCF(items *config.Items) {
 		},
 		Log: b.log,
 		Now: time.Now,
+		// Only minters with minted_ip = "egress" ever call this.
+		Egress: func(ctx context.Context) (netip.Addr, error) { return cfapi.Egress(ctx, nil, cfapi.TraceURL) },
 	})
 }
 
