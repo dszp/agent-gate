@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/knob"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
@@ -322,11 +323,12 @@ func ParseImport(pem, passphrase []byte) (crypto.Signer, error) {
 	return nil, fmt.Errorf("unsupported key type %T", raw)
 }
 
-// Limits on agent connections. Package vars so tests can shrink them.
+// Limits on agent connections. The first three are knobs so tests can shrink
+// them: connection goroutines outlive Serve's caller and keep reading them.
 var (
-	idleTimeout    = 60 * time.Second
-	maxLifetime    = 5 * time.Minute
-	maxConns       = 32
+	idleTimeout    = knob.New(60 * time.Second)
+	maxLifetime    = knob.New(5 * time.Minute)
+	maxConns       = knob.New(32)
 	maxFrame       = uint32(64 << 10)
 	acceptBackoff0 = 5 * time.Millisecond
 	acceptBackoffN = time.Second
@@ -342,7 +344,7 @@ func Serve(l net.Listener, g *Group) {
 
 // ServeGroups provides each connection with its own peer identity and grant state.
 func ServeGroups(l net.Listener, group func(net.Conn) *Group) {
-	sem := make(chan struct{}, maxConns)
+	sem := make(chan struct{}, maxConns.Get())
 	delay := time.Duration(0)
 	for {
 		c, err := l.Accept()
@@ -371,7 +373,7 @@ func ServeGroups(l net.Listener, group func(net.Conn) *Group) {
 			if g == nil {
 				return
 			}
-			ic := &idleConn{Conn: c, end: time.Now().Add(maxLifetime)}
+			ic := &idleConn{Conn: c, end: time.Now().Add(maxLifetime.Get())}
 			_ = agent.ServeAgent(g, struct {
 				io.Reader
 				io.Writer
@@ -389,7 +391,7 @@ type idleConn struct {
 }
 
 func (c *idleConn) arm() {
-	d := time.Now().Add(idleTimeout)
+	d := time.Now().Add(idleTimeout.Get())
 	if d.After(c.end) {
 		d = c.end
 	}

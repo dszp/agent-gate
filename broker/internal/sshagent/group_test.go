@@ -447,9 +447,7 @@ func TestServeSurvivesAcceptErrors(t *testing.T) {
 }
 
 func TestIdleConnectionClosed(t *testing.T) {
-	old := idleTimeout
-	idleTimeout = 100 * time.Millisecond
-	defer func() { idleTimeout = old }()
+	defer idleTimeout.Override(100 * time.Millisecond)()
 	f := setup(t, edSigner(t))
 	l, sock := listen(t)
 	go Serve(l, f.g)
@@ -465,9 +463,8 @@ func TestIdleConnectionClosed(t *testing.T) {
 }
 
 func TestLifetimeCapsTricklingConnection(t *testing.T) {
-	oi, ol := idleTimeout, maxLifetime
-	idleTimeout, maxLifetime = time.Second, 200*time.Millisecond
-	defer func() { idleTimeout, maxLifetime = oi, ol }()
+	defer idleTimeout.Override(time.Second)()
+	defer maxLifetime.Override(200 * time.Millisecond)()
 	f := setup(t, edSigner(t))
 	l, sock := listen(t)
 	go Serve(l, f.g)
@@ -505,9 +502,7 @@ func TestOversizedFrameRejected(t *testing.T) {
 }
 
 func TestConnectionCap(t *testing.T) {
-	old := maxConns
-	maxConns = 2
-	defer func() { maxConns = old }()
+	defer maxConns.Override(2)()
 	f := setup(t, edSigner(t))
 	l, sock := listen(t)
 	go Serve(l, f.g)
