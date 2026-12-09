@@ -765,3 +765,33 @@ func TestCanonRemoteOpenSigned(t *testing.T) {
 		t.Error("control character in a remote name accepted")
 	}
 }
+
+// goldenPayload covers the components a pre-Cloudflare signature can carry.
+func goldenPayload() Payload {
+	return Payload{
+		Action: "approve",
+		Approvals: []store.Approval{
+			{Project: "/work/p", Ref: "op://V/I/f", Account: "acct", ApprovedAt: t0, Passkey: "pk1"},
+		},
+		Unlock:      &grants.Unlock{Arm: time.Hour, Open: 30 * time.Minute, OpenSets: []string{"project"}, Items: map[string]time.Duration{"x": time.Minute}},
+		Pending:     []string{"b", "a"},
+		Once:        []string{"c"},
+		OnceTargets: map[string]store.Approval{"c": {Project: "/work/p", Ref: "op://V/I/g", Account: "acct"}},
+		Deny:        []string{"d"},
+		Admin:       "enroll-token acct",
+		Via:         ViaDeploySSH,
+		Exp:         t0.Add(2 * time.Minute),
+		Nonce:       []byte{1, 2},
+	}
+}
+
+// goldenCanonical is Canonical(goldenPayload()) captured before any
+// Cloudflare field existed. A payload without Cloudflare content must keep
+// producing exactly these bytes, or every stored signature stops verifying.
+const goldenCanonical = `{"action":"approve","approvals":[{"project":"/work/p","ref":"op://V/I/f","account":"acct","approved_at":"2026-11-29T12:00:00Z","passkey":"pk1"}],"unlock":{"arm_ns":3600000000000,"open_ns":1800000000000,"open_sets":["project"],"items_ns":{"x":60000000000}},"pending":["a","b"],"once":["c"],"once_targets":{"c":{"project":"/work/p","ref":"op://V/I/g","account":"acct","approved_at":"","passkey":""}},"deny":["d"],"install":null,"config":null,"new_passkey":null,"admin":"enroll-token acct","via":"deploy-ssh","exp":"2026-11-29T12:02:00Z","nonce":"AQI"}`
+
+func TestCanonNonCFGolden(t *testing.T) {
+	if got := string(Canonical(goldenPayload())); got != goldenCanonical {
+		t.Fatalf("canonical bytes changed:\n got %s\nwant %s", got, goldenCanonical)
+	}
+}
