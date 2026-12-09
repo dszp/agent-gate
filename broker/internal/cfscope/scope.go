@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
@@ -304,6 +305,35 @@ func (s Scope) ForProject(kind cfapi.Kind, minterAccount string) (string, error)
 		return "", &Error{Word: WordUnsupported, Detail: "the scope's account_id is not the minter's account"}
 	}
 	return id, nil
+}
+
+// ForChange returns a copy of a per-change scope with every account named.
+// A change may span accounts. An account minter can mint only for its own
+// account, which an account left unnamed takes; a user minter must be told
+// each account.
+func (s Scope) ForChange(kind cfapi.Kind, minterAccount string) (Scope, error) {
+	out := s.canon()
+	for i := range out.Accounts {
+		a := &out.Accounts[i]
+		switch {
+		case kind == cfapi.KindUser && a.AccountID == "":
+			return Scope{}, badf("a user minter's scope needs account_id")
+		case kind == cfapi.KindUser:
+		case a.AccountID == "":
+			a.AccountID = minterAccount
+		case a.AccountID != minterAccount:
+			return Scope{}, &Error{Word: WordUnsupported, Detail: "the scope names an account that is not the minter's"}
+		}
+	}
+	return out, nil
+}
+
+// ChangeDigest names one per-change request: its canonical scope, the minter
+// and the lifetime in whole hours. A request that differs in any of the
+// three is a different request.
+func ChangeDigest(canonical []byte, minter string, lifetime time.Duration) string {
+	sum := sha256.Sum256(fmt.Appendf(bytes.Clone(canonical), "\n%s\n%d", minter, lifetime/time.Hour))
+	return hex.EncodeToString(sum[:])
 }
 
 // Refs returns every permission-group reference in s, as written, once per

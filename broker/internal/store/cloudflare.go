@@ -29,14 +29,21 @@ type CFToken struct {
 	Deleting                                        bool
 }
 
-// CFChange is an approved per-change token request, kept until its token is
-// minted or the request ends.
+// CFChange is an approved per-change token request, kept until its Until
+// has passed and its token record is gone. AccountID is set only when the
+// scope names one account. AllEpoch is the grants all epoch at approval: a
+// lock all ends the change. TokenID names the token once one is minted; a
+// change is minted at most once, so a locked or deleted token is never
+// replaced (ruling F16). Locked is set by a Lock that covers the change.
 type CFChange struct {
 	ID, Project, Origin, Minter, Digest, AccountID string
 	Scope, Policies                                json.RawMessage
 	Lifetime                                       time.Duration
 	ApprovedAt, Until                              time.Time
 	Passkey, MintError                             string
+	AllEpoch                                       uint64
+	TokenID                                        string
+	Locked                                         bool
 }
 
 // CFGroup is a permission group the minter reported: its ID, its name and

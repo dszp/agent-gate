@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/cfscope"
@@ -217,4 +218,65 @@ func TestKnownName(t *testing.T) {
 			t.Errorf("KnownName(%q) = %v, want %v", ref, got, want)
 		}
 	}
+}
+
+func TestForChange(t *testing.T) {
+	parse := func(raw string) cfscope.Scope {
+		t.Helper()
+		s, err := cfscope.Parse([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	flat := `{"zones":{"example.test":["DNS Write"]}}`
+	two := `{"accounts":[{"account_id":"` + acct + `","account":["Workers Editor"]},{"account_id":"` + acct2 + `","account":["Workers Editor"]}]}`
+	// An account minter fills in its own account and refuses any other.
+	s, err := parse(flat).ForChange(cfapi.KindAccount, acct)
+	if err != nil || len(s.Accounts) != 1 || s.Accounts[0].AccountID != acct {
+		t.Fatalf("account minter: %+v %v", s, err)
+	}
+	for _, raw := range []string{two, `{"account_id":"` + acct2 + `","account":["Workers Editor"]}`} {
+		if _, err := parse(raw).ForChange(cfapi.KindAccount, acct); wordOf(err) != cfscope.WordUnsupported {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+	// A user minter needs every account named, and may span several.
+	if _, err := parse(flat).ForChange(cfapi.KindUser, ""); wordOf(err) != cfscope.WordBadRequest {
+		t.Errorf("user minter without account_id: %v", err)
+	}
+	if s, err := parse(two).ForChange(cfapi.KindUser, ""); err != nil || len(s.Accounts) != 2 {
+		t.Errorf("user minter, two accounts: %+v %v", s, err)
+	}
+	// The input is not changed.
+	in := parse(flat)
+	_, _ = in.ForChange(cfapi.KindAccount, acct)
+	if in.Accounts[0].AccountID != "" {
+		t.Error("ForChange changed its receiver")
+	}
+}
+
+func TestChangeDigest(t *testing.T) {
+	c := []byte(`{"minter":"main"}`)
+	base := cfscope.ChangeDigest(c, "main", 2*time.Hour)
+	if len(base) != 64 {
+		t.Fatalf("digest %q", base)
+	}
+	for name, d := range map[string]string{
+		"scope":  cfscope.ChangeDigest([]byte(`{"minter":"main2"}`), "main", 2*time.Hour),
+		"minter": cfscope.ChangeDigest(c, "other", 2*time.Hour),
+		"hours":  cfscope.ChangeDigest(c, "main", 3*time.Hour),
+	} {
+		if d == base {
+			t.Errorf("%s does not change the digest", name)
+		}
+	}
+}
+
+func wordOf(err error) string {
+	var e *cfscope.Error
+	if errors.As(err, &e) {
+		return e.Word
+	}
+	return ""
 }

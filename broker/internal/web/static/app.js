@@ -59,6 +59,7 @@ function cfScope(v) {
   return el('div', { class: 'cf' },
     el('div', {}, 'Minter ', field('code', 'minter', minter), v.account ? ' · Account ' : null, field('code', 'account', v.account)),
     v.mode && el('div', {}, 'Mode ', field('span', 'mode', v.mode === 'daily' ? 'Daily' : v.mode)),
+    v.lifetime && el('div', {}, 'Lifetime ', field('span', 'lifetime', v.lifetime)),
     cfLines(v));
 }
 
@@ -141,6 +142,7 @@ const sel = {
   items: {},   // name -> { on, dur }
   presets: {}, // name -> { on, dur }
   cfMode: {},  // Cloudflare pending ID -> chosen mode
+  cfHours: {}, // Cloudflare change request ID -> chosen hours
 };
 
 // --- origins: a tab per machine ---
@@ -326,18 +328,25 @@ function renderStatus() {
   if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
 }
 
+const CF_DAILY_LOCKED = 'Locked. Cloudflare minting resumes at the next daily arm.';
+const CF_CHANGE_LOCKED = 'Locked. The change token is deleted and is not minted again.';
+
 // cfStatus is the Cloudflare group of Status: one row per live token with its
 // own Lock, and the count of tokens opgate could not yet delete.
 function cfStatus(tokens, waiting) {
   const g = el('div', {}, el('h3', {}, 'Cloudflare'));
   for (const t of tokens) {
+    const change = t.kind === 'change';
     g.append(el('div', { class: 'card spread' },
-      el('div', {}, el('div', { class: 'title' }, `${t.title} · ${t.minterLabel || t.minter} · ${until(t.expires)}`),
+      el('div', {}, el('div', { class: 'title' }, `${change ? 'Change ' : ''}${t.title} · ${t.minterLabel || t.minter} · ${until(t.expires)}`),
         // Same marker a pending row gets: it shows here only because its remote is gone.
         t.origin && !configured(t.origin) && el('div', { class: 'meta' }, `from ${t.origin} (remote, not configured)`)),
-      el('button', { type: 'button', onclick: () => lock('cf', t.id) }, 'Lock')));
+      el('button', { type: 'button', onclick: () => lock('cf', t.id, change ? CF_CHANGE_LOCKED : CF_DAILY_LOCKED) }, 'Lock')));
   }
-  if (tokens.length) g.append(el('p', { class: 'hint' }, 'A locked token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
+  // A locked daily token is minted again after the next arm; a locked
+  // change token never is (ruling F16).
+  if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'A locked project token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
+  if (tokens.some((t) => t.kind === 'change')) g.append(el('p', { class: 'hint' }, 'A locked change token is deleted at Cloudflare and is not minted again.'));
   if (waiting) g.append(el('p', { class: 'hint' }, `${waiting} Cloudflare ${waiting === 1 ? 'token' : 'tokens'} awaiting cleanup`));
   return g;
 }
@@ -383,7 +392,7 @@ function renderPending() {
     box.checked = sel.approve.has(p.id);
     box.addEventListener('change', () => { tick(p.id, box.checked); renderPending(); selectionChanged(); });
     const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}`
-      : p.kind === 'unlock' ? 'Unlock request' : p.cf ? 'Cloudflare token scope' : 'Ref access';
+      : p.kind === 'unlock' ? 'Unlock request' : p.cf ? (p.cf.change ? 'Cloudflare change token' : 'Cloudflare token scope') : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
     if (p.kind === 'unlock') meta.push('unlocks for the default time unless you pick one under Unlock');
     if (p.unverified) meta.push('not yet verified');
@@ -402,8 +411,25 @@ function renderPending() {
           cfScope(p.cf),
           p.admin ? null : el('div', { class: 'reason' }, p.reason || '(no reason given)'),
           el('div', { class: 'meta' }, meta.join(' · ')))),
-      p.cf && cfModeRow(p)));
+      p.cf && (p.cf.change ? cfHoursRow(p) : cfModeRow(p))));
   }
+}
+
+// cfHours is the lifetime chosen for a change row: the owner's pick, or the
+// lifetime asked for.
+function cfHours(p) {
+  const chips = p.cf.hours || [];
+  const d = chips.find((c) => c.default) || chips[chips.length - 1];
+  return sel.cfHours[p.id] || (d ? d.hours : 0);
+}
+
+// cfHoursRow is the lifetime choice for a change row: whole hours up to the
+// lifetime asked. The owner can shorten a request, never lengthen it.
+function cfHoursRow(p) {
+  const cur = cfHours(p);
+  return el('div', { class: 'chips', role: 'group', 'aria-label': 'Token lifetime' },
+    ...(p.cf.hours || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.hours === cur),
+      onclick: () => { sel.cfHours[p.id] = c.hours; renderPending(); selectionChanged(); } }, c.label)));
 }
 
 // cfModeRow is the mode choice for a Cloudflare row.
@@ -569,12 +595,15 @@ function renderPasskeys() {
 // --- selection to request ---
 function selection() {
   const out = {};
-  // A Cloudflare row is approved with its mode and the digest shown here.
+  // A Cloudflare row is approved with the digest shown here: a scope with
+  // its mode, a change with its hours.
   const ticked = activeTicked();
   const ids = ticked.filter((p) => !p.cf).map((p) => p.id);
   if (ids.length) out.approve = ids.sort();
   const cf = {};
-  for (const p of ticked.filter((p) => p.cf)) cf[p.id] = { mode: sel.cfMode[p.id] || p.cf.modes[0], digest: p.cf.digest };
+  for (const p of ticked.filter((p) => p.cf)) {
+    cf[p.id] = p.cf.change ? { hours: cfHours(p), digest: p.cf.digest } : { mode: sel.cfMode[p.id] || p.cf.modes[0], digest: p.cf.digest };
+  }
   if (Object.keys(cf).length) out.cf = cf;
   const o = sel.open[activeOrigin];
   if (activeOrigin) {
@@ -994,10 +1023,10 @@ async function deny(rows) {
 }
 const DENY_BATCH = 50;
 
-async function lock(kind, what = '') {
+async function lock(kind, what = '', done = '') {
   try {
     await api('/api/lock', { kind, what });
-    notice('ok', kind === 'all' ? 'Everything locked.' : kind === 'cf' ? 'Locked. Cloudflare minting resumes at the next daily arm.' : 'Locked.');
+    notice('ok', done || (kind === 'all' ? 'Everything locked.' : 'Locked.'));
   } catch (e) { notice('bad', e.message); }
   refresh();
 }

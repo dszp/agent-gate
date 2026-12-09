@@ -1995,3 +1995,107 @@ func TestCFOnePerProject(t *testing.T) {
 	}
 	e.json(e.do(http.MethodPost, "/api/begin", cfSelOf(a)), http.StatusOK, nil)
 }
+
+// cfChangeRow queues a per-change request the way the broker does.
+func (e *env) cfChangeRow(project, scope string, lifetime time.Duration) store.Pending {
+	e.t.Helper()
+	s, err := cfscope.Parse([]byte(scope))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	s.Minter = "main"
+	s.Accounts[0].AccountID = cfAccount
+	digest := cfscope.ChangeDigest(s.Canonical(), "main", lifetime)
+	return e.addPending(store.Pending{Kind: store.KindCFChange, Project: project, CFMinter: "main", CFScope: s.Canonical(),
+		CFLifetime: lifetime, Digest: digest, Reason: "move DNS", DenyKey: "cf-change:" + digest, Sensitive: true})
+}
+
+func cfHoursSel(row store.Pending, hours int) map[string]any {
+	return map[string]any{"cf": map[string]any{row.ID: map[string]any{"digest": row.Digest, "hours": hours}}}
+}
+
+// A change row shows its scope and lifetime with whole-hour chips up to the
+// lifetime asked, and is approved with hours, never above the request's.
+func TestCFChangeRow(t *testing.T) {
+	e := cfEnv(t)
+	e.withPasskey()
+	row := e.cfChangeRow("/work/site", `{"zones":{"example.test":["DNS Write"]}}`, 3*time.Hour)
+	var st struct {
+		Pending []struct {
+			ID string `json:"id"`
+			CF *struct {
+				cfViewJSON
+				Change   bool   `json:"change"`
+				Lifetime string `json:"lifetime"`
+				Hours    []struct {
+					Label   string `json:"label"`
+					Hours   int    `json:"hours"`
+					Default bool   `json:"default"`
+				} `json:"hours"`
+				Problem string `json:"problem"`
+			} `json:"cf"`
+		} `json:"pending"`
+	}
+	e.json(e.do(http.MethodGet, "/api/state", nil), http.StatusOK, &st)
+	if len(st.Pending) != 1 || st.Pending[0].CF == nil {
+		t.Fatalf("pending = %+v", st.Pending)
+	}
+	v := st.Pending[0].CF
+	if !v.Change || v.Lifetime != "3h" || v.Problem != "" || v.Digest != row.Digest || len(v.Modes) != 0 || v.Minter != "main" {
+		t.Fatalf("view = %+v", v)
+	}
+	var hours []int
+	for _, h := range v.Hours {
+		hours = append(hours, h.Hours)
+		if h.Default != (h.Hours == 3) {
+			t.Errorf("chip %+v default", h)
+		}
+	}
+	if !slices.Equal(hours, []int{1, 2, 3}) {
+		t.Fatalf("hour chips = %+v", v.Hours)
+	}
+	if dns := lineFor(t, v.Lines, "DNS Write"); !slices.Equal(dns.Resources, []string{cfAccount + " zone example.test"}) {
+		t.Fatalf("lines = %+v", v.Lines)
+	}
+	for name, sel := range map[string]map[string]any{
+		"above the request": cfHoursSel(row, 4),
+		"zero":              cfHoursSel(row, 0),
+		"with a mode":       {"cf": map[string]any{row.ID: map[string]any{"digest": row.Digest, "hours": 1, "mode": "daily"}}},
+		"stale digest":      {"cf": map[string]any{row.ID: map[string]any{"digest": strings.Repeat("0", 64), "hours": 1}}},
+	} {
+		if w := e.do(http.MethodPost, "/api/begin", sel); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	// A scope row takes a mode, never hours.
+	scopeRow := e.cfRow("/work/other", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	if w := e.do(http.MethodPost, "/api/begin", map[string]any{"cf": map[string]any{scopeRow.ID: map[string]any{"mode": "daily", "digest": scopeRow.Digest, "hours": 2}}}); w.Code != http.StatusBadRequest {
+		t.Errorf("hours on a scope row: %d %s", w.Code, w.Body.String())
+	}
+	var b struct {
+		Payload string `json:"payload"`
+		Summary []struct {
+			Kind string `json:"kind"`
+			CF   *struct {
+				Lifetime string `json:"lifetime"`
+			} `json:"cf"`
+		} `json:"summary"`
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", cfHoursSel(row, 2)), http.StatusOK, &b)
+	if len(b.Summary) != 1 || b.Summary[0].CF == nil || b.Summary[0].CF.Lifetime != "2h" {
+		t.Fatalf("summary = %+v", b.Summary)
+	}
+	for _, want := range []string{`"kind":"change"`, `"lifetime_ns":7200000000000`, `"digest":"` + row.Digest + `"`, `"pending":["` + row.ID + `"]`} {
+		if !strings.Contains(b.Payload, want) {
+			t.Errorf("payload lacks %s: %s", want, b.Payload)
+		}
+	}
+	// A change and a scope for one project may share an approval: they are
+	// recorded apart, so neither can replace the other.
+	sel := map[string]any{"cf": map[string]any{
+		row.ID: map[string]any{"digest": row.Digest, "hours": 1},
+	}}
+	same := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	sel["cf"].(map[string]any)[same.ID] = map[string]any{"mode": "daily", "digest": same.Digest}
+	e.json(e.do(http.MethodPost, "/api/begin", sel), http.StatusOK, nil)
+}

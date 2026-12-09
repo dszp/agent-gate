@@ -420,6 +420,15 @@ func childEnv(environ []string, set map[string]string, drop ...string) []string 
 	return env
 }
 
+// reason is the caller's reason for a request: OPGATE_REASON, or the older
+// SESAM_REASON.
+func (s *session) reason() string {
+	if r := s.Getenv("OPGATE_REASON"); r != "" {
+		return r
+	}
+	return s.Getenv("SESAM_REASON")
+}
+
 // simple runs one request and hands a successful response to onOK.
 func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Resp) error) error {
 	req.Wait, req.Once, req.Account = o.wait, o.once, o.account
@@ -429,10 +438,7 @@ func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Re
 		req.Wait = rpc.WaitServerMax
 	}
 	req.CwdLabel = s.Cwd
-	req.Reason = s.Getenv("OPGATE_REASON")
-	if req.Reason == "" {
-		req.Reason = s.Getenv("SESAM_REASON")
-	}
+	req.Reason = s.reason()
 
 	mf, root, err := s.openManifest(needProject)
 	if err != nil {

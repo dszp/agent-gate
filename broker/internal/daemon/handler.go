@@ -200,7 +200,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		res = failure("unsupported", "not available to remote callers")
 	}
 	switch req.Op {
-	case "read", "inject", "run", "check", "vault-pass", "cf-token":
+	case "read", "inject", "run", "check", "vault-pass", "cf-token", "cf-request":
 		if res.Word != "" {
 			break
 		}
@@ -211,7 +211,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		project = p.Root
 	}
 	event := audit.Event{Caller: &caller, Project: project}
-	if req.Op == "cf-token" {
+	if req.Op == "cf-token" || req.Op == "cf-request" {
 		// Logged as refused, so it stays out of decisions.jsonl (ruling F24).
 		event.Type = "cf-refused"
 	}
@@ -321,6 +321,8 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	case "read", "vault-pass", "run", "inject", "check":
 	case "cf-token":
 		return b.cfTokenOp(ctx, caller, entry, req, p), nil
+	case "cf-request":
+		return b.cfRequestOp(caller, entry, req, p), nil
 	case "ref-id":
 		return b.refIDOp(ctx, caller, req), nil
 	default:

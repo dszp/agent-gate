@@ -31,39 +31,60 @@ type cfLine struct {
 }
 
 // CFView describes a Cloudflare scope on a pending row and in the
-// confirmation: the minter, the account and one line per group.
+// confirmation: the minter, the account and one line per group. Lifetime is
+// a per-change token's: the one asked for on a pending row, the one chosen
+// in the confirmation.
 type CFView struct {
 	Minter      string   `json:"minter"`
 	MinterLabel string   `json:"minterLabel,omitempty"`
 	Account     string   `json:"account,omitempty"`
 	Mode        string   `json:"mode,omitempty"`
+	Lifetime    string   `json:"lifetime,omitempty"`
 	Lines       []cfLine `json:"lines"`
 }
 
 // cfPendingView is a pending Cloudflare row: its scope, the digest the page
-// sends back with a selection, and the modes it can be approved in. Problem
-// says why it cannot be approved as shown.
+// sends back with a selection, and how it is approved. A project scope is
+// approved in one of Modes; a per-change request (Change) for one of Hours,
+// whole hours up to the lifetime asked. Problem says why it cannot be
+// approved as shown.
 type cfPendingView struct {
 	CFView
-	Digest  string   `json:"digest"`
-	Modes   []string `json:"modes"`
-	Problem string   `json:"problem,omitempty"`
+	Digest  string     `json:"digest"`
+	Modes   []string   `json:"modes,omitempty"`
+	Change  bool       `json:"change,omitempty"`
+	Hours   []hourChip `json:"hours,omitempty"`
+	Problem string     `json:"problem,omitempty"`
 }
 
-// cfSel is the owner's choice for one Cloudflare row. Digest is the one the
-// page showed; a row whose digest differs is refused.
+// hourChip is one lifetime a per-change request can be approved for.
+type hourChip struct {
+	Label   string `json:"label"`
+	Hours   int    `json:"hours"`
+	Default bool   `json:"default,omitempty"`
+}
+
+// cfSel is the owner's choice for one Cloudflare row: a mode for a project
+// scope, hours for a per-change request. Digest is the one the page showed;
+// a row whose digest differs is refused.
 type cfSel struct {
 	Mode   string `json:"mode"`
 	Digest string `json:"digest"`
+	Hours  int    `json:"hours"`
 }
 
 var errCFNotVerified = errors.New("the Cloudflare minter has not been verified, so its permission groups can't be shown by name")
 
 // cfScopeOf parses a row's stored scope and checks it still digests to the
-// row's digest.
+// row's digest: the scope's own for a project scope, the scope's with the
+// minter and lifetime for a per-change request.
 func cfScopeOf(p store.Pending) (cfscope.Scope, error) {
 	sc, err := cfscope.Parse(p.CFScope)
-	if err != nil || sc.Digest() != p.Digest || sc.Minter != p.CFMinter {
+	digest := sc.Digest()
+	if p.Kind == store.KindCFChange {
+		digest = cfscope.ChangeDigest(sc.Canonical(), p.CFMinter, p.CFLifetime)
+	}
+	if err != nil || digest != p.Digest || sc.Minter != p.CFMinter {
 		return cfscope.Scope{}, errors.New("the stored Cloudflare scope does not match its request")
 	}
 	return sc, nil
@@ -113,6 +134,9 @@ func (s *server) cfView(minter string, sc cfscope.Scope, mode string) (*CFView, 
 // cfPending is the view of a pending Cloudflare row.
 func (s *server) cfPending(p store.Pending) *cfPendingView {
 	pv := &cfPendingView{Digest: p.Digest, Modes: cfModes}
+	if p.Kind == store.KindCFChange {
+		pv.Modes, pv.Change, pv.Hours = nil, true, hourChips(p.CFLifetime)
+	}
 	sc, err := cfScopeOf(p)
 	if err != nil {
 		pv.Minter, pv.Problem = visible(p.CFMinter), err.Error()
@@ -120,16 +144,32 @@ func (s *server) cfPending(p store.Pending) *cfPendingView {
 	}
 	v, err := s.cfView(p.CFMinter, sc, "")
 	pv.CFView = *v
+	if pv.Change {
+		pv.Lifetime = fmtDur(p.CFLifetime)
+	}
 	if err != nil {
 		pv.Problem = err.Error()
 	}
 	return pv
 }
 
+// hourChips are the lifetimes a per-change request can be approved for:
+// the whole-hour chips up to the lifetime asked, which is the default. The
+// owner can shorten a request, never lengthen it.
+func hourChips(asked time.Duration) []hourChip {
+	var out []hourChip
+	for _, c := range changeChips(asked, asked) {
+		d, _ := config.ParseDuration(c.Value)
+		out = append(out, hourChip{Label: c.Label, Hours: int(d / time.Hour), Default: d == asked})
+	}
+	return out
+}
+
 // buildCF adds the selected Cloudflare rows to p: one decision each, its ID
-// also in Pending (ruling F6). Every row must be a scope request whose
-// digest is the one the page showed, in a mode on offer, and every group
-// must be shown by name.
+// also in Pending (ruling F6). Every row's digest must be the one the page
+// showed and every group must be shown by name. A scope request is approved
+// in a mode on offer, at most one per project; a change request for hours
+// (buildCFChange).
 func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra) error {
 	ids := make([]string, 0, len(sel))
 	for id := range sel {
@@ -143,7 +183,17 @@ func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra
 		if !ok {
 			return bad("a request is no longer pending; reload")
 		}
-		// Two scopes for one project: whichever recorded last would win.
+		if choice.Digest != pe.Digest {
+			return bad("the Cloudflare request changed since the page showed it; reload")
+		}
+		if pe.Kind == store.KindCFChange {
+			if err := s.buildCFChange(id, pe, choice, p, x); err != nil {
+				return err
+			}
+			continue
+		}
+		// Two scopes for one project: whichever recorded last would win. A
+		// change beside them is recorded apart and replaces nothing.
 		if projects[pe.Project] {
 			return bad("approve one Cloudflare scope per project at a time; untick the other")
 		}
@@ -151,8 +201,8 @@ func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra
 		if pe.Kind != store.KindCFScope {
 			return bad("only Cloudflare scope requests take a mode")
 		}
-		if choice.Digest != pe.Digest {
-			return bad("the Cloudflare request changed since the page showed it; reload")
+		if choice.Hours != 0 {
+			return bad("a Cloudflare scope request takes a mode, not hours")
 		}
 		if choice.Mode != "daily" {
 			return bad("choose daily mode for the Cloudflare request")
@@ -169,6 +219,33 @@ func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra
 		p.Pending = append(p.Pending, id)
 		x.cf[id] = v
 	}
+	return nil
+}
+
+// buildCFChange adds a per-change request to p, for the hours the owner
+// chose: whole hours from one up to the lifetime asked. The scope comes
+// from the row, so nothing on the page can widen it.
+func (s *server) buildCFChange(id string, pe store.Pending, choice cfSel, p *approve.Payload, x *buildExtra) error {
+	if choice.Mode != "" {
+		return bad("a Cloudflare change request takes hours, not a mode")
+	}
+	asked := int(pe.CFLifetime / time.Hour)
+	if choice.Hours < 1 || choice.Hours > asked {
+		return bad("approve the Cloudflare change for 1 to %d hours", asked)
+	}
+	sc, err := cfScopeOf(pe)
+	if err != nil {
+		return bad("%s", err.Error())
+	}
+	v, err := s.cfView(pe.CFMinter, sc, "")
+	if err != nil {
+		return bad("cannot approve the Cloudflare request: %s", err.Error())
+	}
+	lifetime := time.Duration(choice.Hours) * time.Hour
+	v.Lifetime = fmtDur(lifetime)
+	p.CF = append(p.CF, approve.CFDecision{ID: id, Kind: "change", Project: pe.Project, Minter: pe.CFMinter, Digest: pe.Digest, Lifetime: lifetime})
+	p.Pending = append(p.Pending, id)
+	x.cf[id] = v
 	return nil
 }
 

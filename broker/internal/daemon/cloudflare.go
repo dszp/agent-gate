@@ -265,13 +265,26 @@ func (b *broker) checkCFRequest(p *manifest.Project) (cfRequest, rpc.Resp) {
 		return cfRequest{}, cfFailure(err)
 	}
 	s.Accounts[0].AccountID = account
+	if res := b.checkCFScope(s); res.Word != "" {
+		return cfRequest{}, res
+	}
+	return cfRequest{scope: s, canonical: s.Canonical(), digest: s.Digest()}, rpc.Resp{}
+}
+
+// checkCFScope runs the checks every Cloudflare request gets before it is
+// queued, on a scope whose minter is configured and whose accounts are
+// filled in: no deny-list group however it is written (ruling F3), no group
+// the minter does not have, no group on a resource it cannot apply to. It
+// makes no network call. Needs b.mu.
+func (b *broker) checkCFScope(s cfscope.Scope) rpc.Resp {
+	cfg := b.items.Cloudflare
 	refs := s.Refs()
 	denied := func(ref string) rpc.Resp {
 		return failure(cfscope.WordDenied, fmt.Sprintf("permission group %q is never granted", groupText(ref)))
 	}
 	for _, ref := range refs {
 		if cfscope.DeniedByName(ref, cfg.Deny) {
-			return cfRequest{}, denied(ref)
+			return denied(ref)
 		}
 	}
 	st := b.store.CF().Minters[s.Minter]
@@ -280,30 +293,30 @@ func (b *broker) checkCFRequest(p *manifest.Project) (cfRequest, rpc.Resp) {
 		// be taken at face value.
 		for _, ref := range refs {
 			if !cfscope.KnownName(ref) {
-				return cfRequest{}, failure(cfscope.WordUnsupported, fmt.Sprintf("permission group %q can't be checked: minter not verified yet", groupText(ref)))
+				return failure(cfscope.WordUnsupported, fmt.Sprintf("permission group %q can't be checked: minter not verified yet", groupText(ref)))
 			}
 		}
-	} else {
-		groups := cfmint.GroupsOf(st)
-		d, err := cfscope.NewDenier(groups, cfg.Deny)
-		if err != nil {
-			return cfRequest{}, failure(cfscope.WordUnsupported, "minter "+s.Minter+" cannot be used: "+err.Error())
-		}
-		for _, ref := range refs {
-			if d.DeniedRef(ref) {
-				return cfRequest{}, denied(ref)
-			}
-		}
-		for _, l := range cfscope.Lines(s, groups) {
-			if !l.Unresolved && d.DeniedRef(l.Group) {
-				return cfRequest{}, denied(l.Group)
-			}
-		}
-		if _, err := cfscope.Resolve(context.Background(), s, groups, d, placeholderZones{}); err != nil {
-			return cfRequest{}, cfFailure(err)
+		return rpc.Resp{}
+	}
+	groups := cfmint.GroupsOf(st)
+	d, err := cfscope.NewDenier(groups, cfg.Deny)
+	if err != nil {
+		return failure(cfscope.WordUnsupported, "minter "+s.Minter+" cannot be used: "+err.Error())
+	}
+	for _, ref := range refs {
+		if d.DeniedRef(ref) {
+			return denied(ref)
 		}
 	}
-	return cfRequest{scope: s, canonical: s.Canonical(), digest: s.Digest()}, rpc.Resp{}
+	for _, l := range cfscope.Lines(s, groups) {
+		if !l.Unresolved && d.DeniedRef(l.Group) {
+			return denied(l.Group)
+		}
+	}
+	if _, err := cfscope.Resolve(context.Background(), s, groups, d, placeholderZones{}); err != nil {
+		return cfFailure(err)
+	}
+	return rpc.Resp{}
 }
 
 // cfApproval returns the project's approved scope, if any. Needs b.mu.
@@ -316,14 +329,18 @@ func (b *broker) cfApproval(project string) (store.CFScopeApproval, bool) {
 	return store.CFScopeApproval{}, false
 }
 
-// cfTokenOp serves a project's Cloudflare deploy token. A manifest whose
+// cfTokenOp serves a project's Cloudflare deploy token, or with Args
+// ["change", id] a per-change token (cfChangeOp). A manifest whose
 // cloudflare entry matches the approved scope goes on to the mint; anything
 // else queues a cf-scope row for the owner, answered not_approved (no
 // approval yet) or scope_changed (the entry differs from the approval, which
 // keeps working until a new one replaces it). --wait waits on that row.
 func (b *broker) cfTokenOp(ctx context.Context, caller audit.Caller, entry config.Remote, req rpc.Req, p *manifest.Project) rpc.Resp {
+	if len(req.Args) == 2 && req.Args[0] == "change" {
+		return b.cfChangeOp(ctx, caller, entry, req.Args[1], p)
+	}
 	if len(req.Args) != 0 {
-		return failure("unsupported", "cf-token takes no arguments")
+		return failure("unsupported", "cf-token takes no arguments, or change and a request ID")
 	}
 	if p == nil {
 		return failure("no_manifest", "cf-token needs a project")
@@ -485,10 +502,14 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 			b.cf.Release(minter, reason)
 		}
 	}()
-	// One decision per project: two would leave the stored scope to
-	// whichever was recorded last.
+	// One scope decision per project: two would leave the stored scope to
+	// whichever was recorded last. Change decisions are recorded apart, by
+	// row, so any number of them may sit beside a project's scope decision.
 	projects := map[string]bool{}
 	for _, d := range plan.p.CF {
+		if d.Kind != "scope" {
+			continue
+		}
 		if projects[d.Project] {
 			return errors.New("approve one Cloudflare scope per project at a time")
 		}
@@ -496,26 +517,21 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 	}
 	for _, d := range plan.p.CF {
 		row := plan.rows[d.ID]
-		if d.Kind != "scope" || row.Kind != store.KindCFScope || row.Project != d.Project || row.CFMinter != d.Minter || row.Digest != d.Digest {
-			return errCFChanged
+		var (
+			s       cfscope.Scope
+			account string
+			err     error
+		)
+		switch d.Kind {
+		case "scope":
+			s, account, err = checkScopeDecision(cfg, d, row)
+		case "change":
+			s, account, err = checkChangeDecision(cfg, d, row)
+		default:
+			err = errCFChanged
 		}
-		if d.Mode != "daily" {
-			return errors.New("only daily mode is available")
-		}
-		s, err := cfscope.Parse(row.CFScope)
-		if err != nil || s.Digest() != d.Digest || s.Minter != d.Minter {
-			return errCFChanged
-		}
-		mc, ok := cfg.Minters[d.Minter]
-		if !ok {
-			return fmt.Errorf("no Cloudflare minter %q is configured", d.Minter)
-		}
-		account, err := s.ForProject(cfapi.Kind(mc.Kind), mc.AccountID)
 		if err != nil {
-			return cfRefusal(err)
-		}
-		if account != s.Accounts[0].AccountID {
-			return errors.New("scope_unsupported: the scope's account is not the minter's")
+			return err
 		}
 		if _, ok := held[d.Minter]; !ok {
 			// Hold reasons are a set: the row ID keeps this one ours.
@@ -562,6 +578,68 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 	return nil
 }
 
+// checkScopeDecision checks a project scope decision against its row and
+// returns the scope and its one account.
+func checkScopeDecision(cfg *config.Cloudflare, d approve.CFDecision, row store.Pending) (cfscope.Scope, string, error) {
+	if row.Kind != store.KindCFScope || row.Project != d.Project || row.CFMinter != d.Minter || row.Digest != d.Digest {
+		return cfscope.Scope{}, "", errCFChanged
+	}
+	if d.Mode != "daily" {
+		return cfscope.Scope{}, "", errors.New("only daily mode is available")
+	}
+	s, err := cfscope.Parse(row.CFScope)
+	if err != nil || s.Digest() != d.Digest || s.Minter != d.Minter {
+		return cfscope.Scope{}, "", errCFChanged
+	}
+	mc, ok := cfg.Minters[d.Minter]
+	if !ok {
+		return cfscope.Scope{}, "", fmt.Errorf("no Cloudflare minter %q is configured", d.Minter)
+	}
+	account, err := s.ForProject(cfapi.Kind(mc.Kind), mc.AccountID)
+	if err != nil {
+		return cfscope.Scope{}, "", cfRefusal(err)
+	}
+	if account != s.Accounts[0].AccountID {
+		return cfscope.Scope{}, "", errors.New("scope_unsupported: the scope's account is not the minter's")
+	}
+	return s, account, nil
+}
+
+// checkChangeDecision checks a per-change decision against its row: the
+// scope and minter shown, and a lifetime the owner may only shorten. It
+// returns the scope and its account when it names exactly one.
+func checkChangeDecision(cfg *config.Cloudflare, d approve.CFDecision, row store.Pending) (cfscope.Scope, string, error) {
+	if row.Kind != store.KindCFChange || row.Project != d.Project || row.CFMinter != d.Minter || row.Digest != d.Digest {
+		return cfscope.Scope{}, "", errCFChanged
+	}
+	if d.Mode != "" || d.Vault != "" {
+		return cfscope.Scope{}, "", errors.New("a Cloudflare change takes no mode")
+	}
+	if d.Lifetime < time.Hour || d.Lifetime%time.Hour != 0 || d.Lifetime > row.CFLifetime || d.Lifetime > cfg.ChangeMax {
+		return cfscope.Scope{}, "", fmt.Errorf("the change's lifetime must be whole hours from 1h to %dh", min(row.CFLifetime, cfg.ChangeMax)/time.Hour)
+	}
+	s, err := cfscope.Parse(row.CFScope)
+	if err != nil || s.Minter != d.Minter || cfscope.ChangeDigest(s.Canonical(), d.Minter, row.CFLifetime) != d.Digest {
+		return cfscope.Scope{}, "", errCFChanged
+	}
+	mc, ok := cfg.Minters[d.Minter]
+	if !ok {
+		return cfscope.Scope{}, "", fmt.Errorf("no Cloudflare minter %q is configured", d.Minter)
+	}
+	filled, err := s.ForChange(cfapi.Kind(mc.Kind), mc.AccountID)
+	if err != nil {
+		return cfscope.Scope{}, "", cfRefusal(err)
+	}
+	if !bytes.Equal(filled.Canonical(), s.Canonical()) {
+		return cfscope.Scope{}, "", errors.New("scope_unsupported: the scope's accounts are not the minter's")
+	}
+	account := ""
+	if len(s.Accounts) == 1 {
+		account = s.Accounts[0].AccountID
+	}
+	return s, account, nil
+}
+
 // checkCFRevoke refuses a revoke naming a project with no approved scope. It
 // changes nothing: commitCF removes the approvals (ruling F8). Needs b.mu.
 func (b *broker) checkCFRevoke(projects []string) error {
@@ -588,7 +666,8 @@ func markDaily(s *store.CFState, project string) bool {
 }
 
 // commitCF records the plan's Cloudflare decisions: each approved scope
-// replaces the project's previous one, and each revoke removes it. A scope
+// replaces the project's previous one, each approved change is recorded and
+// its token minted in the background, and each revoke removes a scope. A scope
 // that is replaced or revoked marks the project's daily tokens for deletion,
 // so a narrower scope takes effect at once. It runs under b.mu after the
 // final budget check and makes no network call.
@@ -597,11 +676,23 @@ func (b *broker) commitCF(plan *applyPlan) error {
 		return nil
 	}
 	now := time.Now().UTC()
+	_, _, allEpoch := b.grants.ArmState()
 	var events []audit.Event
+	var changes []store.CFChange
 	marked := false
 	err := cfUpdate(b.store, func(s *store.CFState) error {
-		events, marked = nil, false
+		events, changes, marked = nil, nil, false
 		for _, a := range plan.cf {
+			if a.d.Kind == "change" {
+				c := store.CFChange{ID: a.d.ID, Project: a.d.Project, Origin: a.origin, Minter: a.d.Minter, Digest: a.d.Digest,
+					AccountID: a.account, Scope: a.scope, Policies: a.policies, Lifetime: a.d.Lifetime, ApprovedAt: now,
+					Until: now.Add(a.d.Lifetime).Truncate(time.Second), Passkey: plan.pk.ID, AllEpoch: allEpoch}
+				s.Changes = append(s.Changes, c)
+				changes = append(changes, c)
+				events = append(events, audit.Event{Type: "cf-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
+					Detail: a.d.ID, CF: &audit.CF{Minter: a.d.Minter, Scope: a.summary, Change: a.d.ID, Mode: "change", Expires: c.Until}})
+				continue
+			}
 			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.d.Project }); i >= 0 {
 				if s.Scopes[i].Digest != a.d.Digest && markDaily(s, a.d.Project) {
 					marked = true
@@ -639,7 +730,26 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	if marked {
 		b.kickCF()
 	}
+	for _, c := range changes {
+		// Held only now that the change is recorded, while the seal is
+		// still open: the minter stays in memory until the change ends,
+		// so a failed mint can be retried with the seal closed (F17).
+		if err := b.cf.Load(c.Minter, cfmint.ChangeReason(c.ID)); err != nil {
+			b.log(audit.Event{Type: "cf-mint", Result: "failed", Project: c.Project, Detail: "the minter could not be held: " + cfErrText(err),
+				CF: &audit.CF{Minter: c.Minter, Change: c.ID, Mode: "change", Expires: c.Until}})
+		}
+		// The mint makes network calls: it runs outside b.mu, and records
+		// its own result (cf-mint, or MintError on the change).
+		go b.mintChange(c.ID)
+	}
 	return nil
+}
+
+// mintChange mints an approved change's token in the background.
+func (b *broker) mintChange(id string) {
+	ctx, cancel := context.WithTimeout(b.ctx, cfmint.MintTimeout)
+	defer cancel()
+	_ = b.cf.MintChange(ctx, id)
 }
 
 // Bounds on the cf worker's network work.

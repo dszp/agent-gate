@@ -1084,7 +1084,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
 			Origin: p.Origin, Path: remotePath(fields.Project),
 		}
-		if p.Kind == store.KindCFScope {
+		if p.Kind == store.KindCFScope || p.Kind == store.KindCFChange {
 			pv.CF = s.cfPending(p)
 		}
 		v.Pending = append(v.Pending, pv)
@@ -1541,7 +1541,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			return approve.Payload{}, x, bad("a request is no longer pending; reload")
 		}
 		if pe.Kind == store.KindCFScope || pe.Kind == store.KindCFChange {
-			return approve.Payload{}, x, bad("approve a Cloudflare request with its mode")
+			return approve.Payload{}, x, bad("approve a Cloudflare request with its mode or hours")
 		}
 		if pe.Admin != nil {
 			if s.d.AdminPayload == nil {

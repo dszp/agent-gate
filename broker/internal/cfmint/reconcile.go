@@ -85,6 +85,24 @@ func (m *Manager) reconcile(ctx context.Context, sweep, force bool) {
 		m.lastSweep = now
 	}
 	m.extend(ctx, arm, now)
+	m.pruneChanges(now)
+}
+
+// pruneChanges forgets each change past its Until whose token record is
+// gone. Until then it stays, so a caller is told the change expired or was
+// locked rather than that it never existed.
+func (m *Manager) pruneChanges(now time.Time) {
+	st := m.d.Store.CF()
+	over := func(c store.CFChange, toks []store.CFToken) bool {
+		return !now.Before(c.Until) && !slices.ContainsFunc(toks, func(t store.CFToken) bool { return t.Mode == "change" && t.Change == c.ID })
+	}
+	if !slices.ContainsFunc(st.Changes, func(c store.CFChange) bool { return over(c, st.Tokens) }) {
+		return
+	}
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		s.Changes = slices.DeleteFunc(s.Changes, func(c store.CFChange) bool { return over(c, s.Tokens) })
+		return nil
+	})
 }
 
 // doomed is every daily or change record a pass deletes now.
@@ -225,10 +243,16 @@ func deleteWhy(t store.CFToken, arm ArmState, now time.Time) string {
 	return "marked for deletion"
 }
 
-// summaryFor is the audit scope summary of the approval a record was minted
-// from, while that approval stands.
+// summaryFor is the audit scope summary of the approval or change a record
+// was minted from, while it stands.
 func (m *Manager) summaryFor(t store.CFToken) string {
 	st := m.d.Store.CF()
+	if t.Mode == "change" {
+		if i := slices.IndexFunc(st.Changes, func(c store.CFChange) bool { return c.ID == t.Change }); i >= 0 {
+			return ChangeSummary(st.Changes[i], st.Minters[t.Minter])
+		}
+		return ""
+	}
 	if i := slices.IndexFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Project == t.Project }); i >= 0 {
 		return ScopeSummary(st.Scopes[i], st.Minters[t.Minter])
 	}
@@ -361,20 +385,23 @@ func status(err error) int {
 
 // dropIdle releases the holds that no longer have a reason: cleanup's, once
 // its minter has no daily or change record, and a change's, once the change
-// is gone or past its Until. A token's own hold goes only with its record,
-// in deleteOne, so a minter with a live token or a failed delete stays.
+// is gone, past its Until, locked or ended by a lock all. A token's own
+// hold goes only with its record, in deleteOne, so a minter with a live
+// token or a failed delete stays.
 func (m *Manager) dropIdle() {
 	st := m.d.Store.CF()
-	now := m.d.Now()
 	busy := map[string]bool{}
 	for _, t := range st.Tokens {
 		if t.Mode == "daily" || t.Mode == "change" {
 			busy[t.Minter] = true
 		}
 	}
+	// A change holds its minter until it ends, minted or not, so a failed
+	// mint can be retried with the seal closed (ruling F17).
+	arm := m.d.Arm()
 	liveChange := map[string]bool{}
 	for _, c := range st.Changes {
-		if now.Before(c.Until) {
+		if m.changeEnded(c, arm) == nil {
 			liveChange[ChangeReason(c.ID)] = true
 		}
 	}
@@ -399,7 +426,8 @@ func (m *Manager) dropIdle() {
 
 // Lock deletes the token recordID, or with "" every daily and change token,
 // and stops daily mints (for its project, or for all) until the next arm
-// epoch (ruling F16). Serving stops before Lock makes any network call: the
+// epoch (ruling F16). A change it covers is marked Locked and never minted
+// again, whether or not it had a token yet. Serving stops before Lock makes any network call: the
 // records are marked Deleting first. A delete Cloudflare refuses is kept
 // and retried by the next pass; Lock then returns an error naming how many.
 func (m *Manager) Lock(ctx context.Context, recordID string) error {
@@ -433,16 +461,28 @@ func (m *Manager) Lock(ctx context.Context, recordID string) error {
 	selected := func(t store.CFToken) bool {
 		return (recordID == "" && (t.Mode == "daily" || t.Mode == "change")) || t.ID == recordID
 	}
+	// A change covered by the lock ends for good, minted or not, so it is
+	// never minted again (ruling F16). A mint in flight checks Locked in
+	// its record write and discards its token.
+	lockedChange := func(c store.CFChange) bool {
+		return !c.Locked && (recordID == "" || (target.Mode == "change" && c.ID == target.Change))
+	}
 	var marked []store.CFToken
 	// A record written after this check saw the stop above and discards its
 	// token, so skipping the write when nothing matches loses nothing.
-	if slices.ContainsFunc(m.d.Store.CF().Tokens, selected) {
+	cur := m.d.Store.CF()
+	if slices.ContainsFunc(cur.Tokens, selected) || slices.ContainsFunc(cur.Changes, lockedChange) {
 		if err := m.d.Store.UpdateCF(func(s *store.CFState) error {
 			marked = nil
 			for i, t := range s.Tokens {
 				if selected(t) {
 					s.Tokens[i].Deleting = true
 					marked = append(marked, s.Tokens[i])
+				}
+			}
+			for i, c := range s.Changes {
+				if lockedChange(c) {
+					s.Changes[i].Locked = true
 				}
 			}
 			return nil

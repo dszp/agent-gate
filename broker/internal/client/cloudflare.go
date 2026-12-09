@@ -2,7 +2,9 @@ package client
 
 import (
 	"flag"
+	"fmt"
 	"io"
+	"os"
 	"os/exec"
 
 	"github.com/dszp/agent-gate/broker/internal/rpc"
@@ -14,16 +16,23 @@ const (
 	cfAccountVar = "CLOUDFLARE_ACCOUNT_ID"
 )
 
-const cfUsage = "usage: opgate cf run [--change <id>] [flags] -- <command> [args...] | opgate cf token [--change <id>] [flags]"
+const cfUsage = "usage: opgate cf run [--change <id>] [flags] -- <command> [args...] | opgate cf token [--change <id>] [flags] | opgate cf request --minter <name> [--hours <n>] -i <scope.json|->"
 
-// cf runs the Cloudflare subcommands. Both ask the daemon for the project's
-// deploy token (cf-token), or a per-change token with --change. The token is
-// printed (token) or put in a child's environment (run); never in stderr.
+// maxScopeFile is the largest scope the daemon accepts.
+const maxScopeFile = 16 << 10
+
+// cf runs the Cloudflare subcommands. token and run ask the daemon for the
+// project's deploy token (cf-token), or a per-change token with --change.
+// The token is printed (token) or put in a child's environment (run); never
+// in stderr. request asks for a per-change token.
 func (s *session) cf(args []string) error {
 	if len(args) == 0 {
 		return fail("unsupported", "%s", cfUsage)
 	}
 	sub, rest := args[0], args[1:]
+	if sub == "request" {
+		return s.cfRequest(rest)
+	}
 	var o opts
 	fs := s.flagSet("cf "+sub, &o)
 	change := fs.String("change", "", "")
@@ -98,4 +107,72 @@ func changeArgs(fs *flag.FlagSet, id string) ([]string, error) {
 		return nil, fail("unsupported", "--change needs a request ID")
 	}
 	return []string{"change", id}, nil
+}
+
+// cfRequest is "cf request": it sends a per-change scope with --minter and
+// --hours (none: the daemon's default) and returns as soon as the request is
+// queued. The request ID goes to stdout, so a script can pass it to opgate
+// wait and then to --change.
+func (s *session) cfRequest(args []string) error {
+	var o opts
+	fs := s.flagSet("cf request", &o)
+	minter := fs.String("minter", "", "")
+	hours := fs.String("hours", "", "")
+	in := fs.String("i", "", "")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch {
+	case len(pos) != 0, *minter == "", *in == "":
+		return fail("unsupported", "%s", cfUsage)
+	case set["hours"] && *hours == "":
+		return fail("unsupported", "--hours needs a number")
+	}
+	var r io.Reader = s.Stdin
+	if *in != "-" {
+		f, err := os.Open(*in)
+		if err != nil {
+			return fail("unsupported", "cannot read the scope: %v", err)
+		}
+		defer f.Close()
+		r = f
+	}
+	scope, err := io.ReadAll(io.LimitReader(r, maxScopeFile+1))
+	if err != nil {
+		return fail("unsupported", "cannot read the scope: %v", err)
+	}
+	if len(scope) > maxScopeFile {
+		return fail("bad_request", "the scope is larger than 16 KiB")
+	}
+	req := rpc.Req{Op: "cf-request", Args: []string{*minter, *hours}, Stdin: scope, CwdLabel: s.Cwd, Reason: s.reason()}
+	mf, root, err := s.openManifest(true)
+	if err != nil {
+		return err
+	}
+	defer mf.Close()
+	req.ProjectLabel = root
+	resp, err := s.call(req, mf)
+	if err != nil {
+		return err
+	}
+	if resp.RequestID == "" || (resp.Word != "not_approved" && !resp.OK) {
+		word := resp.Word
+		if word == "" {
+			word = "internal"
+		}
+		return &failure{word: word, detail: resp.Detail, page: resp.PageURL}
+	}
+	id := clean(resp.RequestID)
+	fmt.Fprintf(s.Stderr, "opgate: Cloudflare change requested as %s; approve it on the opgate page", id)
+	if resp.PageURL != "" {
+		fmt.Fprintf(s.Stderr, ":\n%s\n", clean(resp.PageURL))
+	} else {
+		fmt.Fprintln(s.Stderr, ".")
+	}
+	fmt.Fprintf(s.Stderr, "Learn the decision with: opgate wait %s\nThen use the token with: opgate cf run --change %s -- <command>\n", id, id)
+	_, err = fmt.Fprintln(s.Stdout, id)
+	return err
 }

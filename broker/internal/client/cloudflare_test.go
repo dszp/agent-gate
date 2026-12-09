@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -26,12 +28,18 @@ type cfRun struct {
 // Exec captured instead of replacing the test process.
 func runCF(t *testing.T, resp rpc.Resp, environ []string, args ...string) cfRun {
 	t.Helper()
+	return runCFIn(t, resp, "", environ, args...)
+}
+
+// runCFIn is runCF with stdin.
+func runCFIn(t *testing.T, resp rpc.Resp, stdin string, environ []string, args ...string) cfRun {
+	t.Helper()
 	h := &recordHandler{resp: resp}
 	sock := serve(t, h)
 	var out, errb bytes.Buffer
 	var r cfRun
 	r.code = Run(args, Env{
-		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errb, Cwd: project(t),
+		Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &errb, Cwd: project(t),
 		Getenv: func(k string) string {
 			return map[string]string{"OPGATE_SOCKET": sock, "OPGATE_REASON": "deploy the worker"}[k]
 		},
@@ -132,5 +140,63 @@ func TestCFRunUsage(t *testing.T) {
 		if r.code != rpc.ExitCode("unsupported") || r.execed || len(r.reqs) != 0 || !strings.HasPrefix(r.stderr, "opgate: unsupported: ") {
 			t.Errorf("%q: code %d execed %v reqs %d stderr %q", args, r.code, r.execed, len(r.reqs), r.stderr)
 		}
+	}
+}
+
+func TestCFRequestClient(t *testing.T) {
+	const scope = `{"zones":{"example.test":["DNS Write"]}}`
+	queued := rpc.Resp{Word: "not_approved", Detail: "approval requested", RequestID: "req-1", PageURL: "https://opgate.example/r/req-1"}
+	file := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(file, []byte(scope), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		stdin string
+		args  []string
+		hours string
+	}{
+		"file":     {"", []string{"cf", "request", "--minter", "main", "--hours", "3", "-i", file}, "3"},
+		"stdin":    {scope, []string{"cf", "request", "--minter", "main", "-i", "-"}, ""},
+		"waitless": {scope, []string{"cf", "request", "--minter", "main", "--wait", "5m", "-i", "-"}, ""},
+	} {
+		r := runCFIn(t, queued, c.stdin, nil, c.args...)
+		if r.code != 0 || r.stdout != "req-1\n" {
+			t.Fatalf("%s: code %d stdout %q stderr %q", name, r.code, r.stdout, r.stderr)
+		}
+		if !strings.Contains(r.stderr, "opgate wait req-1") || !strings.Contains(r.stderr, "\nhttps://opgate.example/r/req-1\n") {
+			t.Fatalf("%s: stderr %q", name, r.stderr)
+		}
+		if len(r.reqs) != 1 {
+			t.Fatalf("%s: requests %+v", name, r.reqs)
+		}
+		q := r.reqs[0]
+		if q.Op != "cf-request" || !slices.Equal(q.Args, []string{"main", c.hours}) || string(q.Stdin) != scope ||
+			q.Reason != "deploy the worker" || q.ProjectLabel == "" || q.Wait != 0 {
+			t.Fatalf("%s: req = %+v", name, q)
+		}
+	}
+	// Refusals come through with their words.
+	r := runCFIn(t, rpc.Resp{Word: "scope_denied", Detail: "permission group \"API Tokens Write\" is never granted"}, scope, nil,
+		"cf", "request", "--minter", "main", "-i", "-")
+	if r.code != 80 || r.stdout != "" || !strings.Contains(r.stderr, "scope_denied") {
+		t.Fatalf("denied: %+v", r)
+	}
+	for _, args := range [][]string{
+		{"cf", "request", "-i", "-"},                                    // no --minter
+		{"cf", "request", "--minter", "main"},                           // no -i
+		{"cf", "request", "--minter", "", "-i", "-"},                    // empty minter
+		{"cf", "request", "--minter", "main", "--hours", "", "-i", "-"}, // empty hours
+		{"cf", "request", "--minter", "main", "-i", "-", "extra"},
+		{"cf", "request", "--minter", "main", "-i", filepath.Join(t.TempDir(), "missing.json")},
+	} {
+		r := runCFIn(t, queued, scope, nil, args...)
+		if r.code != rpc.ExitCode("unsupported") || len(r.reqs) != 0 {
+			t.Errorf("%q: code %d reqs %d stderr %q", args, r.code, len(r.reqs), r.stderr)
+		}
+	}
+	// A scope over 16 KiB is refused before it is sent.
+	big := `{"zones":{"example.test":["` + strings.Repeat("x", 17<<10) + `"]}}`
+	if r := runCFIn(t, queued, big, nil, "cf", "request", "--minter", "main", "-i", "-"); r.code != rpc.ExitCode("bad_request") || len(r.reqs) != 0 {
+		t.Fatalf("big scope: code %d reqs %d", r.code, len(r.reqs))
 	}
 }
