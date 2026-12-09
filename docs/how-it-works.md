@@ -160,7 +160,7 @@ Agents get tokens through `opgate cf` in two ways:
 
 `opgate cf draft` reads the project's `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and prints a proposed `cloudflare` entry, so the agent doesn't have to guess permission group names. It grants nothing.
 
-A built-in deny list refuses permission groups for API tokens, account membership and roles, billing and user identity, in every scope and mode. If a deny entry matches no group in Cloudflare's current list, opgate refuses to mint for that minter until you look into it. A scope that names a denied group is refused with `scope_denied` before anything is queued. opgate checks again at every mint, so a deny entry you add later stops tokens you approved before it.
+A built-in deny list refuses permission groups for API tokens, account membership and roles, billing and user identity, in every scope and mode. If a deny entry matches no group in Cloudflare's current list, opgate refuses to mint for that minter until you look into it. A scope that names a denied group is refused with `scope_denied` before anything is queued. opgate checks again at every mint, so a deny entry you add later stops the next mint for a scope you approved before it. A token already minted runs until it ends; lock or revoke it to stop it sooner. If the minter check at arm fails, even on a timeout, opgate mints nothing for that minter until you arm again.
 
 Every minted token is named `opgate <host-label> <project> daily <date>`, `opgate <host-label> change <request-id>` or, for stored mode, `opgate <host-label> <project> stored <date>`, so you can spot it in the Cloudflare dashboard. Every mint, expiry change, delete and serve is in the audit log, which never holds a token value.
 
