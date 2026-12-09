@@ -250,7 +250,7 @@ func (m *Manager) mintChange(ctx context.Context, c store.CFChange, arm ArmState
 	summary := ChangeSummary(c, m.d.Store.CF().Minters[c.Minter])
 	event := audit.Event{Type: "cf-mint", Project: c.Project,
 		CF: &audit.CF{Minter: c.Minter, Scope: summary, Change: c.ID, Mode: "change", Expires: c.Until}}
-	if gerr := m.mintAllowed(cfg, c.Minter, policies); gerr != nil {
+	if gerr := m.mintAllowed(cfg, c.Minter, c.AccountID, policies); gerr != nil {
 		event.Result, event.Word, event.Detail = "failed", gerr.Word, gerr.Detail
 		m.d.Log(event)
 		return fail(gerr)

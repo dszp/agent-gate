@@ -507,3 +507,32 @@ func TestChangeMintFailedLockedByID(t *testing.T) {
 		t.Fatal("the locked change is still listed")
 	}
 }
+
+// A change approved for one account never mints in another.
+func TestChangeMintRefusedAfterAccountChange(t *testing.T) {
+	f, fake := cfChangeFixture(t)
+	row := requestChange(t, f, "main", "2", cfChangeScope)
+	fake.FailNextMethod("POST", 1, 502)
+	f.approve(f.key(), changeSelection(row, 2), nil)
+	eventually(t, "no mint failure recorded", func() bool {
+		c, _ := cfChange(f, row.ID)
+		return c.MintError != ""
+	})
+	posts := fake.Calls("POST", "/")
+	if err := f.b.store.UpdateCF(func(s *store.CFState) error {
+		for i := range s.Changes {
+			s.Changes[i].AccountID = "old-account"
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := changeToken(f, row.ID)
+	wantWord(t, r, "mint_failed")
+	if !strings.Contains(r.Detail, "main") || !strings.Contains(r.Detail, "account changed") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	if n := fake.Calls("POST", "/"); n != posts {
+		t.Fatalf("%d creates reached Cloudflare after the account changed", n-posts)
+	}
+}

@@ -1651,3 +1651,21 @@ func TestStartupCleanConfigFlagsNothing(t *testing.T) {
 		t.Fatalf("page: %+v", st)
 	}
 }
+
+// An approval made for one account never mints in another: a daily token
+// for an approval whose account is not the minter's now is refused.
+func TestDailyMintRefusedAfterAccountChange(t *testing.T) {
+	f, fake := cfApprovedFixture(t)
+	if err := f.b.store.UpdateCF(func(s *store.CFState) error { s.Scopes[0].AccountID = "old-account"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	f.arm()
+	r := cfToken(f)
+	wantWord(t, r, "mint_failed")
+	if !strings.Contains(r.Detail, "main") || !strings.Contains(r.Detail, "account changed") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	if n := fake.Calls("POST", "/"); n != 0 {
+		t.Fatalf("%d creates reached Cloudflare", n)
+	}
+}

@@ -66,8 +66,14 @@ func ScopeSummary(a store.CFScopeApproval, st store.CFMinterStatus) string {
 // approved policies is on the deny list as configured now. Approval checked
 // both against the config and the verification of its day; a reload that
 // adds a deny entry, or a verification that fails since, stops the next
-// mint here. It makes no network call.
-func (m *Manager) mintAllowed(cfg *config.Cloudflare, minter string, policies []cfapi.Policy) *Error {
+// mint here. It also refuses an approval or change made for another account
+// than an account minter's now (account is its stored AccountID, "" when it
+// names none): an approval made for one account never mints in another. It
+// makes no network call.
+func (m *Manager) mintAllowed(cfg *config.Cloudflare, minter, account string, policies []cfapi.Policy) *Error {
+	if mc := cfg.Minters[minter]; cfapi.Kind(mc.Kind) == cfapi.KindAccount && account != "" && account != mc.AccountID {
+		return &Error{"mint_failed", "the Cloudflare minter " + minter + "'s account changed since the approval; restore its account_id, or approve the scope again"}
+	}
 	st := m.d.Store.CF().Minters[minter]
 	if st.Status != "active" {
 		status := st.Status

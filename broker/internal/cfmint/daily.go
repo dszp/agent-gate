@@ -224,7 +224,7 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	summary := ScopeSummary(a, m.d.Store.CF().Minters[a.Minter])
 	event := audit.Event{Type: "cf-mint", Project: a.Project,
 		CF: &audit.CF{Minter: a.Minter, Scope: summary, Mode: "daily", Expires: arm.Until}}
-	if gerr := m.mintAllowed(cfg, a.Minter, policies); gerr != nil {
+	if gerr := m.mintAllowed(cfg, a.Minter, a.AccountID, policies); gerr != nil {
 		event.Result, event.Word, event.Detail = "failed", gerr.Word, gerr.Detail
 		m.d.Log(event)
 		return Served{}, gerr

@@ -237,7 +237,7 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 	if a.Lifetime <= 0 || !now.Before(expires) {
 		return fail(&Error{"expired", "the stored-mode approval's lifetime has passed; approve it again"})
 	}
-	if gerr := m.mintAllowed(cfg, a.Minter, policies); gerr != nil {
+	if gerr := m.mintAllowed(cfg, a.Minter, a.AccountID, policies); gerr != nil {
 		return fail(gerr)
 	}
 	tok := m.token(a.Minter)

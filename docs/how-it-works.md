@@ -176,7 +176,7 @@ On a host with both IPv4 and IPv6, the address the probe sees may belong to the 
 
 opgate deletes tokens through the minter that minted them, so it refuses a config reload that removes a minter, or changes its kind or account, while an approval, an unlocked change, a token or a stored item still uses it. Revoke or lock those first.
 
-opgate still starts when `items.toml` already lacks such a minter, or names another account for it, because refusing to start would block every secret. It keeps the records, sends no delete for a token made in the minter's old account (the new account would answer "not found", which opgate would take as deleted), logs one `cf-minter-missing` event per minter, and shows the minter on the page. To clear it, restore the minter in `items.toml` and reload, or revoke or lock what uses it.
+opgate still starts when `items.toml` already lacks such a minter, or names another account for it, because refusing to start would block every secret. It keeps the records, mints nothing for an approval or change made in the minter's old account (`mint_failed`), sends no delete for a token made there (the new account would answer "not found", which opgate would take as deleted), logs one `cf-minter-missing` event per minter, and shows the minter on the page. To clear it, restore the minter in `items.toml` and reload, or revoke or lock what uses it.
 
 ### Stored mode
 

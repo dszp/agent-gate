@@ -616,3 +616,26 @@ func TestStoredLegacyItemTokenIsOldest(t *testing.T) {
 	r.wantGone(t1)
 	r.wantGone(t2)
 }
+
+// A stored approval made for another account than the minter's now is not
+// refreshed: no token is created and the item is not written.
+func TestStoredRefreshRefusedAfterAccountChange(t *testing.T) {
+	r := newRig(t, allGroups...)
+	now, _, _ := r.storedLive("/home/x/proj")
+	_, before := r.vault.snapshot()
+	if err := r.st.UpdateCF(func(s *store.CFState) error { s.Scopes[0].AccountID = "old-account"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r.armedLong()
+	r.at(now, 0.81)
+	r.m.Reconcile(context.Background())
+	if r.posts() != 1 {
+		t.Fatalf("posts %d, want only the first mint", r.posts())
+	}
+	if _, after := r.vault.snapshot(); len(after) != len(before) {
+		t.Fatalf("item calls %v, want %v", after, before)
+	}
+	if e := r.st.CF().Scopes[0].StoredError; !strings.HasPrefix(e, "mint_failed: ") || !strings.Contains(e, "account changed") {
+		t.Fatalf("StoredError = %q", e)
+	}
+}
