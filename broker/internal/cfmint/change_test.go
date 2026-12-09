@@ -80,7 +80,7 @@ func TestMintChange(t *testing.T) {
 	if err != nil || s.Token == "" || s.RecordID != live[0].ID || s.AccountID != acct || !s.Expires.Equal(c.Until) {
 		t.Fatalf("served %+v %v", s, err)
 	}
-	if !r.fake.Can(s.Token, cfapi.GroupWorkersEditor, workerKey(t, "worker-a")) {
+	if !r.fake.Can(s.Token, cfapi.GroupWorkersScriptsWrite, accountKey) {
 		t.Fatal("the token cannot do what was approved")
 	}
 	// MintChange again does nothing.
@@ -250,16 +250,8 @@ func TestChangeLockDuringMint(t *testing.T) {
 	}
 }
 
-// workerKey is the nested resource key a token's policy names for worker.
-func workerKey(t *testing.T, worker string) string {
-	t.Helper()
-	_, nested := cfapi.WorkerResource(acct, worker)
-	for k := range nested {
-		return k
-	}
-	t.Fatal("no nested resource")
-	return ""
-}
+// accountKey is the resource key an account-level grant names.
+const accountKey = "com.cloudflare.api.account." + acct
 
 // A change token deleted by any path, not only a Lock (here a record marked
 // for deletion, as a failed earlier pass leaves it), is not minted again: a

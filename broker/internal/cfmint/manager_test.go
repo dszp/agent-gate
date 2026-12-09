@@ -154,7 +154,7 @@ func (r *rig) build() {
 	})
 }
 
-var allGroups = []string{cfapi.GroupWorkersEditor}
+var allGroups = []string{cfapi.GroupWorkersEditor, cfapi.GroupWorkersScriptsWrite}
 
 func (r *rig) status() store.CFMinterStatus { return r.st.CF().Minters["main"] }
 

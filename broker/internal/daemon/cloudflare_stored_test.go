@@ -252,7 +252,7 @@ func approveNewScope(t *testing.T, f *fixture, scope string, sel func(store.Pend
 }
 
 // A narrower scope: the Worker alone, no route on the zone.
-const cfNarrowScope = `{"minter":"main","workers":{"api":["Workers Editor"]}}`
+const cfNarrowScope = `{"minter":"main","account":["Workers Scripts Write"]}`
 
 func TestStoredRevokeDeletesTokenAndItem(t *testing.T) {
 	f, fake, logPath := storedApproved(t)

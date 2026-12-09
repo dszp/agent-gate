@@ -39,12 +39,13 @@ const (
 // the Cloudflare docs state; cfscope, the scope draft and the fake all read
 // these constants so a probe result changes one line.
 const (
-	GroupWorkersEditor      = "Workers Editor"       // owner probe 1
-	GroupWorkersRoutesWrite = "Workers Routes Write" // owner probe 1
-	GroupWorkersAdmin       = "Workers Admin"        // owner probe 1
-	GroupZoneRead           = "Zone Read"
-	GroupDNSWrite           = "DNS Write"
-	GroupAccessAppsWrite    = "Access: Apps and Policies Write"
+	GroupWorkersEditor       = "Workers Editor"        // owner probe 1
+	GroupWorkersRoutesWrite  = "Workers Routes Write"  // owner probe 1
+	GroupWorkersAdmin        = "Workers Admin"         // owner probe 1
+	GroupWorkersScriptsWrite = "Workers Scripts Write" // account-level; the form `cf draft` emits
+	GroupZoneRead            = "Zone Read"
+	GroupDNSWrite            = "DNS Write"
+	GroupAccessAppsWrite     = "Access: Apps and Policies Write"
 )
 
 // BuiltinDenyNames are the groups opgate never lets a minted token hold.
@@ -81,9 +82,13 @@ var builtinUserLevel = map[string]bool{
 func BuiltinUserLevel(name string) bool { return builtinUserLevel[name] }
 
 // WorkerResource is the policy resource that names one Worker script: an
-// account key mapping to a nested object. owner probe 2: this nesting is a
-// guess; if Cloudflare rejects it, mints fail closed with an error rather
-// than widening.
+// account key mapping to a nested object. Cloudflare rejected this form in
+// the first live mint (400 "Token creation request was rejected"), so
+// cfscope refuses the workers key and nothing calls this. The form a
+// dashboard-built token uses is {"com.cloudflare.api.account.<acct>":
+// {"com.cloudflare.edge.worker.script.<script id>": "*"}}, with the Worker's
+// 32-hex ID rather than its name, and four permission groups the account
+// minters cannot grant yet; re-enabling per-Worker scopes starts there.
 func WorkerResource(accountID, worker string) (key string, nested map[string]any) {
 	return "com.cloudflare.api.account." + accountID,
 		map[string]any{"com.cloudflare.api.account.worker.script." + worker: "*"}

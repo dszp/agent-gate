@@ -40,7 +40,7 @@ func (r *rig) armedLong() { r.setArm(time.Now().Add(365*24*time.Hour).Truncate(t
 // itemLive reports whether the item's credential is a live token.
 func (r *rig) itemLive(itemID string) bool {
 	items, _ := r.vault.snapshot()
-	return r.fake.Can(items[itemID].Credential, cfapi.GroupWorkersEditor, workerKey(r.t, "worker-a"))
+	return r.fake.Can(items[itemID].Credential, cfapi.GroupWorkersScriptsWrite, accountKey)
 }
 
 func TestStoredRefreshAt20Percent(t *testing.T) {

@@ -144,6 +144,11 @@ func (s *Scope) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// refuseWorkers is false only in cfscope's own tests, which still exercise
+// the per-Worker resolve path that stays for when Cloudflare's format is
+// confirmed.
+var refuseWorkers = true
+
 func (s Scope) validate() error {
 	if len(s.Accounts) == 0 {
 		return badf("scope grants nothing")
@@ -162,6 +167,21 @@ func (s Scope) validate() error {
 				return badf("account_id %s appears twice", a.AccountID)
 			}
 			seen[a.AccountID] = true
+		}
+		// Per-Worker scoping waits on a confirmed Cloudflare resource format:
+		// Cloudflare rejected the policy WorkerResource builds (400 "Token
+		// creation request was rejected") on the first live deploy. The
+		// WorkerResource and resolve paths stay for when it is confirmed;
+		// until then a non-empty workers key is refused here.
+		// Known path to re-enable it: a dashboard-built per-Worker token
+		// uses {"com.cloudflare.api.account.<acct>":
+		// {"com.cloudflare.edge.worker.script.<script id>": "*"}}, where
+		// <script id> is the Worker's 32-hex ID (for example
+		// 00000000000000000000000000000001), not its name, plus four
+		// permission groups the account minters' own grant does not hold,
+		// so minters cannot grant them yet.
+		if refuseWorkers && len(a.Workers) > 0 {
+			return badf("the workers key is not supported: Cloudflare rejects per-Worker tokens; use account: [\"%s\"] instead (it covers every Worker in the account)", cfapi.GroupWorkersScriptsWrite)
 		}
 		granted := 0
 		check := func(gs []string) error {
@@ -359,7 +379,7 @@ func (s Scope) Refs() []string {
 // particular, could be a deny-listed group in disguise.
 var knownNames = func() map[string]bool {
 	m := map[string]bool{}
-	for _, n := range []string{cfapi.GroupWorkersEditor, cfapi.GroupWorkersRoutesWrite, cfapi.GroupWorkersAdmin,
+	for _, n := range []string{cfapi.GroupWorkersEditor, cfapi.GroupWorkersRoutesWrite, cfapi.GroupWorkersAdmin, cfapi.GroupWorkersScriptsWrite,
 		cfapi.GroupZoneRead, cfapi.GroupDNSWrite, cfapi.GroupAccessAppsWrite} {
 		m[Normalize(n)] = true
 	}

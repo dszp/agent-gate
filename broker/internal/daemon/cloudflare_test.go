@@ -50,7 +50,7 @@ label = "Cloudflare: user"
 	f.stop()
 	f.start()
 	fake := cffake.New(t)
-	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor)
+	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor, cfapi.GroupWorkersScriptsWrite)
 	f.b.cfAPI = cfapi.NewHTTP(fake.URL(), nil)
 	return f, fake, token
 }
@@ -284,7 +284,7 @@ func TestEnrollCFMinterVerifyRunsWithoutBrokerLock(t *testing.T) {
 
 // A deploy scope a project might ask for: the Workers editor role on one
 // Worker and routes on one zone.
-const cfDeployScope = `{"minter":"main","workers":{"api":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"]}}`
+const cfDeployScope = `{"minter":"main","account":["Workers Scripts Write"],"zones":{"example.test":["Workers Routes Write"]}}`
 
 // cfScopeFixture is cfFixture with minter "main" enrolled and verified (so
 // its permission groups are cached), zone example.test known to the fake,
@@ -292,7 +292,7 @@ const cfDeployScope = `{"minter":"main","workers":{"api":["Workers Editor"]},"zo
 func cfScopeFixture(t *testing.T, scope string) (*fixture, *cffake.Server, string) {
 	t.Helper()
 	f, fake, _ := cfFixture(t)
-	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor, cfapi.GroupWorkersRoutesWrite, cfapi.GroupZoneRead)
+	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor, cfapi.GroupWorkersScriptsWrite, cfapi.GroupWorkersRoutesWrite, cfapi.GroupZoneRead)
 	zone := fake.AddZone(cfTestAccount, "example.test")
 	f.b.mu.Lock()
 	if err := f.b.seal.Unlock(nil, ""); err != nil {
@@ -386,7 +386,7 @@ func TestScopeQueuedNotApproved(t *testing.T) {
 }
 
 func TestScopeNoMinter(t *testing.T) {
-	f, _, _ := cfScopeFixture(t, `{"minter":"nope","workers":{"api":["Workers Editor"]}}`)
+	f, _, _ := cfScopeFixture(t, `{"minter":"nope","account":["Workers Scripts Write"]}`)
 	r := cfToken(f)
 	wantWord(t, r, "not_found")
 	if r.Detail != `no Cloudflare minter "nope"` {
@@ -417,7 +417,7 @@ func TestScopeDeniedNotQueued(t *testing.T) {
 		}
 	}
 	// A denied group beside allowed ones still refuses the whole scope.
-	setCFManifest(t, f, `{"minter":"main","workers":{"api":["Workers Editor"]},"account":["Billing Read"]}`)
+	setCFManifest(t, f, `{"minter":"main","account":["Workers Scripts Write","Billing Read"]}`)
 	wantWord(t, cfToken(f), "scope_denied")
 	if n := len(f.b.store.Pending()); n != 0 {
 		t.Fatalf("%d rows queued", n)
@@ -443,7 +443,7 @@ func TestScopeDeniedNoGroupCache(t *testing.T) {
 		t.Fatalf("%d rows queued", n)
 	}
 	// A known name queues even before the minter is verified.
-	setCFManifest(t, f, `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	setCFManifest(t, f, `{"minter":"main","account":["Workers Scripts Write"]}`)
 	wantWord(t, cfToken(f), "not_approved")
 }
 
@@ -455,7 +455,7 @@ func TestScopeUnknownGroupRefused(t *testing.T) {
 		t.Fatalf("detail %q", r.Detail)
 	}
 	// A zone group on a Worker would be a broad grant on a narrow line.
-	setCFManifest(t, f, `{"minter":"main","workers":{"api":["DNS Write"]}}`)
+	setCFManifest(t, f, `{"minter":"main","account":["DNS Write"]}`)
 	wantWord(t, cfToken(f), "scope_unsupported")
 	if n := len(f.b.store.Pending()); n != 0 {
 		t.Fatalf("%d rows queued", n)
@@ -519,7 +519,7 @@ func TestScopeApproveResolves(t *testing.T) {
 	}
 	events := eventsOf(t, f, "cf-scope-approve")
 	if len(events) != 1 || events[0].CF == nil || events[0].CF.Minter != "main" || events[0].Project != "/example" ||
-		!strings.Contains(events[0].CF.Scope, "Workers Editor") || !strings.Contains(events[0].CF.Scope, "example.test") ||
+		!strings.Contains(events[0].CF.Scope, "Workers Scripts Write") || !strings.Contains(events[0].CF.Scope, "example.test") ||
 		events[0].Passkey == "" {
 		t.Fatalf("approve audit: %+v", events)
 	}
@@ -601,7 +601,7 @@ func TestScopeChanged(t *testing.T) {
 	until, epoch, all := f.b.grants.ArmState()
 	addCFToken(t, f, store.CFToken{ID: "tok-1", Minter: "main", Project: "/example", Mode: "daily", Expires: until, ArmEpoch: epoch, AllEpoch: all})
 
-	wider := `{"minter":"main","workers":{"api":["Workers Editor"],"web":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"]}}`
+	wider := `{"minter":"main","account":["Workers Scripts Write","Workers Editor"],"zones":{"example.test":["Workers Routes Write"]}}`
 	setCFManifest(t, f, wider)
 	r := cfToken(f)
 	wantWord(t, r, "scope_changed")
@@ -821,7 +821,7 @@ func TestScopeCommitWriteFailureFinishesCommit(t *testing.T) {
 func TestScopeOnePerProject(t *testing.T) {
 	f, _, _ := cfScopeFixture(t, cfDeployScope)
 	wantWord(t, cfToken(f), "not_approved")
-	setCFManifest(t, f, `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+	setCFManifest(t, f, `{"minter":"main","account":["Workers Scripts Write"]}`)
 	wantWord(t, cfToken(f), "not_approved")
 	rows := cfRows(f)
 	if len(rows) != 2 {
@@ -868,7 +868,7 @@ func TestScopeChangedWaitExpires(t *testing.T) {
 	f, _, _ := cfScopeFixture(t, cfDeployScope)
 	wantWord(t, cfToken(f), "not_approved")
 	approveCF(t, f, cfRows(f)[0])
-	setCFManifest(t, f, `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+	setCFManifest(t, f, `{"minter":"main","account":["Workers Scripts Write"]}`)
 
 	// The wait itself expires.
 	wantWord(t, f.send(rpc.Req{Op: "cf-token", Wait: 200 * time.Millisecond}), "scope_changed")
@@ -956,7 +956,7 @@ func TestCFTokenServed(t *testing.T) {
 		t.Fatalf("cf-serve events: %+v", serves)
 	}
 	// Each cf event names the scope and the expiry, like cf-mint does.
-	if c := serves[0].CF; !strings.Contains(c.Scope, "Workers Editor") || !strings.Contains(c.Scope, "example.test") ||
+	if c := serves[0].CF; !strings.Contains(c.Scope, "Workers Scripts Write") || !strings.Contains(c.Scope, "example.test") ||
 		c.Mode != "daily" || c.Expires.IsZero() {
 		t.Fatalf("cf-serve fields: %+v", *c)
 	}

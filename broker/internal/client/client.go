@@ -469,6 +469,17 @@ func (s *session) simple(req rpc.Req, o opts, needProject bool, onOK func(rpc.Re
 		}
 		return exitStatus(rpc.ExitCode("not_approved"))
 	}
+	if req.Wait == 0 && resp.RequestID != "" && word == "scope_changed" {
+		// The manifest's entry differs from the approval and a new request
+		// is queued; the owner needs its link as much as for not_approved.
+		fmt.Fprintf(s.Stderr, "opgate: scope_changed: %s; queued as request %s", clean(resp.Detail), clean(resp.RequestID))
+		if resp.PageURL != "" {
+			fmt.Fprintf(s.Stderr, "\nApprove the request at:\n%s\n", clean(resp.PageURL))
+		} else {
+			fmt.Fprintln(s.Stderr, "; approve on the opgate page")
+		}
+		return exitStatus(rpc.ExitCode("scope_changed"))
+	}
 	if word == "" {
 		word = "internal"
 	}

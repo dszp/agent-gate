@@ -13,9 +13,9 @@ import (
 // mint, not only at approval: a reload that adds a deny entry, or a
 // verification that fails, stops the next mint before it reaches Cloudflare.
 
-func (r *rig) denyWorkersEditor() {
+func (r *rig) denyScriptsWrite() {
 	cfg := *r.cfg
-	cfg.Deny = []string{"Workers Editor"}
+	cfg.Deny = []string{"Workers Scripts Write"}
 	r.cfg = &cfg
 }
 
@@ -34,9 +34,9 @@ func TestDailyMintRefusesDeniedGroupAfterReload(t *testing.T) {
 	r := newRig(t, allGroups...)
 	r.armed()
 	a := r.approval("/home/x/proj", "", workerScope)
-	r.denyWorkersEditor()
+	r.denyScriptsWrite()
 	_, err := r.m.Daily(context.Background(), a)
-	wantMintErr(t, err, "scope_denied", "Workers Editor")
+	wantMintErr(t, err, "scope_denied", "Workers Scripts Write")
 	if r.posts() != 0 {
 		t.Fatalf("a denied scope reached Cloudflare: %d posts", r.posts())
 	}
@@ -58,9 +58,9 @@ func TestChangeMintRefusesDeniedGroupAfterReload(t *testing.T) {
 	r := newRig(t, allGroups...)
 	r.armed()
 	r.change("req-1", "/home/x/proj", 2*time.Hour)
-	r.denyWorkersEditor()
+	r.denyScriptsWrite()
 	err := r.m.MintChange(context.Background(), "req-1")
-	wantMintErr(t, err, "scope_denied", "Workers Editor")
+	wantMintErr(t, err, "scope_denied", "Workers Scripts Write")
 	if r.posts() != 0 {
 		t.Fatalf("a denied scope reached Cloudflare: %d posts", r.posts())
 	}
@@ -86,7 +86,7 @@ func TestStoredRefreshRefusesDeniedGroupAfterReload(t *testing.T) {
 	now, oldID, _ := r.storedLive("/home/x/proj")
 	r.armedLong()
 	r.at(now, 0.9)
-	r.denyWorkersEditor()
+	r.denyScriptsWrite()
 	r.m.Reconcile(context.Background())
 	if r.posts() != 1 {
 		t.Fatalf("a denied scope reached Cloudflare: %d posts", r.posts())

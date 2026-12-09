@@ -58,10 +58,6 @@ func (s *session) cfDraft(args []string) error {
 	for _, n := range notes {
 		fmt.Fprintln(s.Stderr, "opgate: "+clean(n))
 	}
-	a := scope.Accounts[0]
-	if len(a.Workers)+len(a.Zones) == 0 {
-		return fail("bad_request", "the wrangler config has no worker name or route to draft a scope from")
-	}
 	var out bytes.Buffer
 	if err := json.Indent(&out, scope.Canonical(), "", "  "); err != nil {
 		return fail("internal", "cannot format the draft: %v", err)
@@ -126,6 +122,18 @@ func wranglerOf(m map[string]any) cfscope.WranglerConfig {
 		w.Bindings = append(w.Bindings, bindingsOf("queues", q["producers"])...)
 	}
 	sort.Strings(w.Bindings)
+	for _, e := range listOf(m["d1_databases"]) {
+		if em, ok := e.(map[string]any); ok {
+			if b, _ := em["binding"].(string); b != "" {
+				if id, _ := em["database_id"].(string); id == "" {
+					if w.D1NoID == nil {
+						w.D1NoID = map[string]bool{}
+					}
+					w.D1NoID["d1_databases "+b] = true
+				}
+			}
+		}
+	}
 	if envs, ok := m["env"].(map[string]any); ok {
 		w.Envs = map[string]cfscope.WranglerConfig{}
 		for name, e := range envs {

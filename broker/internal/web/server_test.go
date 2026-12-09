@@ -1752,6 +1752,7 @@ func cfEnv(t *testing.T, mods ...func(*config.Cloudflare)) *env {
 	acct, zone := []string{"com.cloudflare.api.account"}, []string{"com.cloudflare.api.account.zone"}
 	groups := []store.CFGroup{
 		{ID: "pg-workers-editor", Name: "Workers Editor", Scopes: acct},
+		{ID: "pg-workers-scripts-write", Name: "Workers Scripts Write", Scopes: acct},
 		{ID: "pg-workers-routes-write", Name: "Workers Routes Write", Scopes: zone},
 		{ID: "pg-dns-write", Name: "DNS Write", Scopes: zone},
 	}
@@ -1813,7 +1814,7 @@ func lineFor(t *testing.T, lines []cfLineJSON, group string) cfLineJSON {
 // used an ID), every resource by name, and marks broad grants.
 func TestCFPendingView(t *testing.T) {
 	e := cfEnv(t)
-	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["pg-workers-editor"]},"account":["Workers Editor"],"zones":{"example.test":["Workers Routes Write"]}}`)
+	row := e.cfRow("/work/site", `{"minter":"main","account":["pg-workers-editor","Workers Editor"],"zones":{"example.test":["Workers Routes Write"]}}`)
 	var st struct {
 		Pending []struct {
 			ID        string      `json:"id"`
@@ -1840,7 +1841,7 @@ func TestCFPendingView(t *testing.T) {
 		t.Fatalf("lines = %+v", v.Lines)
 	}
 	editor := lineFor(t, v.Lines, "Workers Editor")
-	if !slices.Contains(editor.Resources, cfAccount+" worker api") || !slices.Contains(editor.Resources, cfAccount+" account") {
+	if !slices.Equal(editor.Resources, []string{cfAccount + " account"}) {
 		t.Errorf("editor resources = %v", editor.Resources)
 	}
 	if !slices.Contains(editor.Broad, "all Workers") || !slices.Contains(editor.Broad, "account-level write") {
@@ -1857,7 +1858,7 @@ func TestCFPendingView(t *testing.T) {
 func TestCFSummaryLines(t *testing.T) {
 	e := cfEnv(t)
 	e.withPasskey()
-	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"],"other.test":["DNS Write"]}}`)
+	row := e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write"],"zones":{"example.test":["Workers Routes Write"],"other.test":["DNS Write"]}}`)
 	var b struct {
 		Payload string `json:"payload"`
 		PRFSalt string `json:"prfSalt"`
@@ -1884,10 +1885,10 @@ func TestCFSummaryLines(t *testing.T) {
 	}
 	slices.Sort(groups)
 	slices.Sort(resources)
-	if !slices.Equal(groups, []string{"DNS Write", "Workers Editor", "Workers Routes Write"}) {
+	if !slices.Equal(groups, []string{"DNS Write", "Workers Routes Write", "Workers Scripts Write"}) {
 		t.Errorf("groups = %v", groups)
 	}
-	if !slices.Equal(resources, []string{cfAccount + " worker api", cfAccount + " zone example.test", cfAccount + " zone other.test"}) {
+	if !slices.Equal(resources, []string{cfAccount + " account", cfAccount + " zone example.test", cfAccount + " zone other.test"}) {
 		t.Errorf("resources = %v", resources)
 	}
 	for _, want := range []string{`"pending":["` + row.ID + `"]`, `"digest":"` + row.Digest + `"`, `"mode":"daily"`, `"kind":"scope"`} {
@@ -1904,7 +1905,7 @@ func TestCFSummaryLines(t *testing.T) {
 // digest the owner saw must be the row's.
 func TestCFDigestMismatchRefused(t *testing.T) {
 	e := cfEnv(t)
-	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	row := e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write"]}`)
 	stale := cfSelOf(row)
 	stale["cf"] = map[string]any{row.ID: map[string]string{"mode": "daily", "digest": strings.Repeat("0", 64)}}
 	if w := e.do(http.MethodPost, "/api/begin", stale); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "changed since the page showed it") {
@@ -1937,7 +1938,7 @@ func TestCFDigestMismatchRefused(t *testing.T) {
 // be approved.
 func TestCFUnresolvedRefused(t *testing.T) {
 	e := cfEnv(t)
-	row := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Teleport Write"]}}`)
+	row := e.cfRow("/work/site", `{"minter":"main","account":["Workers Teleport Write"]}`)
 	w := e.do(http.MethodPost, "/api/begin", cfSelOf(row))
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Workers Teleport Write") {
 		t.Fatalf("begin: %d %s", w.Code, w.Body.String())
@@ -1945,7 +1946,7 @@ func TestCFUnresolvedRefused(t *testing.T) {
 	if err := e.st.UpdateCF(func(s *store.CFState) error { s.Minters = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	ok := e.cfRow("/work/other", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	ok := e.cfRow("/work/other", `{"minter":"main","account":["Workers Scripts Write"]}`)
 	if w := e.do(http.MethodPost, "/api/begin", cfSelOf(ok)); w.Code != http.StatusBadRequest {
 		t.Fatalf("begin without a verified minter: %d %s", w.Code, w.Body.String())
 	}
@@ -1986,8 +1987,8 @@ func TestCFRevokeSelection(t *testing.T) {
 // Two scope requests for one project cannot be approved together.
 func TestCFOnePerProject(t *testing.T) {
 	e := cfEnv(t)
-	a := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
-	b := e.cfRow("/work/site", `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+	a := e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write"]}`)
+	b := e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write","Workers Editor"]}`)
 	sel := map[string]any{"cf": map[string]any{
 		a.ID: map[string]string{"mode": "daily", "digest": a.Digest},
 		b.ID: map[string]string{"mode": "daily", "digest": b.Digest},
@@ -2071,7 +2072,7 @@ func TestCFChangeRow(t *testing.T) {
 		}
 	}
 	// A scope row takes a mode, never hours.
-	scopeRow := e.cfRow("/work/other", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	scopeRow := e.cfRow("/work/other", `{"minter":"main","account":["Workers Scripts Write"]}`)
 	if w := e.do(http.MethodPost, "/api/begin", map[string]any{"cf": map[string]any{scopeRow.ID: map[string]any{"mode": "daily", "digest": scopeRow.Digest, "hours": 2}}}); w.Code != http.StatusBadRequest {
 		t.Errorf("hours on a scope row: %d %s", w.Code, w.Body.String())
 	}
@@ -2098,7 +2099,7 @@ func TestCFChangeRow(t *testing.T) {
 	sel := map[string]any{"cf": map[string]any{
 		row.ID: map[string]any{"digest": row.Digest, "hours": 1},
 	}}
-	same := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	same := e.cfRow("/work/site", `{"minter":"main","account":["Workers Scripts Write"]}`)
 	sel["cf"].(map[string]any)[same.ID] = map[string]any{"mode": "daily", "digest": same.Digest}
 	e.json(e.do(http.MethodPost, "/api/begin", sel), http.StatusOK, nil)
 }

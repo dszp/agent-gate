@@ -173,20 +173,20 @@ OPGATE_REASON="deploy the api worker" opgate cf run -- wrangler deploy
 
 The owner approves a scope once; after that, `cf run` works whenever the daily arm is on. To ask for one:
 
-1. Run `opgate cf draft` in the project. It reads `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and prints a `cloudflare` entry on stdout: the Workers Editor role on the Worker, and Workers Routes Write on each route's zone. It also prints notes on stderr. Read them: a zone guessed from a route's host may be wrong, and bindings (KV, D1, R2) need no permission to deploy. Add `--env <name>` for an environment, or `--minter <name>` if the minter is not `main`. Drafting grants nothing.
+1. Run `opgate cf draft` in the project. It reads `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and prints a `cloudflare` entry on stdout: Workers Scripts Write on the account, and Workers Routes Write on each route's zone. The account grant covers every Worker in the account, because Cloudflare's per-Worker scoping isn't usable yet. The command also prints notes on stderr. Read them: a zone guessed from a route's host may be wrong, and KV and R2 bindings need no permission to deploy. A D1 binding with a `database_id` needs none either. If it has only `database_name`, wrangler looks the database up through the API at deploy and fails with Authentication error 10000; add `database_id` to the config, or add "D1 Read" to `account`. Add `--env <name>` for an environment, or `--minter <name>` if the minter is not `main`. Drafting grants nothing.
 2. Put the entry under the `cloudflare` key of `.agents/vault.json`:
 
    ```json
    {
      "cloudflare": {
        "minter": "main",
-       "workers": { "<worker-name>": ["Workers Editor"] },
+       "account": ["Workers Scripts Write"],
        "zones": { "example.com": ["Workers Routes Write"] }
      }
    }
    ```
 
-   The keys are `minter`, `workers` and `zones` (each maps a name to permission-group names), `account` and `all_zones` (lists of group names that apply to the whole account or every zone), and `account_id`. A minter of kind `user` needs `account_id` in a project scope. Ask only for what the deploy needs: opgate never widens a scope, and the page marks broad grants for the owner.
+   The keys are `minter`, `zones` (maps a zone name to permission-group names), `account` and `all_zones` (lists of group names that apply to the whole account or every zone), and `account_id`. A `workers` key is refused with `bad_request`. A minter of kind `user` needs `account_id` in a project scope. Ask only for what the deploy needs: opgate never widens a scope, and the page marks broad grants for the owner.
 3. Run `cf run` with `OPGATE_REASON` set. The first run answers `not_approved` and queues the scope. Give the owner the link, as in [Tell the owner, with the link](#tell-the-owner-with-the-link), and run `opgate wait <request-id>`.
 4. When the owner approves, run `cf run` again. Without the daily arm it answers `locked`; ask for the arm as in [Ask the owner to unlock](#ask-the-owner-to-unlock).
 
