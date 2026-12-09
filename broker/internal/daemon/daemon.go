@@ -489,15 +489,18 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 		b.grants.Lock(grants.All())
 		b.cancelOpenIfChanged()
 		b.clearOnce()
-		b.mu.Unlock()
-		// Minted tokens end with the broker. The minters are already in
-		// memory, so this needs no seal; it runs without b.mu (a network
-		// call) and after the lock above, so a mint still in flight is
-		// discarded rather than recorded.
-		cfCtx, cfCancel := context.WithTimeout(context.Background(), cfShutdownTimeout)
-		_ = b.cf.Lock(cfCtx, "")
-		cfCancel()
-		b.mu.Lock()
+		if b.cfCfg.Load().Active() {
+			// Minted tokens end with the broker. The minters are already
+			// in memory, so this needs no seal; it runs without b.mu (a
+			// network call) and after the lock above, so a mint still in
+			// flight is discarded rather than recorded. A host with no
+			// minter keeps b.mu from the lock to the seal, as before.
+			b.mu.Unlock()
+			cfCtx, cfCancel := context.WithTimeout(context.Background(), cfShutdownTimeout)
+			_ = b.cf.Lock(cfCtx, "")
+			cfCancel()
+			b.mu.Lock()
+		}
 		b.seal.Lock()
 		b.mu.Unlock()
 		wg.Wait()
