@@ -214,6 +214,9 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (out storedOut,
 		event.Result, event.Word, event.Detail = "failed", me.Word, me.Detail
 		m.d.Log(event)
 		m.setStoredError(a, me)
+		if job.replaces == "" {
+			m.rewriteLater(a)
+		}
 		return out, me
 	}
 	cfg := m.d.Config()
@@ -398,6 +401,24 @@ func (m *Manager) markRewrite(a store.CFScopeApproval, id string) {
 			return nil
 		}
 		s.Scopes[j].StoredToken, s.Scopes[j].StoredRewrite = id, true
+		return nil
+	})
+}
+
+// rewriteLater marks a's item for a rewrite after an approval's own mint
+// failed while the item still holds a live token, such as the token a
+// lifetime-only re-approval kept: the next armed pass then refreshes it,
+// whatever its expiry, instead of waiting for a fifth of its lifetime. An
+// item with no live token is retried by the pass without it.
+func (m *Manager) rewriteLater(a store.CFScopeApproval) {
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		j, ok := storedStands(s, a)
+		if !ok || s.Scopes[j].StoredItem == "" || s.Scopes[j].StoredRewrite {
+			return nil
+		}
+		if _, live := itemToken(s.Tokens, s.Scopes[j]); live {
+			s.Scopes[j].StoredRewrite = true
+		}
 		return nil
 	})
 }
@@ -592,8 +613,13 @@ func (m *Manager) retryItems(ctx context.Context) {
 }
 
 // refreshStored refreshes each stored token that is due, while the arm is
-// on. A refresh that fails is tried again after SweepEvery, so a failing
-// write does not mint a token on every wake. Needs storedMu.
+// on, and mints again for an approval whose item holds no live token of
+// its own: its first mint failed or stopped (a restart mid-mint), or the
+// token it kept was retired by a re-approval with a shorter lifetime. A
+// mint that fails is tried again after SweepEvery, so a failing write does
+// not mint a token on every wake; one refused as expired is not tried
+// again. An approval is left alone until its own mint, started at
+// approval, has finished or timed out. Needs storedMu.
 func (m *Manager) refreshStored(ctx context.Context) {
 	if m.d.Arm().Until.IsZero() {
 		return
@@ -601,11 +627,18 @@ func (m *Manager) refreshStored(ctx context.Context) {
 	now := m.d.Now()
 	st := m.d.Store.CF()
 	for _, a := range st.Scopes {
-		if a.Mode != "stored" || a.StoredItem == "" || now.Before(m.refRetry[a.Project]) {
+		if a.Mode != "stored" || now.Before(m.refRetry[a.Project]) || now.Before(a.ApprovedAt.Add(storedTimeout)) {
 			continue
 		}
 		t, ok := itemToken(st.Tokens, a)
-		if !ok || !refreshDue(a, t, now) {
+		replaces, hold := "", "retry "+a.Project
+		switch {
+		case a.StoredItem != "" && ok:
+			if !refreshDue(a, t, now) {
+				continue
+			}
+			replaces, hold = t.ID, "refresh "+t.ID
+		case strings.HasPrefix(a.StoredError, "expired: "):
 			continue
 		}
 		failed := func(me *Error) {
@@ -621,7 +654,6 @@ func (m *Manager) refreshStored(ctx context.Context) {
 			}
 			continue
 		}
-		hold := "refresh " + t.ID
 		if err := m.Load(a.Minter, hold); err != nil {
 			zero(sa)
 			var me *Error
@@ -634,7 +666,7 @@ func (m *Manager) refreshStored(ctx context.Context) {
 		// cannot cut a later one off mid-write.
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storedTimeout)
 		err = m.Stored(rctx, StoredJob{Project: a.Project, Minter: a.Minter, Hold: hold, Vault: a.Vault, ApprovedAt: a.ApprovedAt,
-			SAToken: sa, replaces: t.ID})
+			SAToken: sa, replaces: replaces})
 		cancel()
 		if err != nil {
 			m.refRetry[a.Project] = now.Add(SweepEvery)

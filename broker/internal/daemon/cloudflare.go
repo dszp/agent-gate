@@ -817,7 +817,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 					Detail: a.d.ID, CF: &audit.CF{Minter: a.d.Minter, Scope: a.summary, Change: a.d.ID, Mode: "change", Expires: c.Until}})
 				continue
 			}
-			item, itemToken := "", ""
+			item, itemToken, rewrite := "", "", false
 			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.d.Project }); i >= 0 {
 				prev := s.Scopes[i]
 				// A daily token outlives neither a new scope nor a move to
@@ -827,14 +827,18 @@ func (b *broker) commitCF(plan *applyPlan) error {
 				}
 				// The same vault keeps its item: the new token is written
 				// over the old one. The old token goes now unless the new
-				// approval is the same scope, minter and vault; then the
-				// new mint retires it once its own token is written.
+				// approval is the same scope, minter and vault, with a
+				// lifetime no shorter; then the new mint retires it once
+				// its own token is written, and an unclear write still to
+				// redo stays marked for the pass.
 				sameVault := prev.Mode == "stored" && a.d.Mode == "stored" && prev.Vault == a.d.Vault
 				if sameVault {
 					item, itemToken = prev.StoredItem, prev.StoredToken
 				}
-				if !sameVault || prev.Digest != a.d.Digest || prev.Minter != a.d.Minter {
+				if !sameVault || prev.Digest != a.d.Digest || prev.Minter != a.d.Minter || a.d.Lifetime < prev.Lifetime {
 					dropStored(prev, sameVault, false)
+				} else {
+					rewrite = prev.StoredRewrite
 				}
 				s.Scopes = slices.Delete(s.Scopes, i, i+1)
 			}
@@ -845,6 +849,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 			event := &audit.CF{Minter: a.d.Minter, Scope: a.summary, Mode: a.d.Mode}
 			if a.d.Mode == "stored" {
 				approved.Vault, approved.Lifetime, approved.StoredItem, approved.StoredToken = a.d.Vault, a.d.Lifetime, item, itemToken
+				approved.StoredRewrite = rewrite
 				event.Vault, event.Item, event.Expires = a.d.Vault, item, now.Add(a.d.Lifetime)
 				stored = append(stored, cfStoredStart{row: a.d.ID, approval: approved})
 			}

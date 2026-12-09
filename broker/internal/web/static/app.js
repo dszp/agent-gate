@@ -579,7 +579,8 @@ function renderCloudflare() {
       sc.mode === 'stored' && el('div', { class: 'meta' }, [sc.vault && `Vault ${sc.vault}`, sc.lifetime, sc.expires && `ends ${day(sc.expires)}`].filter(Boolean).join(' · ')),
       sc.item && el('div', {}, 'Ref ', field('code', 'ref', sc.item)),
       sc.item && el('p', { class: 'hint' }, "List this ref in the project's secrets to use the token."),
-      sc.mode === 'stored' && !sc.item && !sc.storedError && el('p', { class: 'hint' }, 'The token is being written to the vault.'),
+      // A first mint that stopped (a restart) is retried by the next armed pass.
+      sc.mode === 'stored' && !sc.item && el('p', { class: 'hint' }, 'The token is not written to the vault yet.'),
       sc.storedError && el('div', { class: 'bad' }, `Last failure: ${sc.storedError}`),
       sc.filterMismatch && el('p', { class: 'hint' }, "The minter's IP filter changed since this token was minted."),
       el('div', { class: 'cf' }, cfLines(sc))));

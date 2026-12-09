@@ -435,3 +435,98 @@ func TestOpClassUnclear(t *testing.T) {
 		t.Fatalf("exit 1 -> %+v", wf)
 	}
 }
+
+// reapproveStored commits a re-approval of the project's stored scope that
+// changes only the lifetime, as an approval's commit does: under b.mu, with
+// the seal open.
+func reapproveStored(t *testing.T, f *fixture, days int) {
+	t.Helper()
+	a, ok := f.b.cfApprovalLocked("/example")
+	if !ok {
+		t.Fatal("no approval")
+	}
+	plan := &applyPlan{cf: []cfApproved{{
+		d: approve.CFDecision{ID: "re-" + a.Digest[:8], Kind: "scope", Project: a.Project, Minter: a.Minter, Digest: a.Digest,
+			Mode: "stored", Vault: a.Vault, Lifetime: time.Duration(days) * 24 * time.Hour},
+		origin: a.Origin, account: a.AccountID, scope: a.Scope, policies: a.Policies,
+	}}}
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer f.b.seal.Lock()
+	if err := f.b.commitCF(plan); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A shorter lifetime ends the old, longer-lived token at once, as a new
+// scope would; the item stays and the new mint writes it.
+func TestStoredShorterLifetimeRetiresOld(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	old := fake.Live()[0].ID
+	reapproveStored(t, f, 10)
+	// Marked in the commit's own write: never served past the decision.
+	for _, tok := range f.b.store.CF().Tokens {
+		if tok.ID == old && !tok.Deleting {
+			t.Fatal("the old token was not marked at commit")
+		}
+	}
+	eventually(t, "the old token was not replaced", func() bool {
+		live := fake.Live()
+		a, _ := f.b.cfApprovalLocked("/example")
+		return len(live) == 1 && live[0].ID != old && a.StoredToken == live[0].ID
+	})
+	a, _ := f.b.cfApprovalLocked("/example")
+	if a.Lifetime != 10*24*time.Hour || a.StoredItem != storedItemID {
+		t.Fatalf("approval = %+v", a)
+	}
+	if !fake.Live()[0].ExpiresOn.Before(a.ApprovedAt.Add(11 * 24 * time.Hour)) {
+		t.Fatalf("new token expires %v", fake.Live()[0].ExpiresOn)
+	}
+	if calls := opCalls(t, logPath); hasCall(calls, deleteStoredItem) {
+		t.Fatalf("the item was deleted: %q", calls)
+	}
+	eventually(t, "the old record is still there", func() bool {
+		toks := f.b.store.CF().Tokens
+		return len(toks) == 1 && toks[0].ID != old
+	})
+}
+
+// If the shorter re-approval's mint fails, the old token is gone all the
+// same and the item holds no live token: the next armed pass mints again.
+func TestStoredShorterLifetimeFailedMintRetried(t *testing.T) {
+	f, fake, _ := storedApproved(t)
+	old := fake.Live()[0].ID
+	fake.FailNextMethod("POST", 1, 502)
+	reapproveStored(t, f, 10)
+	eventually(t, "no mint failure recorded", func() bool {
+		a, _ := f.b.cfApprovalLocked("/example")
+		return strings.Contains(a.StoredError, "502")
+	})
+	eventually(t, "the old token is still live", func() bool { return len(fake.Live()) == 0 })
+	// The approval's own mint is over: as if its timeout had passed.
+	if err := f.b.store.UpdateCF(func(s *store.CFState) error {
+		s.Scopes[0].ApprovedAt = s.Scopes[0].ApprovedAt.Add(-time.Hour)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.arm()
+	f.b.mu.Lock()
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		f.b.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.b.mu.Unlock()
+	f.b.cf.Reconcile(context.Background())
+	f.b.mu.Lock()
+	f.b.seal.Lock()
+	f.b.mu.Unlock()
+	live := fake.Live()
+	a, _ := f.b.cfApprovalLocked("/example")
+	if len(live) != 1 || live[0].ID == old || a.StoredToken != live[0].ID || a.StoredError != "" || a.StoredItem != storedItemID {
+		t.Fatalf("live %+v, approval %+v", live, a)
+	}
+}

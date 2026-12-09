@@ -573,6 +573,8 @@ func TestStoredDigestReapprovalUnclearUpdateRewrites(t *testing.T) {
 	}
 	r.vault.failAll = nil
 	r.armedLong()
+	// A pass leaves an approval alone while its own mint may still run.
+	*now = startDone(a)
 	r.m.Reconcile(context.Background())
 	a = r.st.CF().Scopes[0]
 	if a.StoredRewrite || a.StoredToken == t2.ID || a.StoredItem != itemID || a.StoredError != "" {
