@@ -12,6 +12,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -20,7 +21,9 @@ import (
 // there the project's secrets list serves it like any other ref. opgate
 // never holds its value: the value goes from Cloudflare's create response
 // into the item write and nowhere else. Lock, arm epochs and cleanup leave
-// the token alone; the owner chose that trade per project.
+// the token alone; the owner chose that trade per project. While the daily
+// arm is on, a reconcile pass refreshes a token with less than a fifth of
+// its lifetime left, into the same item.
 
 // StoredItem is the item opgate writes for a stored token: an API
 // Credential whose credential field holds the token.
@@ -72,6 +75,9 @@ type StoredJob struct {
 	Project, Minter, Hold, Vault string
 	ApprovedAt                   time.Time
 	SAToken                      []byte
+	// replaces is the stored token a pass's refresh replaces, "" for an
+	// approval's own mint.
+	replaces string
 }
 
 // StoredName is "opgate <host-label> <label> stored <UTC date>", with the
@@ -89,10 +95,12 @@ func StoredRef(vaultID, itemID string) string {
 var errStoredMoved = errors.New("the stored approval changed")
 
 // Stored mints the token of the project's stored-mode approval and writes
-// it into the approval's item, creating the item the first time. The record
-// of the token and the item ID are written together, once the item holds
-// the value. A token replaced by this one is deleted afterwards. A failure
-// is recorded on the approval as StoredError.
+// it into the approval's item, creating the item the first time. The order
+// keeps the item from ever holding a dead token: the new token is recorded
+// first, beside the one it replaces; then the item is written; only then is
+// the item ID recorded and the replaced token deleted. A failed item write
+// deletes the new token and leaves the item and its token as they were. A
+// failure is recorded on the approval as StoredError.
 func (m *Manager) Stored(ctx context.Context, job StoredJob) error {
 	defer zero(job.SAToken)
 	defer m.Release(job.Minter, job.Hold)
@@ -102,28 +110,74 @@ func (m *Manager) Stored(ctx context.Context, job StoredJob) error {
 	case <-ctx.Done():
 		return &Error{"unavailable", "the stored-mode mint was cancelled"}
 	}
-	retired, err := m.storedHeld(ctx, job)
+	drop, why, err := m.storedHeld(ctx, job)
 	<-turn
 	// Deleted with the minter still held by job.Hold.
-	m.retire(ctx, retired, "replaced by a new stored token")
+	m.retire(ctx, drop, why)
 	return err
 }
 
-func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToken, error) {
+// storedStands reports whether a, the approval a mint started from, is
+// still the project's approval.
+func storedStands(s *store.CFState, a store.CFScopeApproval) (int, bool) {
+	j := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.Project })
+	return j, j >= 0 && s.Scopes[j].Mode == "stored" && s.Scopes[j].Digest == a.Digest && s.Scopes[j].Minter == a.Minter &&
+		s.Scopes[j].Vault == a.Vault && s.Scopes[j].ApprovedAt.Equal(a.ApprovedAt)
+}
+
+// storedRecordFailure names a failed record write.
+func storedRecordFailure(err error) (why string, me *Error) {
+	if errors.Is(err, errStoredMoved) {
+		why = "the stored approval changed during the mint"
+		return why, &Error{"scope_changed", why}
+	}
+	why = "the token record could not be written"
+	return why, &Error{"mint_failed", why}
+}
+
+// unrecord marks rec, a token this mint recorded and no longer keeps, for
+// deletion, and returns it for the caller to retire. The minter is held
+// under the token's own reason, so a delete that fails is retried by the
+// pass.
+func (m *Manager) unrecord(rec store.CFToken) []store.CFToken {
+	m.mu.Lock()
+	m.addHold(rec.Minter, TokenReason(rec.ID))
+	m.mu.Unlock()
+	_ = m.markDeleting(rec)
+	rec.Deleting = true
+	return []store.CFToken{rec}
+}
+
+func (m *Manager) storedHeld(ctx context.Context, job StoredJob) (drop []store.CFToken, why string, _ error) {
 	st := m.d.Store.CF()
 	i := slices.IndexFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Project == job.Project })
 	if i < 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	a := st.Scopes[i]
 	if a.Mode != "stored" || !a.ApprovedAt.Equal(job.ApprovedAt) || a.Vault != job.Vault || a.Minter != job.Minter {
 		// Replaced or revoked since the job started: the approval that
 		// replaced it has a job of its own, with its own vault's token.
-		return nil, nil
+		return nil, "", nil
 	}
-	fail := func(me *Error) ([]store.CFToken, error) {
+	now := m.d.Now()
+	expires := a.ApprovedAt.Add(a.Lifetime).UTC().Truncate(time.Second)
+	if job.replaces != "" {
+		// A refresh, while the token it replaces is still the item's and
+		// still due; the replacement lives a whole lifetime from now.
+		if t, ok := itemToken(st.Tokens, a); !ok || t.ID != job.replaces || !refreshDue(a, t, now) {
+			return nil, "", nil
+		}
+		expires = now.Add(a.Lifetime).UTC().Truncate(time.Second)
+	}
+	summary := ScopeSummary(a, st.Minters[a.Minter])
+	event := audit.Event{Type: "cf-mint", Project: a.Project,
+		CF: &audit.CF{Minter: a.Minter, Scope: summary, Mode: "stored", Expires: expires, Vault: a.Vault, Item: a.StoredItem}}
+	fail := func(me *Error) ([]store.CFToken, string, error) {
+		event.Result, event.Word, event.Detail = "failed", me.Word, me.Detail
+		m.d.Log(event)
 		m.setStoredError(a, me)
-		return nil, me
+		return nil, "", me
 	}
 	cfg := m.d.Config()
 	var mc config.CFMinter
@@ -140,8 +194,7 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToke
 	if err := json.Unmarshal(a.Policies, &policies); err != nil || len(policies) == 0 {
 		return fail(&Error{"mint_failed", "the approved scope's policies could not be read"})
 	}
-	expires := a.ApprovedAt.Add(a.Lifetime).UTC().Truncate(time.Second)
-	if a.Lifetime <= 0 || !m.d.Now().Before(expires) {
+	if a.Lifetime <= 0 || !now.Before(expires) {
 		return fail(&Error{"expired", "the stored-mode approval's lifetime has passed; approve it again"})
 	}
 	tok := m.token(a.Minter)
@@ -150,35 +203,41 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToke
 	}
 	defer zero(tok)
 	am := apiMinter(mc, tok)
-	// Shared with every other mint, from the create to the record write;
-	// cleanup's listing waits for this token to be recorded or discarded.
-	m.gate.RLock()
-	defer m.gate.RUnlock()
-
-	name := StoredName(cfg.HostLabel, a.Project, a.Origin, m.d.Now())
-	summary := ScopeSummary(a, st.Minters[a.Minter])
-	event := audit.Event{Type: "cf-mint", Project: a.Project,
-		CF: &audit.CF{Minter: a.Minter, Scope: summary, Mode: "stored", Expires: expires, Vault: a.Vault, Item: a.StoredItem}}
-	logFail := func(me *Error) ([]store.CFToken, error) {
-		event.Result, event.Word, event.Detail = "failed", me.Word, me.Detail
-		m.d.Log(event)
-		return fail(me)
-	}
 	// The IP filter is recorded with the token. A later change to the
 	// minter's minted_ip does not touch a stored token (it is not served by
 	// opgate); the page flags the mismatch and a refresh mints with the
 	// filter then configured.
 	cidrs, ip, ferr := m.mintFilter(ctx, mc, a.Origin)
 	if ferr != nil {
-		return logFail(ferr)
+		return fail(ferr)
 	}
+	name := StoredName(cfg.HostLabel, a.Project, a.Origin, now)
+	// Shared with every other mint, from the create to the record write;
+	// cleanup's listing waits for this token to be recorded or discarded.
+	m.gate.RLock()
 	created, err := m.d.API.Create(ctx, am, cfapi.TokenSpec{Name: name, Policies: policies, IPIn: cidrs, ExpiresOn: expires})
 	if err != nil {
-		return logFail(m.mintError(err, tok, policies))
+		m.gate.RUnlock()
+		return fail(m.mintError(err, tok, policies))
 	}
 	event.CF.TokenID = created.ID
 	rec := store.CFToken{ID: created.ID, Minter: a.Minter, Name: name, Project: a.Project, Origin: a.Origin,
 		Mode: "stored", Expires: expires, IP: ip, Filter: cidrs}
+	// Recorded before the item holds it, beside the token it replaces, which
+	// stays live until the item holds this one.
+	err = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		if _, ok := storedStands(s, a); !ok {
+			return errStoredMoved
+		}
+		s.Tokens = append(s.Tokens, rec)
+		return nil
+	})
+	m.gate.RUnlock()
+	if err != nil {
+		why, me := storedRecordFailure(err)
+		m.discard(ctx, am, rec, summary, why)
+		return fail(me)
+	}
 
 	item := StoredItem{Title: "Cloudflare token: " + storedBase(a.Project, a.Origin), Credential: created.Value,
 		Notes: "project: " + a.Project + "\nminter: " + a.Minter, Tags: slices.Clone(cfg.StoredTags)}
@@ -193,48 +252,68 @@ func (m *Manager) storedHeld(ctx context.Context, job StoredJob) ([]store.CFToke
 	}
 	item.Credential = ""
 	if werr != nil {
-		detail := "the 1Password item could not be written (" + writeClass(werr) + ")"
-		m.discard(ctx, am, rec, summary, "the 1Password item write failed")
-		return logFail(&Error{"mint_failed", detail})
+		// The item keeps the token it held, which is still live.
+		_, _, ferr := fail(&Error{"mint_failed", "the 1Password item could not be written (" + writeClass(werr) + ")"})
+		return m.unrecord(rec), "the 1Password item write failed", ferr
 	}
 	event.CF.Item = itemID
 
 	var retired []store.CFToken
 	err = m.d.Store.UpdateCF(func(s *store.CFState) error {
 		retired = nil
-		j := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.Project })
-		if j < 0 || s.Scopes[j].Mode != "stored" || s.Scopes[j].Digest != a.Digest || s.Scopes[j].Minter != a.Minter ||
-			s.Scopes[j].Vault != a.Vault || !s.Scopes[j].ApprovedAt.Equal(a.ApprovedAt) {
+		j, ok := storedStands(s, a)
+		if !ok || !slices.ContainsFunc(s.Tokens, func(t store.CFToken) bool { return t.ID == rec.ID && !t.Deleting }) {
 			return errStoredMoved
 		}
 		s.Scopes[j].StoredItem, s.Scopes[j].StoredError = itemID, ""
 		for k := range s.Tokens {
-			if t := &s.Tokens[k]; t.Mode == "stored" && t.Project == a.Project && !t.Deleting {
+			if t := &s.Tokens[k]; t.Mode == "stored" && t.Project == a.Project && !t.Deleting && t.ID != rec.ID {
 				t.Deleting = true
 				retired = append(retired, *t)
 			}
 		}
-		s.Tokens = append(s.Tokens, rec)
 		return nil
 	})
 	if err != nil {
-		why := "the token record could not be written"
-		me := &Error{"mint_failed", why}
-		if errors.Is(err, errStoredMoved) {
-			why = "the stored approval changed during the mint"
-			me = &Error{"scope_changed", why}
+		why, me := storedRecordFailure(err)
+		if !made && !errors.Is(err, errStoredMoved) {
+			// The existing item now holds this token, and its record
+			// stands: keep it, and the token it replaced, rather than
+			// leave the item a dead token.
+			_, _, ferr := fail(me)
+			return nil, "", ferr
 		}
-		m.discard(ctx, am, rec, summary, why)
 		if made {
-			// An item this mint created holds a token that no longer
-			// exists; nothing else knows its ID.
-			m.deleteItem(context.WithoutCancel(ctx), w, a.Project, a.Minter, a.Vault, itemID)
+			// An item this mint created; nothing else knows its ID.
+			m.deleteItem(context.WithoutCancel(ctx), w, store.CFItemLeft{Project: a.Project, Minter: a.Minter, Vault: a.Vault, Item: itemID})
 		}
-		return logFail(me)
+		_, _, ferr := fail(me)
+		return m.unrecord(rec), why, ferr
 	}
 	event.Result = "ok"
+	if job.replaces != "" {
+		event.Detail = "refresh: replaces " + job.replaces
+	}
 	m.d.Log(event)
-	return retired, nil
+	return retired, "replaced by a new stored token", nil
+}
+
+// itemToken is the stored token a's item holds: the project's live stored
+// token from a's minter that expires last.
+func itemToken(toks []store.CFToken, a store.CFScopeApproval) (store.CFToken, bool) {
+	var out store.CFToken
+	ok := false
+	for _, t := range toks {
+		if t.Mode == "stored" && t.Project == a.Project && t.Minter == a.Minter && !t.Deleting && (!ok || t.Expires.After(out.Expires)) {
+			out, ok = t, true
+		}
+	}
+	return out, ok
+}
+
+// refreshDue reports whether less than a fifth of t's lifetime is left.
+func refreshDue(a store.CFScopeApproval, t store.CFToken, now time.Time) bool {
+	return a.Lifetime > 0 && t.Expires.Sub(now)*5 < a.Lifetime
 }
 
 // storedBase is the project's name in an item title: the last element of
@@ -278,50 +357,195 @@ var errStoredDaily = &Error{"unsupported", "stored mode: list the token's ref in
 // its approval was revoked, left stored mode, or moved to another vault.
 // Like StoredJob, the caller reads the item's vault's project
 // service-account token while the seal is open; DeleteStoredItem zeroes it.
-// Item is the ID opgate recorded, never one a caller named.
+// Item is the ID opgate recorded, never one a caller named. Revoked is set
+// for a revoke, which the item's delete completes.
 type StoredItemJob struct {
 	Project, Minter, Vault, Item string
+	Revoked                      bool
 	SAToken                      []byte
 }
 
-// DeleteStoredItem deletes job's item. A failure is audited and recorded
-// in ItemsLeft for the page.
+func (j StoredItemJob) left() store.CFItemLeft {
+	return store.CFItemLeft{Project: j.Project, Minter: j.Minter, Vault: j.Vault, Item: j.Item, Revoked: j.Revoked}
+}
+
+// DeleteStoredItem deletes job's item once the project's replaced or
+// revoked stored tokens are deleted: the token goes before its item, so an
+// item never outlasts its record while its token lives. An item that must
+// wait, or whose delete fails, is recorded in ItemsLeft, and a pass with
+// the seal open retries it.
 func (m *Manager) DeleteStoredItem(ctx context.Context, job StoredItemJob) {
 	defer zero(job.SAToken)
 	if m.d.Vault == nil {
-		m.itemLeft(job.Project, job.Minter, job.Vault, job.Item, "no 1Password writer")
+		m.itemLeft(job.left(), "no 1Password writer")
 		return
 	}
-	m.deleteItem(ctx, m.d.Vault(job.SAToken), job.Project, job.Minter, job.Vault, job.Item)
+	if !m.storedTokensGone(ctx, job.Project) {
+		m.setItemLeft(job.left(), itemWaits)
+		return
+	}
+	m.deleteItem(ctx, m.d.Vault(job.SAToken), job.left())
 }
 
 // ItemLeft records, for the page and the audit log, a stored item that
-// could not be deleted, with why as a fixed classification.
-func (m *Manager) ItemLeft(project, minter, vault, item, why string) {
-	m.itemLeft(project, minter, vault, item, why)
+// could not be deleted, with why as a fixed classification. A pass retries
+// it while the seal is open.
+func (m *Manager) ItemLeft(job StoredItemJob, why string) {
+	m.itemLeft(job.left(), why)
 }
 
-func (m *Manager) deleteItem(ctx context.Context, w StoredWriter, project, minter, vault, item string) {
-	err := w.Delete(ctx, vault, item)
+// itemWaits is an ItemsLeft entry's Error while its token is not deleted.
+const itemWaits = "waiting for the token's delete"
+
+// storedTokensGone deletes the project's stored tokens marked Deleting,
+// through a minter in memory, and reports whether none is left.
+func (m *Manager) storedTokensGone(ctx context.Context, project string) bool {
+	marked := func(toks []store.CFToken) []store.CFToken {
+		var out []store.CFToken
+		for _, t := range toks {
+			if t.Mode == "stored" && t.Project == project && t.Deleting {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	if recs := marked(m.d.Store.CF().Tokens); len(recs) > 0 {
+		m.retire(ctx, recs, "")
+	}
+	return len(marked(m.d.Store.CF().Tokens)) == 0
+}
+
+// deleteItem deletes l's item and reports whether it is gone. A revoke is
+// logged as done once its item is.
+func (m *Manager) deleteItem(ctx context.Context, w StoredWriter, l store.CFItemLeft) bool {
+	err := w.Delete(ctx, l.Vault, l.Item)
 	if err != nil && !errors.Is(err, ErrItemNotFound) {
-		m.itemLeft(project, minter, vault, item, writeClass(err))
+		m.itemLeft(l, writeClass(err))
+		return false
+	}
+	m.d.Log(audit.Event{Type: "cf-delete", Result: "ok", Project: l.Project, Detail: "the stored token's 1Password item",
+		CF: &audit.CF{Minter: l.Minter, Mode: "stored", Vault: l.Vault, Item: l.Item}})
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		s.ItemsLeft = slices.DeleteFunc(s.ItemsLeft, func(x store.CFItemLeft) bool { return x.Vault == l.Vault && x.Item == l.Item })
+		return nil
+	})
+	if l.Revoked {
+		m.d.Log(audit.Event{Type: "cf-scope-revoke", Result: "ok", Project: l.Project, Detail: "the stored token and its 1Password item are deleted",
+			CF: &audit.CF{Minter: l.Minter, Mode: "stored", Vault: l.Vault, Item: l.Item}})
+	}
+	return true
+}
+
+func (m *Manager) itemLeft(l store.CFItemLeft, why string) {
+	m.d.Log(audit.Event{Type: "cf-delete", Result: "failed", Project: l.Project,
+		Detail: "the stored token's 1Password item could not be deleted (" + why + ")",
+		CF:     &audit.CF{Minter: l.Minter, Mode: "stored", Vault: l.Vault, Item: l.Item}})
+	m.setItemLeft(l, why)
+}
+
+// setItemLeft records l in ItemsLeft with why, replacing an earlier entry
+// for the same item.
+func (m *Manager) setItemLeft(l store.CFItemLeft, why string) {
+	l.Error, l.At = why, m.d.Now().UTC()
+	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		s.ItemsLeft = slices.DeleteFunc(s.ItemsLeft, func(x store.CFItemLeft) bool { return x.Vault == l.Vault && x.Item == l.Item })
+		s.ItemsLeft = append(s.ItemsLeft, l)
+		return nil
+	})
+}
+
+// storedPass is the stored-mode part of a reconcile pass. It retries the
+// items in ItemsLeft whose tokens are deleted, and, while the daily arm is
+// on, refreshes each stored token with less than a fifth of its lifetime
+// left. Both need the seal open: the vault's project service-account token
+// is read through Deps.ProjectToken for each write and zeroed after it, and
+// a refresh loads its minter. With the seal closed it does nothing. It runs
+// without the pass lock, which a refresh's retire takes.
+func (m *Manager) storedPass(ctx context.Context) {
+	if m.d.ProjectToken == nil || m.d.Vault == nil {
 		return
 	}
-	m.d.Log(audit.Event{Type: "cf-delete", Result: "ok", Project: project, Detail: "the stored token's 1Password item",
-		CF: &audit.CF{Minter: minter, Mode: "stored", Vault: vault, Item: item}})
-	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
-		s.ItemsLeft = slices.DeleteFunc(s.ItemsLeft, func(l store.CFItemLeft) bool { return l.Vault == vault && l.Item == item })
-		return nil
-	})
+	m.storedMu.Lock()
+	defer m.storedMu.Unlock()
+	m.retryItems(ctx)
+	m.refreshStored(ctx)
 }
 
-func (m *Manager) itemLeft(project, minter, vault, item, why string) {
-	m.d.Log(audit.Event{Type: "cf-delete", Result: "failed", Project: project,
-		Detail: "the stored token's 1Password item could not be deleted (" + why + ")",
-		CF:     &audit.CF{Minter: minter, Mode: "stored", Vault: vault, Item: item}})
-	_ = m.d.Store.UpdateCF(func(s *store.CFState) error {
-		s.ItemsLeft = slices.DeleteFunc(s.ItemsLeft, func(l store.CFItemLeft) bool { return l.Vault == vault && l.Item == item })
-		s.ItemsLeft = append(s.ItemsLeft, store.CFItemLeft{Project: project, Vault: vault, Item: item, Error: why, At: m.d.Now().UTC()})
-		return nil
-	})
+// retryItems deletes each item left in ItemsLeft once no stored token of
+// its project awaits deletion. A failed delete is tried again after
+// SweepEvery. Needs storedMu.
+func (m *Manager) retryItems(ctx context.Context) {
+	now := m.d.Now()
+	st := m.d.Store.CF()
+	for _, l := range st.ItemsLeft {
+		key := l.Vault + "/" + l.Item
+		if now.Before(m.itemRetry[key]) || slices.ContainsFunc(st.Tokens, func(t store.CFToken) bool {
+			return t.Mode == "stored" && t.Project == l.Project && t.Deleting
+		}) {
+			continue
+		}
+		sa, err := m.d.ProjectToken(l.Vault)
+		if err != nil {
+			if !errors.Is(err, seal.ErrLocked) {
+				m.itemRetry[key] = now.Add(SweepEvery)
+			}
+			continue
+		}
+		ok := m.deleteItem(ctx, m.d.Vault(sa), l)
+		zero(sa)
+		if ok {
+			delete(m.itemRetry, key)
+		} else {
+			m.itemRetry[key] = now.Add(SweepEvery)
+		}
+	}
+}
+
+// refreshStored refreshes each stored token that is due, while the arm is
+// on. A refresh that fails is tried again after SweepEvery, so a failing
+// write does not mint a token on every wake. Needs storedMu.
+func (m *Manager) refreshStored(ctx context.Context) {
+	if m.d.Arm().Until.IsZero() {
+		return
+	}
+	now := m.d.Now()
+	st := m.d.Store.CF()
+	for _, a := range st.Scopes {
+		if a.Mode != "stored" || a.StoredItem == "" || now.Before(m.refRetry[a.Project]) {
+			continue
+		}
+		t, ok := itemToken(st.Tokens, a)
+		if !ok || !refreshDue(a, t, now) {
+			continue
+		}
+		failed := func(me *Error) {
+			m.refRetry[a.Project] = now.Add(SweepEvery)
+			m.d.Log(audit.Event{Type: "cf-mint", Result: "failed", Word: me.Word, Project: a.Project, Detail: me.Detail,
+				CF: &audit.CF{Minter: a.Minter, Scope: ScopeSummary(a, st.Minters[a.Minter]), Mode: "stored", Vault: a.Vault, Item: a.StoredItem}})
+			m.setStoredError(a, me)
+		}
+		sa, err := m.d.ProjectToken(a.Vault)
+		if err != nil {
+			if !errors.Is(err, seal.ErrLocked) {
+				failed(&Error{"mint_failed", "the vault's project service-account token could not be read"})
+			}
+			continue
+		}
+		hold := "refresh " + t.ID
+		if err := m.Load(a.Minter, hold); err != nil {
+			zero(sa)
+			var me *Error
+			if errors.As(err, &me) && me.Word != "locked" {
+				failed(me)
+			}
+			continue
+		}
+		err = m.Stored(ctx, StoredJob{Project: a.Project, Minter: a.Minter, Hold: hold, Vault: a.Vault, ApprovedAt: a.ApprovedAt,
+			SAToken: sa, replaces: t.ID})
+		if err != nil {
+			m.refRetry[a.Project] = now.Add(SweepEvery)
+		} else {
+			delete(m.refRetry, a.Project)
+		}
+	}
 }

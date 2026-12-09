@@ -52,6 +52,12 @@ type Deps struct {
 	// and Stored zeroes it; the writer must not keep it past the call. Nil
 	// means stored mode cannot write.
 	Vault func(saToken []byte) StoredWriter
+	// ProjectToken reads the project service-account token of a vault that
+	// may hold stored items, for a reconcile pass's refreshes and item
+	// deletes. It returns seal.ErrLocked while the seal is closed and makes
+	// no network call. The caller zeroes the token. Nil means a pass never
+	// writes 1Password.
+	ProjectToken func(vaultID string) ([]byte, error)
 }
 
 // Manager owns the minters' in-memory state.
@@ -81,6 +87,11 @@ type Manager struct {
 	// delRetry and extRetry hold, by record ID, when a failed delete or
 	// expiry update may next be tried. Guarded by pass.
 	delRetry, extRetry map[string]time.Time
+	// storedMu serializes the stored part of a pass, and guards refRetry
+	// (by project) and itemRetry (by vault/item): when a failed refresh or
+	// item delete may next be tried.
+	storedMu            sync.Mutex
+	refRetry, itemRetry map[string]time.Time
 
 	// pass serializes Reconcile, Lock's deletes and Cleanup, so no token is
 	// deleted twice. gate is held shared by every mint from its create to
@@ -97,7 +108,7 @@ func New(d Deps) *Manager {
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
 		values: map[string]string{}, minting: map[string]chan struct{}{}, locked: map[string]uint64{}, cleaned: map[string]bool{},
-		delRetry: map[string]time.Time{}, extRetry: map[string]time.Time{}}
+		delRetry: map[string]time.Time{}, extRetry: map[string]time.Time{}, refRetry: map[string]time.Time{}, itemRetry: map[string]time.Time{}}
 }
 
 // Load puts the minter in memory and records reason as a reason to keep it

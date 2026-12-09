@@ -155,3 +155,14 @@ func (b *broker) projectVault(vaultID string) (opcli.TokenKey, error) {
 	}
 	return key, nil
 }
+
+// projectToken reads the project service-account token of vaultID, a vault
+// that may hold stored items: errNotProjectVault when it no longer may, and
+// seal.ErrLocked while the seal is closed. The caller zeroes it. Needs b.mu.
+func (b *broker) projectToken(vaultID string) ([]byte, error) {
+	key, err := b.projectVault(vaultID)
+	if err != nil {
+		return nil, err
+	}
+	return b.seal.Get(tokenName(b.cfg, key))
+}

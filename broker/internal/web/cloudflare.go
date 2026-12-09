@@ -400,7 +400,7 @@ type CFStateView struct {
 	// AwaitingCleanup counts tokens opgate stopped serving but could not yet
 	// delete at Cloudflare.
 	AwaitingCleanup int `json:"awaitingCleanup"`
-	// ItemsLeft are stored-mode 1Password items opgate could not delete.
+	// ItemsLeft are stored-mode 1Password items opgate has not deleted yet.
 	ItemsLeft []cfItemLeftView `json:"itemsLeft,omitempty"`
 }
 

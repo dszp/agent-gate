@@ -75,12 +75,15 @@ type CFMinterStatus struct {
 	Groups                          []CFGroup
 }
 
-// CFItemLeft is a stored-mode token's 1Password item opgate tried to delete
-// and could not: the page asks the owner to delete it by hand. Error is a
-// fixed classification, never op's output.
+// CFItemLeft is a stored-mode token's 1Password item opgate has not deleted
+// yet: its token is not deleted yet, or the delete failed. A reconcile pass
+// retries it while the seal is open, and the page lists it. Error is a fixed
+// classification, never op's output. Revoked is set when the item's
+// approval was revoked: deleting the item completes the revoke.
 type CFItemLeft struct {
-	Project, Vault, Item, Error string
-	At                          time.Time
+	Project, Minter, Vault, Item, Error string
+	Revoked                             bool `json:",omitempty"`
+	At                                  time.Time
 }
 
 // CFState is everything cloudflare.json holds.

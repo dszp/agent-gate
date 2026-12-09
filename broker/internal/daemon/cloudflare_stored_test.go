@@ -366,3 +366,56 @@ func TestStoredItemDeleteFailureShown(t *testing.T) {
 		t.Fatalf("the page does not show the item left behind: %s", w.Body.String())
 	}
 }
+
+// An item left after a revoke is deleted by a later pass, once the seal is
+// open: the pass reads the vault's project token itself, under b.mu, and
+// finishes the revoke.
+func TestStoredItemRetriedWithSealOpen(t *testing.T) {
+	f, fake, logPath := storedApproved(t)
+	failFile := filepath.Join(filepath.Dir(logPath), "fail-delete")
+	putFile(t, failFile, "", 0600)
+	f.approve(f.key(), map[string]any{"cfRevoke": []string{"/example"}}, nil)
+	eventually(t, "the stored token was not deleted", func() bool { return len(fake.Live()) == 0 })
+	eventually(t, "the failed item delete was not recorded", func() bool { return len(f.b.store.CF().ItemsLeft) == 1 })
+	if err := os.Remove(failFile); err != nil {
+		t.Fatal(err)
+	}
+	revoked := func() bool {
+		for _, e := range eventsOf(t, f, "cf-scope-revoke") {
+			if e.Detail == "the stored token and its 1Password item are deleted" {
+				return true
+			}
+		}
+		return false
+	}
+	f.b.mu.Lock()
+	sealed := !f.b.seal.Unlocked()
+	f.b.mu.Unlock()
+	if !sealed {
+		t.Fatal("the seal stayed open after the revoke")
+	}
+	f.b.cf.Reconcile(context.Background())
+	if len(f.b.store.CF().ItemsLeft) != 1 || revoked() {
+		t.Fatal("a pass deleted the item with the seal closed")
+	}
+	f.b.mu.Lock()
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		f.b.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.b.mu.Unlock()
+	f.b.cf.Reconcile(context.Background())
+	f.b.mu.Lock()
+	f.b.seal.Lock()
+	f.b.mu.Unlock()
+	if left := f.b.store.CF().ItemsLeft; len(left) != 0 || !revoked() {
+		t.Fatalf("ItemsLeft = %+v, revoke done %v", left, revoked())
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(log), "ARGV [item] [delete] ["+storedItemID+"] [--vault="+testVault+"]"); n != 2 {
+		t.Fatalf("item deletes %d:\n%s", n, log)
+	}
+}

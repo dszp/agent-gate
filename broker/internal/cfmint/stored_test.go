@@ -27,7 +27,12 @@ type fakeVault struct {
 	bound   [][]byte // the token slices writers were given, as given
 	seen    []string // a copy of each token at bind time
 	failAll error
-	seq     int
+	// failDelete makes Delete fail; onUpdate and onDelete run at the start
+	// of those calls, outside the lock.
+	failDelete error
+	onUpdate   func(itemID string)
+	onDelete   func(itemID string)
+	seq        int
 }
 
 func (v *fakeVault) writer(token []byte) cfmint.StoredWriter {
@@ -61,6 +66,9 @@ func (w fakeWriter) Create(_ context.Context, vaultID string, item cfmint.Stored
 }
 
 func (w fakeWriter) Update(_ context.Context, vaultID, itemID string, item cfmint.StoredItem) error {
+	if hook := w.v.hook(&w.v.onUpdate); hook != nil {
+		hook(itemID)
+	}
 	w.v.mu.Lock()
 	defer w.v.mu.Unlock()
 	w.v.calls = append(w.v.calls, "update "+vaultID+" "+itemID)
@@ -75,11 +83,25 @@ func (w fakeWriter) Update(_ context.Context, vaultID, itemID string, item cfmin
 }
 
 func (w fakeWriter) Delete(_ context.Context, vaultID, itemID string) error {
+	if hook := w.v.hook(&w.v.onDelete); hook != nil {
+		hook(itemID)
+	}
 	w.v.mu.Lock()
 	defer w.v.mu.Unlock()
 	w.v.calls = append(w.v.calls, "delete "+vaultID+" "+itemID)
+	if w.v.failDelete != nil {
+		return w.v.failDelete
+	}
 	delete(w.v.items, itemID)
 	return nil
+}
+
+// hook reads a hook under the lock; it runs outside it, so it may look at
+// the vault.
+func (v *fakeVault) hook(h *func(string)) func(string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return *h
 }
 
 func (v *fakeVault) snapshot() (map[string]cfmint.StoredItem, []string) {

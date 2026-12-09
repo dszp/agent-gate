@@ -54,6 +54,12 @@ func (b *broker) initCF(items *config.Items) {
 		// Only minters with minted_ip = "egress" ever call this.
 		Egress: func(ctx context.Context) (netip.Addr, error) { return cfapi.Egress(ctx, nil, cfapi.TraceURL) },
 		Vault:  b.cfStoredVault,
+		// Only a reconcile pass calls this, and a pass never runs under b.mu.
+		ProjectToken: func(vaultID string) ([]byte, error) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.projectToken(vaultID)
+		},
 	})
 }
 
@@ -717,8 +723,12 @@ func markStored(s *store.CFState, project string) []store.CFToken {
 	return out
 }
 
-// cfItemGone is a stored item that no approval refers to any more.
-type cfItemGone struct{ project, minter, vault, item string }
+// cfItemGone is a stored item that no approval refers to any more; revoked
+// when its approval was revoked rather than replaced.
+type cfItemGone struct {
+	project, minter, vault, item string
+	revoked                      bool
+}
 
 // commitCF records the plan's Cloudflare decisions: each approved scope
 // replaces the project's previous one, each approved change is recorded and
@@ -741,13 +751,13 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	err := cfUpdate(b.store, func(s *store.CFState) error {
 		events, changes, stored, storedGone, itemsGone, marked = nil, nil, nil, nil, nil, false
 		// dropStored ends prev's stored token, and its item unless keepItem.
-		dropStored := func(prev store.CFScopeApproval, keepItem bool) {
+		dropStored := func(prev store.CFScopeApproval, keepItem, revoked bool) {
 			if prev.Mode != "stored" {
 				return
 			}
 			storedGone = append(storedGone, markStored(s, prev.Project)...)
 			if !keepItem && prev.StoredItem != "" {
-				itemsGone = append(itemsGone, cfItemGone{prev.Project, prev.Minter, prev.Vault, prev.StoredItem})
+				itemsGone = append(itemsGone, cfItemGone{prev.Project, prev.Minter, prev.Vault, prev.StoredItem, revoked})
 			}
 		}
 		for _, a := range plan.cf {
@@ -778,7 +788,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 					item = prev.StoredItem
 				}
 				if !sameVault || prev.Digest != a.d.Digest || prev.Minter != a.d.Minter {
-					dropStored(prev, sameVault)
+					dropStored(prev, sameVault, false)
 				}
 				s.Scopes = slices.Delete(s.Scopes, i, i+1)
 			}
@@ -806,7 +816,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 			if markDaily(s, project) {
 				marked = true
 			}
-			dropStored(old, false)
+			dropStored(old, false, true)
 			events = append(events, audit.Event{Type: "cf-scope-revoke", Result: "ok", Passkey: plan.pk.ID, Project: project,
 				CF: &audit.CF{Minter: old.Minter, Scope: cfmint.ScopeSummary(old, s.Minters[old.Minter]), Mode: old.Mode}})
 		}
@@ -849,24 +859,24 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	return nil
 }
 
-// startItemDelete deletes a stored item no approval refers to any more. As
-// for startStored, the vault's project service-account token is read now,
-// while the seal is open, and the goroutine only deletes the recorded item
-// ID and zeroes the token. A seal that is closed, or a vault that is no
-// longer a project vault, leaves the item for the owner to delete by hand.
-// Needs b.mu.
+// startItemDelete deletes a stored item no approval refers to any more,
+// after its token. As for startStored, the vault's project service-account
+// token is read now, while the seal is open, and the goroutine only deletes
+// the recorded item ID and zeroes the token. A seal that is closed, or a
+// vault that is no longer a project vault, leaves the item in ItemsLeft,
+// which a reconcile pass retries while the seal is open. Needs b.mu.
 func (b *broker) startItemDelete(g cfItemGone) {
-	key, err := b.projectVault(g.vault)
+	job := cfmint.StoredItemJob{Project: g.project, Minter: g.minter, Vault: g.vault, Item: g.item, Revoked: g.revoked}
+	sa, err := b.projectToken(g.vault)
 	if err != nil {
-		b.cf.ItemLeft(g.project, g.minter, g.vault, g.item, "the vault is no longer a project vault")
+		why := "the vault's service-account token could not be read"
+		if errors.Is(err, errNotProjectVault) {
+			why = "the vault is no longer a project vault"
+		}
+		b.cf.ItemLeft(job, why)
 		return
 	}
-	sa, err := b.seal.Get(tokenName(b.cfg, key))
-	if err != nil {
-		b.cf.ItemLeft(g.project, g.minter, g.vault, g.item, "the vault's service-account token could not be read")
-		return
-	}
-	job := cfmint.StoredItemJob{Project: g.project, Minter: g.minter, Vault: g.vault, Item: g.item, SAToken: sa}
+	job.SAToken = sa
 	go func() {
 		ctx, cancel := context.WithTimeout(b.ctx, cfStoredTimeout)
 		defer cancel()

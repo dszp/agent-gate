@@ -576,7 +576,8 @@ function renderCloudflare() {
   }
   for (const it of cf.itemsLeft || []) {
     sb.append(el('div', { class: 'card' },
-      el('div', { class: 'bad' }, '1Password item ', field('code', 'ref', it.ref), ' could not be deleted; delete it by hand.'),
+      // A pass retries the delete while the seal is open (after the token's own delete).
+      el('div', { class: 'bad' }, '1Password item ', field('code', 'ref', it.ref), ' is not deleted yet. opgate retries while the seal is open, or you can delete it by hand.'),
       el('div', { class: 'meta' }, [it.title, it.error].filter(Boolean).join(' · '))));
   }
   const mb = section('cf-minters');

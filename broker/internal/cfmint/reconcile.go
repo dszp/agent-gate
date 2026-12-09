@@ -54,16 +54,21 @@ func ChangeReason(changeID string) string { return "change " + changeID }
 //     the expiry;
 //  4. records past their replacement grace are deleted;
 //  5. once per SweepEvery, records past their expiry are deleted;
-//  6. a minter with nothing left to hold it is dropped from memory.
+//  6. a minter with nothing left to hold it is dropped from memory;
+//  7. then, outside the pass lock, the stored-mode part (storedPass): items
+//     left after a revoke are deleted once their tokens are, and, while the
+//     arm is on, stored tokens near their end are refreshed. Only this
+//     part reads the seal, and only while it is open: it never opens it.
 func (m *Manager) Reconcile(ctx context.Context) {
 	// Not Active(): cleanup still runs after the last minter is removed from config.
 	if m.d.Config() == nil {
 		return
 	}
 	m.pass.Lock()
-	defer m.pass.Unlock()
 	m.reconcile(ctx, false, false)
 	m.dropIdle()
+	m.pass.Unlock()
+	m.storedPass(ctx)
 }
 
 // reconcile is one pass; the caller holds m.pass. A record whose delete
