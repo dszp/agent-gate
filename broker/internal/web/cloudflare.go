@@ -130,12 +130,18 @@ func (s *server) buildCF(sel map[string]cfSel, p *approve.Payload, x *buildExtra
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	projects := map[string]bool{}
 	for _, id := range ids {
 		choice := sel[id]
 		pe, ok := x.pending[id]
 		if !ok {
 			return bad("a request is no longer pending; reload")
 		}
+		// Two scopes for one project: whichever recorded last would win.
+		if projects[pe.Project] {
+			return bad("approve one Cloudflare scope per project at a time; untick the other")
+		}
+		projects[pe.Project] = true
 		if pe.Kind != store.KindCFScope {
 			return bad("only Cloudflare scope requests take a mode")
 		}

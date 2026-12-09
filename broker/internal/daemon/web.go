@@ -184,14 +184,14 @@ type applyPlan struct {
 type rowIdentity struct {
 	ID, Kind, Project, Ref, Action, Account, Digest, Origin string
 	Sensitive                                               bool
-	// CFMinter and CFDigest (of the stored scope bytes) pin a Cloudflare
-	// row to what prepareCF resolved.
-	CFMinter, CFDigest string
+	// CFMinter pins a Cloudflare row's minter; its scope is pinned by
+	// Digest (ruling F7).
+	CFMinter string
 }
 
 func pendingIdentity(p store.Pending) rowIdentity {
 	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive,
-		CFMinter: p.CFMinter, CFDigest: cfRowDigest(p)}
+		CFMinter: p.CFMinter}
 }
 
 // apply holds b.mu for the whole decision (Ruling AS): lookups, routing,
@@ -563,14 +563,16 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		return err
 	}
 	failed := len(absent)+len(unchecked)+len(noncanonical) > 0
+	// cfErr is a Cloudflare record that could not be written after the rows
+	// were resolved. The rest of the commit still runs (unlock, ref
+	// approvals, waiters), so only the Cloudflare decisions fail.
+	var cfErr error
 	if !failed {
 		if err := b.store.ResolvePending(plan.ids, p.Approvals, 0); err != nil {
 			return err
 		}
 		// Before the waiters are answered, so a woken agent finds the scope.
-		if err := b.commitCF(plan); err != nil {
-			return err
-		}
+		cfErr = b.commitCF(plan)
 	}
 	if p.Unlock != nil {
 		if err := b.grants.Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
@@ -594,7 +596,19 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		}
 		return &web.RefVerificationError{IDs: absent, Unchecked: unchecked, NonCanonical: noncanonical, Unlocked: p.Unlock != nil}
 	}
+	cfFailed := map[string]bool{}
+	if cfErr != nil {
+		for _, d := range p.CF {
+			cfFailed[d.ID] = true
+			b.log(audit.Event{Type: "cf-scope-approve", Result: "failed", Passkey: pk.ID, Project: d.Project,
+				Detail: d.ID + ": the approval could not be recorded", CF: &audit.CF{Minter: d.Minter, Mode: d.Mode}})
+		}
+	}
 	for _, id := range p.Pending {
+		if cfFailed[id] {
+			b.answer(id, "internal", false)
+			continue
+		}
 		b.answer(id, "", false)
 	}
 	for _, id := range p.Once {
@@ -615,7 +629,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		b.scheduleDisplay(true)
 	}
 	b.wake()
-	return nil
+	return cfErr
 }
 
 // checkRemoteOpen refuses an open window for a machine the current config

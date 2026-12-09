@@ -1979,3 +1979,19 @@ func TestCFRevokeSelection(t *testing.T) {
 		}
 	}
 }
+
+// Two scope requests for one project cannot be approved together.
+func TestCFOnePerProject(t *testing.T) {
+	e := cfEnv(t)
+	a := e.cfRow("/work/site", `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	b := e.cfRow("/work/site", `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+	sel := map[string]any{"cf": map[string]any{
+		a.ID: map[string]string{"mode": "daily", "digest": a.Digest},
+		b.ID: map[string]string{"mode": "daily", "digest": b.Digest},
+	}}
+	w := e.do(http.MethodPost, "/api/begin", sel)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "one Cloudflare scope per project") {
+		t.Fatalf("begin: %d %s", w.Code, w.Body.String())
+	}
+	e.json(e.do(http.MethodPost, "/api/begin", cfSelOf(a)), http.StatusOK, nil)
+}

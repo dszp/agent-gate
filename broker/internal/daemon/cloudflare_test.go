@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfapi/cffake"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/cfscope"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -730,5 +732,148 @@ func TestScopeNeedsReason(t *testing.T) {
 	wantWord(t, r, "no_reason")
 	if n := len(f.b.store.Pending()); n != 0 {
 		t.Fatalf("%d rows queued without a reason", n)
+	}
+}
+
+// A failed Cloudflare write after the rows are resolved fails only the
+// Cloudflare decision: the unlock and the ref approval in the same payload
+// still apply and are logged, and every waiter is answered.
+func TestScopeCommitWriteFailureFinishesCommit(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	putFile(t, f.manifest, `{"secrets":["`+testRef+`"],"cloudflare":`+cfDeployScope+`}`, 0600)
+	refResp := f.request(testRef, 5*time.Second)
+	f.waiting(1)
+	cfResp := make(chan rpc.Resp, 1)
+	go func() { cfResp <- f.send(rpc.Req{Op: "cf-token", Wait: 5 * time.Second}) }()
+	var cfRow, refRow store.Pending
+	deadline := time.Now().Add(3 * time.Second)
+	for cfRow.ID == "" || cfRow.Waiting == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the cf-token request never waited")
+		}
+		time.Sleep(5 * time.Millisecond)
+		for _, p := range f.b.store.Pending() {
+			switch p.Kind {
+			case store.KindCFScope:
+				cfRow = p
+			case store.KindRef:
+				refRow = p
+			}
+		}
+	}
+	old := cfUpdate
+	t.Cleanup(func() { cfUpdate = old })
+	cfUpdate = func(*store.Store, func(*store.CFState) error) error { return errors.New("disk full") }
+
+	sel := cfSelection(cfRow)
+	sel["approve"], sel["arm"] = []string{refRow.ID}, "1h"
+	begin := f.page("/api/begin", sel)
+	if begin.Code != 200 {
+		t.Fatalf("begin: %d %s", begin.Code, begin.Body.String())
+	}
+	if w := f.finish(f.key(), begin, nil); w.Code == 200 {
+		t.Fatalf("finish reported success: %s", w.Body.String())
+	}
+	select {
+	case r := <-cfResp:
+		wantWord(t, r, "internal")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cf-token waiter was not answered")
+	}
+	select {
+	case r := <-refResp:
+		wantValue(t, r)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ref waiter was not answered")
+	}
+	if len(f.b.store.Approvals()) == 0 {
+		t.Fatal("the ref approval was not stored")
+	}
+	if len(eventsOf(t, f, "approve")) != 1 || len(eventsOf(t, f, "unlock")) == 0 {
+		t.Fatal("the ref approval or the unlock was not logged")
+	}
+	if n := len(f.b.store.CF().Scopes); n != 0 {
+		t.Fatalf("%d scopes stored", n)
+	}
+	events := eventsOf(t, f, "cf-scope-approve")
+	if len(events) != 1 || events[0].Result != "failed" || events[0].Project != "/example" {
+		t.Fatalf("cf-scope-approve audit: %+v", events)
+	}
+}
+
+// Two scopes for one project in one approval are refused: neither can be
+// left to whichever is recorded last.
+func TestScopeOnePerProject(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	setCFManifest(t, f, `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+	wantWord(t, cfToken(f), "not_approved")
+	rows := cfRows(f)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	p := approve.Payload{Action: "approve"}
+	for _, r := range rows {
+		p.Pending = append(p.Pending, r.ID)
+		p.CF = append(p.CF, approve.CFDecision{ID: r.ID, Kind: "scope", Project: r.Project, Minter: "main", Digest: r.Digest, Mode: "daily"})
+	}
+	if err := f.b.apply(time.Now(), p, f.key().pk, nil, ""); err == nil || !strings.Contains(err.Error(), "one Cloudflare scope per project") {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(cfRows(f)) != 2 || len(f.b.store.CF().Scopes) != 0 {
+		t.Fatal("a refused approval changed state")
+	}
+}
+
+// A reload that removes the remote between Handle's mapping and the queue
+// refuses the request; nothing is queued for a machine no longer configured.
+func TestScopeRemoteRevokedBeforeQueue(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	mapRemote(t, f)
+	f.b.mu.Lock()
+	entry, ok := f.b.remoteFor(os.Getuid())
+	f.b.mu.Unlock()
+	if !ok {
+		t.Fatal("remote not mapped")
+	}
+	f.removeRemote()
+	p := &manifest.Project{Root: "remote:mac-dev:/p", Cloudflare: json.RawMessage(cfDeployScope)}
+	r := f.b.cfTokenOp(context.Background(), audit.Caller{UID: os.Getuid(), Remote: "mac-dev"}, entry, rpc.Req{Op: "cf-token", Reason: "example reason"}, p)
+	if r.Word != "unsupported" || r.Detail != "remote machine not configured" {
+		t.Fatalf("response %+v", r)
+	}
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows queued", n)
+	}
+}
+
+// A wait that runs out while the manifest differs from the approved scope
+// answers scope_changed, whichever check notices the deadline.
+func TestScopeChangedWaitExpires(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	approveCF(t, f, cfRows(f)[0])
+	setCFManifest(t, f, `{"minter":"main","workers":{"web":["Workers Editor"]}}`)
+
+	// The wait itself expires.
+	wantWord(t, f.send(rpc.Req{Op: "cf-token", Wait: 200 * time.Millisecond}), "scope_changed")
+
+	// The row is answered without the scope changing, and the deadline has
+	// passed by the time the loop checks again.
+	done := make(chan rpc.Resp, 1)
+	go func() { done <- f.send(rpc.Req{Op: "cf-token", Wait: time.Second}) }()
+	id := f.waiting(1)
+	f.b.mu.Lock()
+	f.b.answer(id, "", false)
+	time.Sleep(1200 * time.Millisecond) // the loop waits on b.mu past its deadline
+	f.b.mu.Unlock()
+	select {
+	case r := <-done:
+		wantWord(t, r, "scope_changed")
+		if r.Detail != "approval wait expired" {
+			t.Fatalf("detail %q", r.Detail)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer")
 	}
 }

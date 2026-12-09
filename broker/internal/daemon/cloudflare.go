@@ -3,8 +3,6 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -351,6 +349,9 @@ func (b *broker) cfTokenOp(ctx context.Context, caller audit.Caller, entry confi
 			return failure("not_approved", "too many waiting clients")
 		case wait > 0 && time.Until(end) <= 0:
 			b.mu.Unlock()
+			if found {
+				return failure("scope_changed", "approval wait expired")
+			}
 			return failure("not_approved", "approval wait expired")
 		case b.remoteRevoked(entry):
 			b.mu.Unlock()
@@ -433,6 +434,10 @@ func cfRefusal(err error) error {
 
 var errCFChanged = errors.New("a Cloudflare request changed; reload")
 
+// cfUpdate writes the Cloudflare state. A test replaces it to make the
+// write fail.
+var cfUpdate = func(s *store.Store, f func(*store.CFState) error) error { return s.UpdateCF(f) }
+
 // cfSummaryMax bounds the scope summary an audit event carries.
 const cfSummaryMax = 300
 
@@ -468,6 +473,15 @@ func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
 			b.cf.Release(minter, reason)
 		}
 	}()
+	// One decision per project: two would leave the stored scope to
+	// whichever was recorded last.
+	projects := map[string]bool{}
+	for _, d := range plan.p.CF {
+		if projects[d.Project] {
+			return errors.New("approve one Cloudflare scope per project at a time")
+		}
+		projects[d.Project] = true
+	}
 	for _, d := range plan.p.CF {
 		row := plan.rows[d.ID]
 		if d.Kind != "scope" || row.Kind != store.KindCFScope || row.Project != d.Project || row.CFMinter != d.Minter || row.Digest != d.Digest {
@@ -573,7 +587,7 @@ func (b *broker) commitCF(plan *applyPlan) error {
 	now := time.Now().UTC()
 	var events []audit.Event
 	marked := false
-	err := b.store.UpdateCF(func(s *store.CFState) error {
+	err := cfUpdate(b.store, func(s *store.CFState) error {
 		events, marked = nil, false
 		for _, a := range plan.cf {
 			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.d.Project }); i >= 0 {
@@ -630,12 +644,3 @@ func (b *broker) cfStoredSummary(a store.CFScopeApproval, st store.CFMinterStatu
 // The worker (deletion and the hourly sweep) arrives with the daily mint;
 // until then marking a token Deleting is what stops it being served.
 func (b *broker) kickCF() {}
-
-// cfRowDigest is a pending row's stored scope as a fixed-size identity.
-func cfRowDigest(p store.Pending) string {
-	if len(p.CFScope) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256(p.CFScope)
-	return hex.EncodeToString(sum[:])
-}
