@@ -53,7 +53,7 @@ type Manager struct {
 	holds   map[string]map[string]struct{} // minter -> reasons to keep it loaded
 	seq     atomic.Uint64                  // private reasons for Verify and mints
 	values  map[string]string              // token record ID -> minted value, memory only
-	minting map[string]*sync.Mutex         // project -> one daily mint at a time
+	minting map[string]chan struct{}       // project -> one daily mint at a time
 }
 
 // New returns a Manager. Now defaults to time.Now.
@@ -62,7 +62,7 @@ func New(d Deps) *Manager {
 		d.Now = time.Now
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
-		values: map[string]string{}, minting: map[string]*sync.Mutex{}}
+		values: map[string]string{}, minting: map[string]chan struct{}{}}
 }
 
 // Load puts the minter in memory and records reason as a reason to keep it

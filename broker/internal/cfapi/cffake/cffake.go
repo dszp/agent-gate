@@ -56,6 +56,7 @@ type Server struct {
 	calls      []call
 	failN      int
 	failStatus int
+	failMsg    string
 	clientIP   string
 	now        func() time.Time
 	expiryTake bool
@@ -149,10 +150,13 @@ func (s *Server) AddZone(accountID, name string) string {
 }
 
 // FailNext makes the next n calls answer status, before authentication.
-func (s *Server) FailNext(n, status int) {
+func (s *Server) FailNext(n, status int) { s.FailNextMessage(n, status, "injected failure") }
+
+// FailNextMessage is FailNext with the error message Cloudflare would send.
+func (s *Server) FailNextMessage(n, status int, msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failN, s.failStatus = n, status
+	s.failN, s.failStatus, s.failMsg = n, status, msg
 }
 
 // SetClientIP sets the caller address the fake checks IP filters against.
@@ -377,7 +381,7 @@ func (s *Server) serve(w http.ResponseWriter, req *http.Request) {
 
 	if s.failN > 0 {
 		s.failN--
-		fail(w, s.failStatus, 7003, "injected failure")
+		fail(w, s.failStatus, 7003, s.failMsg)
 		return
 	}
 	caller := s.byValue[bearer]

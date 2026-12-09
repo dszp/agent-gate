@@ -942,6 +942,11 @@ func TestCFTokenServed(t *testing.T) {
 		serves[0].CF.Minter != "main" || serves[0].Caller == nil {
 		t.Fatalf("cf-serve events: %+v", serves)
 	}
+	// Each cf event names the scope and the expiry, like cf-mint does.
+	if c := serves[0].CF; !strings.Contains(c.Scope, "Workers Editor") || !strings.Contains(c.Scope, "example.test") ||
+		c.Mode != "daily" || c.Expires.IsZero() {
+		t.Fatalf("cf-serve fields: %+v", *c)
+	}
 	if mints := eventsOf(t, f, "cf-mint"); len(mints) != 1 || mints[0].CF.TokenID != live[0].ID {
 		t.Fatalf("cf-mint events: %+v", mints)
 	}

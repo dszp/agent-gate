@@ -38,6 +38,9 @@ type rig struct {
 	dir    string
 	arm    cfmint.ArmState
 	now    func() time.Time
+	// onArm runs inside each Arm call, with r.mu held, given the call count.
+	onArm    func(call int)
+	armCalls int
 }
 
 func newRig(t *testing.T, groups ...string) *rig {
@@ -73,9 +76,17 @@ func (r *rig) build() {
 			return append([]byte(nil), v...), nil
 		},
 		Config: func() *config.Cloudflare { return r.cfg },
-		Arm:    func() cfmint.ArmState { r.mu.Lock(); defer r.mu.Unlock(); return r.arm },
-		Log:    func(e audit.Event) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() },
-		Now:    func() time.Time { return r.now() },
+		Arm: func() cfmint.ArmState {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.armCalls++
+			if r.onArm != nil {
+				r.onArm(r.armCalls)
+			}
+			return r.arm
+		},
+		Log: func(e audit.Event) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() },
+		Now: func() time.Time { return r.now() },
 	})
 }
 

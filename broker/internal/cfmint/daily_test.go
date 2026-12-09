@@ -414,3 +414,114 @@ func TestDailyValueOnlyServed(t *testing.T) {
 		}
 	}
 }
+
+// Review fix 1: a lock that lands after the post-create check but before
+// the record write must still be caught. Arm is bumped on its second call
+// after the create, which is the check made with the record write.
+func TestDailyLockedBeforeRecord(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	created, post := false, 0
+	r.fake.SetCreateHook(func() { r.mu.Lock(); created = true; r.mu.Unlock() })
+	r.onArm = func(int) {
+		if created {
+			if post++; post == 2 {
+				r.arm.Epoch++
+			}
+		}
+	}
+	s, err := r.m.Daily(context.Background(), r.approval("/home/x/proj", "", workerScope))
+	wantMintErr(t, err, "locked", "")
+	if s.Token != "" {
+		t.Fatal("a token was served")
+	}
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatalf("live = %+v", live)
+	}
+	if toks := r.st.CF().Tokens; len(toks) != 0 {
+		t.Fatalf("records = %+v", toks)
+	}
+	if len(r.eventsOf("cf-delete")) != 1 {
+		t.Fatalf("no cf-delete: %s", r.allEvents())
+	}
+}
+
+// Current says whether a served record may still be handed out: the check
+// the daemon makes just before answering.
+func TestDailyCurrent(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	s, err := r.m.Daily(context.Background(), r.approval("/home/x/proj", "", workerScope))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.m.Current(s.RecordID) {
+		t.Fatal("a fresh record is not current")
+	}
+	r.bumpArm()
+	if r.m.Current(s.RecordID) {
+		t.Fatal("a record from an ended arm is current")
+	}
+	r.armed()
+	_ = r.st.UpdateCF(func(st *store.CFState) error { st.Tokens[0].Deleting = true; return nil })
+	if r.m.Current(s.RecordID) || r.m.Current("no-such-record") {
+		t.Fatal("a deleting or missing record is current")
+	}
+}
+
+// Review fix 3: Cloudflare's generic "resource" wording is not a scope
+// problem.
+func TestDailyGenericResourceMessage(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	r.fake.FailNextMessage(1, 403, "Unauthorized to access requested resource")
+	_, err := r.m.Daily(context.Background(), r.approval("/home/x/proj", "", workerScope))
+	wantMintErr(t, err, "mint_failed", "Unauthorized to access requested resource")
+}
+
+// Review fix 4: the longest host label, remote name and project label still
+// give a name Cloudflare accepts (at most 120 characters).
+func TestDailyNameFitsLimit(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.cfg.HostLabel = strings.Repeat("h", 32)
+	r.armed()
+	origin := strings.Repeat("m", 60)
+	project := "remote:" + origin + ":/Users/x/" + strings.Repeat("p", 60)
+	if _, err := r.m.Daily(context.Background(), r.approval(project, origin, workerScope)); err != nil {
+		t.Fatal(err)
+	}
+	name := r.fake.Live()[0].Name
+	date := time.Now().UTC().Format("2006-01-02")
+	if len(name) > 120 || !strings.HasPrefix(name, "opgate "+r.cfg.HostLabel+" mmm") || !strings.HasSuffix(name, " daily "+date) {
+		t.Fatalf("name %q (%d bytes)", name, len(name))
+	}
+}
+
+// Review fix 5: a caller waiting behind another's mint stops waiting when
+// its context ends; the mint itself completes and is reused.
+func TestDailyWaiterHonoursContext(t *testing.T) {
+	r := newRig(t, allGroups...)
+	r.armed()
+	a := r.approval("/home/x/proj", "", workerScope)
+	entered, release := make(chan struct{}), make(chan struct{})
+	once := sync.Once{}
+	r.fake.SetCreateHook(func() { once.Do(func() { close(entered); <-release }) })
+	first := make(chan error, 1)
+	go func() { _, err := r.m.Daily(context.Background(), a); first <- err }()
+	<-entered
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := r.m.Daily(ctx, a)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("the waiter took %v", took)
+	}
+	wantMintErr(t, err, "unavailable", "")
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.Daily(context.Background(), a); err != nil || r.posts() != 1 {
+		t.Fatalf("reuse: %v, %d mints", err, r.posts())
+	}
+}

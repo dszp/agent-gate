@@ -177,35 +177,32 @@ func (b *broker) cfVerifyAtArm() {
 	}
 }
 
-// cfMintTimeout bounds one daily mint: the create, and the delete of a token
-// minted into a lock.
-const cfMintTimeout = 40 * time.Second
-
 // cfServe answers a cf-token request whose manifest matches the approved
 // scope with the project's daily token. The value goes into this response's
 // Values and nowhere else; the audit event names the token by its ID. The
-// remote mapping is checked again after the mint, which may take seconds.
+// remote mapping and the token's epochs are checked again after the mint,
+// which may take seconds, so a removal or a lock that lands meanwhile is
+// honoured. The caller's context bounds only its wait for another caller's
+// mint; the mint itself completes and is recorded either way.
 func (b *broker) cfServe(ctx context.Context, caller audit.Caller, entry config.Remote, a store.CFScopeApproval) rpc.Resp {
-	// The mint runs on the broker's context, not the caller's: other callers
-	// may wait on the same mint, and a token Cloudflare created must be
-	// recorded even if this caller has gone.
-	mctx, cancel := context.WithTimeout(b.ctx, cfMintTimeout)
-	defer cancel()
-	s, err := b.cf.Daily(mctx, a)
+	s, err := b.cf.Daily(ctx, a)
 	if err != nil {
 		return cfFailure(err)
 	}
 	b.mu.Lock()
 	revoked := b.remoteRevoked(entry)
 	b.mu.Unlock()
-	if revoked {
+	switch {
+	case revoked:
 		return errRemoteRevoked()
-	}
-	if ctx.Err() != nil {
+	case ctx.Err() != nil:
 		return failure("unavailable", "connection closed")
+	case !b.cf.Current(s.RecordID):
+		return failure("locked", "the daily arm ended")
 	}
 	b.log(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,
-		CF: &audit.CF{TokenID: s.RecordID, Minter: a.Minter, Mode: "daily", Expires: s.Expires}})
+		CF: &audit.CF{TokenID: s.RecordID, Minter: a.Minter, Scope: cfmint.ScopeSummary(a, b.store.CF().Minters[a.Minter]),
+			Mode: "daily", Expires: s.Expires}})
 	return rpc.Resp{OK: true, Values: map[string]string{"CLOUDFLARE_API_TOKEN": s.Token, "CLOUDFLARE_ACCOUNT_ID": s.AccountID}}
 }
 

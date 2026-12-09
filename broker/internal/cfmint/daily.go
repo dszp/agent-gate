@@ -9,7 +9,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -27,8 +26,16 @@ type Served struct {
 	Expires                    time.Time
 }
 
-// nameLabelMax bounds the project part of a token name, in bytes.
+// nameLabelMax bounds the project path element in a token name, in bytes.
 const nameLabelMax = 40
+
+// nameMax is Cloudflare's limit on a token name.
+const nameMax = 120
+
+// MintTimeout bounds one mint, once a caller holds the project's turn. The
+// mint runs on its own context, not the caller's, so it completes (and is
+// recorded) even when that caller has gone.
+const MintTimeout = 40 * time.Second
 
 // discardTimeout bounds the delete of a token minted into a lock or a
 // changed scope. It runs even if the caller has gone.
@@ -50,11 +57,17 @@ func (m *Manager) Daily(ctx context.Context, a store.CFScopeApproval) (Served, e
 	if m.d.Arm().Until.IsZero() {
 		return Served{}, errArmOff
 	}
-	pm := m.projectLock(a.Project)
-	pm.Lock()
-	defer pm.Unlock()
+	// One mint per project at a time. A caller waiting its turn stops
+	// waiting when its own context ends.
+	turn := m.projectTurn(a.Project)
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return Served{}, &Error{"unavailable", "connection closed"}
+	}
+	defer func() { <-turn }()
 	// Another caller may have minted, or the arm ended, while this one
-	// waited for the lock.
+	// waited.
 	arm := m.d.Arm()
 	if arm.Until.IsZero() {
 		return Served{}, errArmOff
@@ -62,18 +75,39 @@ func (m *Manager) Daily(ctx context.Context, a store.CFScopeApproval) (Served, e
 	if s, ok := m.reusable(a, arm); ok {
 		return s, nil
 	}
-	return m.mintDaily(ctx, a, arm)
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MintTimeout)
+	defer cancel()
+	return m.mintDaily(mctx, a, arm)
 }
 
-func (m *Manager) projectLock(project string) *sync.Mutex {
+// projectTurn is the project's one-slot semaphore for daily mints.
+func (m *Manager) projectTurn(project string) chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	pm := m.minting[project]
-	if pm == nil {
-		pm = &sync.Mutex{}
-		m.minting[project] = pm
+	turn := m.minting[project]
+	if turn == nil {
+		turn = make(chan struct{}, 1)
+		m.minting[project] = turn
 	}
-	return pm
+	return turn
+}
+
+// Current reports whether a daily record may still be handed out: it exists,
+// is neither being replaced nor deleted, is unexpired, and was minted under
+// the arm's current epochs. The daemon asks just before it answers, so a
+// lock that lands after Daily returned is still honoured.
+func (m *Manager) Current(recordID string) bool {
+	arm := m.d.Arm()
+	if arm.Until.IsZero() {
+		return false
+	}
+	for _, t := range m.d.Store.CF().Tokens {
+		if t.ID == recordID {
+			return t.Mode == "daily" && !t.Deleting && t.GraceUntil.IsZero() &&
+				t.ArmEpoch == arm.Epoch && t.AllEpoch == arm.AllEpoch && m.d.Now().Before(t.Expires)
+		}
+	}
+	return false
 }
 
 // reusable finds a daily record for a that may still be served: minted
@@ -97,8 +131,12 @@ func (m *Manager) reusable(a store.CFScopeApproval, arm ArmState) (Served, bool)
 	return Served{}, false
 }
 
-// errScopeMoved stops the record write when the approval changed mid-mint.
-var errScopeMoved = errors.New("the approved scope changed")
+// errScopeMoved and errArmMoved stop the record write when the approval or
+// the arm changed mid-mint.
+var (
+	errScopeMoved = errors.New("the approved scope changed")
+	errArmMoved   = errors.New("the daily arm ended")
+)
 
 func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm ArmState) (Served, error) {
 	cfg := m.d.Config()
@@ -124,7 +162,7 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	defer zero(tok)
 	am := apiMinter(mc, tok)
 
-	name := fmt.Sprintf("opgate %s %s daily %s", cfg.HostLabel, nameLabel(a.Project, a.Origin), m.d.Now().UTC().Format("2006-01-02"))
+	name := dailyName(cfg.HostLabel, a.Project, a.Origin, m.d.Now())
 	summary := ScopeSummary(a, m.d.Store.CF().Minters[a.Minter])
 	event := audit.Event{Type: "cf-mint", Project: a.Project,
 		CF: &audit.CF{Minter: a.Minter, Scope: summary, Mode: "daily", Expires: arm.Until}}
@@ -140,16 +178,28 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 
 	rec := store.CFToken{ID: created.ID, Minter: a.Minter, Name: name, Project: a.Project, Origin: a.Origin,
 		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch}
-	// A lock or an expiry while the mint was in flight moved an epoch: the
-	// new token is already stale.
-	if now := m.d.Arm(); now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() {
-		m.discard(ctx, am, rec, summary, "the daily arm ended during the mint")
-		return Served{}, &Error{"locked", "the daily arm ended while the token was minted"}
+	moved := func() bool {
+		now := m.d.Arm()
+		return now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero()
 	}
-	// The approval is checked in the same store write that records the
-	// token, so a replaced or revoked scope (which marks the project's
-	// records for deletion in a write of its own) cannot miss this one.
+	armEnded := &Error{"locked", "the daily arm ended while the token was minted"}
+	// A lock or an expiry while the mint was in flight moved an epoch: the
+	// new token is already stale. This check saves a store write; the one
+	// inside the write below is the one that counts.
+	if moved() {
+		m.discard(ctx, am, rec, summary, "the daily arm ended during the mint")
+		return Served{}, armEnded
+	}
+	// The epochs and the approval are checked inside the store write that
+	// makes the record visible. A lock either lands before it (and the
+	// token is discarded) or after it (and the lock's reconcile sees the
+	// record); a replaced or revoked scope, which marks the project's
+	// records in a write of its own, likewise cannot miss it. Arm takes only
+	// the grants lock, which never waits on the store.
 	err = m.d.Store.UpdateCF(func(s *store.CFState) error {
+		if moved() {
+			return errArmMoved
+		}
 		i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.Project })
 		if i < 0 || s.Scopes[i].Digest != a.Digest || s.Scopes[i].Minter != a.Minter {
 			return errScopeMoved
@@ -158,6 +208,10 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errArmMoved) {
+			m.discard(ctx, am, rec, summary, "the daily arm ended during the mint")
+			return Served{}, armEnded
+		}
 		m.discard(ctx, am, rec, summary, "the token could not be recorded")
 		if errors.Is(err, errScopeMoved) {
 			return Served{}, &Error{"scope_changed", "the approved scope changed while the token was minted"}
@@ -229,7 +283,9 @@ func (m *Manager) mintError(err error, tok []byte, policies []cfapi.Policy) *Err
 // permission group or a resource, rather than the minter or the request.
 func namesScope(msg string, policies []cfapi.Policy) bool {
 	low := strings.ToLower(msg)
-	for _, w := range []string{"permission group", "resource", "com.cloudflare."} {
+	// Not a bare "resource": Cloudflare's generic "Unauthorized to access
+	// requested resource" is about the minter, not the scope.
+	for _, w := range []string{"permission group", "com.cloudflare."} {
 		if strings.Contains(low, w) {
 			return true
 		}
@@ -244,30 +300,43 @@ func namesScope(msg string, policies []cfapi.Policy) bool {
 	return false
 }
 
+// dailyName is "opgate <host-label> <label> daily <UTC date>", with the
+// label cut so the whole name fits Cloudflare's nameMax.
+func dailyName(host, project, origin string, now time.Time) string {
+	prefix, suffix := "opgate "+host+" ", " daily "+now.UTC().Format("2006-01-02")
+	return prefix + nameLabel(project, origin, nameMax-len(prefix)-len(suffix)) + suffix
+}
+
 // nameLabel is the project part of a token name: the project's last path
 // element, cut to nameLabelMax bytes, after "<remote>:" for a remote
-// project. Spaces and control characters become "_" so the name keeps its
-// word structure for cleanup.
-func nameLabel(project, origin string) string {
+// project, and the whole cut from the end to budget bytes. Spaces and
+// control characters become "_" so the name keeps its word structure for
+// cleanup.
+func nameLabel(project, origin string, budget int) string {
 	p := project
 	if origin != "" {
 		p = strings.TrimPrefix(p, "remote:"+origin+":")
 	}
-	base := path.Base(p)
-	if len(base) > nameLabelMax {
-		n := nameLabelMax
-		for n > 0 && !utf8.RuneStart(base[n]) {
-			n--
-		}
-		base = base[:n]
-	}
+	label := cutBytes(path.Base(p), nameLabelMax)
 	if origin != "" {
-		base = origin + ":" + base
+		label = origin + ":" + label
 	}
+	label = cutBytes(label, max(budget, 0))
 	return strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return '_'
 		}
 		return r
-	}, base)
+	}, label)
+}
+
+// cutBytes cuts s to at most n bytes on a rune boundary.
+func cutBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
