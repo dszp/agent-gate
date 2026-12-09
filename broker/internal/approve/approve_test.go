@@ -795,3 +795,93 @@ func TestCanonNonCFGolden(t *testing.T) {
 		t.Fatalf("canonical bytes changed:\n got %s\nwant %s", got, goldenCanonical)
 	}
 }
+
+// A payload with no Cloudflare decision keeps the pre-Cloudflare bytes, even
+// with the new fields present and empty, so stored signatures still verify.
+func TestCanonCFOmitEmpty(t *testing.T) {
+	p := goldenPayload()
+	p.CF, p.CFRevoke = []CFDecision{}, []string{}
+	if got := string(Canonical(p)); got != goldenCanonical {
+		t.Fatalf("canonical bytes changed:\n got %s\nwant %s", got, goldenCanonical)
+	}
+	if bytes.Contains(Canonical(goldenPayload()), []byte(`"cf`)) {
+		t.Fatal("an empty Cloudflare field reached the canonical bytes")
+	}
+}
+
+func cfPayload() Payload {
+	return Payload{
+		Action:  "approve",
+		Pending: []string{"row-1"},
+		CF:      []CFDecision{{ID: "row-1", Kind: "scope", Project: "/work/p", Minter: "main", Digest: "aa11", Mode: "daily"}},
+		Exp:     t0.Add(2 * time.Minute),
+		Nonce:   []byte{1, 2},
+	}
+}
+
+// Every field of a Cloudflare decision is signed: changing any one of them
+// changes the canonical bytes, so a signature cannot be moved to another scope.
+func TestCanonCFSigned(t *testing.T) {
+	base := Canonical(cfPayload())
+	if !bytes.Contains(base, []byte(`"cf":[{`)) || !bytes.Contains(base, []byte(`"digest":"aa11"`)) {
+		t.Fatalf("decision missing from canonical bytes: %s", base)
+	}
+	for name, edit := range map[string]func(*CFDecision){
+		"digest":   func(d *CFDecision) { d.Digest = "aa12" },
+		"minter":   func(d *CFDecision) { d.Minter = "other" },
+		"project":  func(d *CFDecision) { d.Project = "/work/q" },
+		"mode":     func(d *CFDecision) { d.Mode = "stored" },
+		"kind":     func(d *CFDecision) { d.Kind = "change" },
+		"vault":    func(d *CFDecision) { d.Vault = "v" },
+		"lifetime": func(d *CFDecision) { d.Lifetime = time.Hour },
+	} {
+		p := cfPayload()
+		edit(&p.CF[0])
+		if bytes.Equal(Canonical(p), base) {
+			t.Errorf("%s: a changed decision gives the same canonical bytes", name)
+		}
+	}
+	rev := Payload{Action: "revoke", CFRevoke: []string{"/work/p"}, Exp: t0, Nonce: []byte{1}}
+	rev2 := rev
+	rev2.CFRevoke = []string{"/work/q"}
+	if bytes.Equal(Canonical(rev), Canonical(rev2)) || !bytes.Contains(Canonical(rev), []byte(`"cf_revoke":["/work/p"]`)) {
+		t.Errorf("revoke list not signed: %s", Canonical(rev))
+	}
+}
+
+// Ruling F6: every Cloudflare decision's row is in Pending, so the existing
+// all-or-nothing removal covers it.
+func TestCFDecisionMustBePending(t *testing.T) {
+	if err := cfPayload().Validate(); err != nil {
+		t.Fatalf("valid payload refused: %v", err)
+	}
+	for name, edit := range map[string]func(*Payload){
+		"id not pending":   func(p *Payload) { p.Pending = nil },
+		"other id pending": func(p *Payload) { p.Pending = []string{"row-2"} },
+		"unknown kind":     func(p *Payload) { p.CF[0].Kind = "wide" },
+		"control char":     func(p *Payload) { p.CF[0].Project = "/work/\x00p" },
+		"bad utf-8":        func(p *Payload) { p.CF[0].Digest = "\xff" },
+		"duplicate":        func(p *Payload) { p.CF = append(p.CF, p.CF[0]) },
+		"negative life":    func(p *Payload) { p.CF[0].Lifetime = -time.Hour },
+		"on a revoke":      func(p *Payload) { p.Action = "revoke" },
+	} {
+		p := cfPayload()
+		edit(&p)
+		if !errors.Is(p.Validate(), ErrInvalidPayload) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	rev := Payload{Action: "revoke", CFRevoke: []string{"/work/p"}}
+	if err := rev.Validate(); err != nil {
+		t.Errorf("a revoke of one Cloudflare scope is a component on its own: %v", err)
+	}
+	for name, p := range map[string]Payload{
+		"revoke list on approve": {Action: "approve", Pending: []string{"x"}, CFRevoke: []string{"/work/p"}},
+		"control char":           {Action: "revoke", CFRevoke: []string{"/work/\np"}},
+		"empty project":          {Action: "revoke", CFRevoke: []string{""}},
+	} {
+		if !errors.Is(p.Validate(), ErrInvalidPayload) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

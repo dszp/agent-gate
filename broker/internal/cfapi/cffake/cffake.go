@@ -136,12 +136,13 @@ func (s *Server) AddMinter(kind cfapi.Kind, accountID string, groups ...string) 
 	return r.value
 }
 
-// AddZone registers a zone and returns its ID.
+// AddZone registers a zone and returns its ID: 32 lower-case hex characters,
+// the shape Cloudflare uses and cfscope requires.
 func (s *Server) AddZone(accountID, name string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seq++
-	z := zone{id: fmt.Sprintf("zone-%d-%s", s.seq, randHex(4)), account: accountID, name: name}
+	z := zone{id: randHex(16), account: accountID, name: name}
 	s.zones = append(s.zones, z)
 	return z.id
 }

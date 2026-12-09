@@ -305,3 +305,37 @@ func (s Scope) ForProject(kind cfapi.Kind, minterAccount string) (string, error)
 	}
 	return id, nil
 }
+
+// Refs returns every permission-group reference in s, as written, once per
+// place it appears.
+func (s Scope) Refs() []string {
+	var out []string
+	for _, a := range s.Accounts {
+		out = append(out, a.Account...)
+		out = append(out, a.AllZones...)
+		for _, gs := range a.Workers {
+			out = append(out, gs...)
+		}
+		for _, gs := range a.Zones {
+			out = append(out, gs...)
+		}
+	}
+	return out
+}
+
+// knownNames are the groups opgate names itself (cfapi's constants). Before
+// a minter is verified there is no group list to check a reference against,
+// so only these names can be taken at face value: anything else, an ID in
+// particular, could be a deny-listed group in disguise.
+var knownNames = func() map[string]bool {
+	m := map[string]bool{}
+	for _, n := range []string{cfapi.GroupWorkersEditor, cfapi.GroupWorkersRoutesWrite, cfapi.GroupWorkersAdmin,
+		cfapi.GroupZoneRead, cfapi.GroupDNSWrite, cfapi.GroupAccessAppsWrite} {
+		m[Normalize(n)] = true
+	}
+	return m
+}()
+
+// KnownName reports whether ref is one of the group names opgate knows
+// without asking Cloudflare.
+func KnownName(ref string) bool { return knownNames[Normalize(ref)] }

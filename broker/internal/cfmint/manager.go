@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
@@ -239,4 +240,32 @@ func (m *Manager) check(ctx context.Context, mc config.CFMinter, extraDeny []str
 	}
 	st.Status = "active"
 	return st
+}
+
+// ZoneID looks a zone up with the minter, which the caller must hold. It is
+// how approval-time resolution names a zone's ID (cfscope.ZoneResolver, one
+// minter). A zone Cloudflare does not know gives scope_unsupported; any other
+// failure mint_failed. Neither carries the minter value.
+func (m *Manager) ZoneID(ctx context.Context, minter, accountID, zone string) (string, error) {
+	var mc config.CFMinter
+	if cfg := m.d.Config(); cfg != nil {
+		mc = cfg.Minters[minter]
+	}
+	if mc.Name == "" {
+		return "", &Error{"bad_request", "no Cloudflare minter is configured under " + minter}
+	}
+	tok := m.token(minter)
+	if tok == nil {
+		return "", &Error{"locked", "the Cloudflare minter " + minter + " is not loaded"}
+	}
+	defer zero(tok)
+	id, err := m.d.API.ZoneID(ctx, apiMinter(mc, tok), accountID, zone)
+	if err == nil {
+		return id, nil
+	}
+	var ae *cfapi.APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		return "", &Error{"scope_unsupported", fmt.Sprintf("zone %q was not found in account %s", zone, accountID)}
+	}
+	return "", &Error{"mint_failed", fmt.Sprintf("looking up zone %q failed: %s", zone, scrub(err.Error(), tok))}
 }

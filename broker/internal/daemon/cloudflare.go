@@ -3,15 +3,25 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
+	"github.com/dszp/agent-gate/broker/internal/cfscope"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/manifest"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -168,4 +178,464 @@ func (b *broker) cfVerifyAtArm() {
 			}
 		}()
 	}
+}
+
+// cfServeApproved answers a cf-token request whose manifest matches the
+// approved scope. Minting the daily token is the next step's; until it lands
+// this answers locked, and tests see that the approved path was reached.
+var cfServeApproved = func(b *broker, ctx context.Context, caller audit.Caller, a store.CFScopeApproval) rpc.Resp {
+	return failure("locked", "daily mint arrives in a later step")
+}
+
+// cfRequest is a project's cloudflare entry, checked and in the form an
+// approval records: the account filled in, canonical bytes and their digest.
+type cfRequest struct {
+	scope     cfscope.Scope
+	canonical []byte
+	digest    string
+}
+
+// cfFailure maps a cfscope or cfmint refusal to the caller's failure word.
+func cfFailure(err error) rpc.Resp {
+	var se *cfscope.Error
+	if errors.As(err, &se) {
+		return failure(se.Word, se.Detail)
+	}
+	var me *cfmint.Error
+	if errors.As(err, &me) {
+		return failure(me.Word, me.Detail)
+	}
+	return internal()
+}
+
+func groupText(ref string) string { return strings.Join(strings.Fields(ref), " ") }
+
+// placeholderZones lets queue-time checks run Resolve's group checks without
+// a network call: every zone gets the same well-formed ID.
+type placeholderZones struct{}
+
+func (placeholderZones) ZoneID(context.Context, string, string) (string, error) {
+	return strings.Repeat("0", 32), nil
+}
+
+// checkCFRequest parses and checks a project's cloudflare entry. Every refusal
+// here happens before anything is queued: a deny-list group however it is
+// written (ruling F3), a group the minter does not have, a group on a
+// resource it cannot apply to. It makes no network call. Needs b.mu.
+func (b *broker) checkCFRequest(p *manifest.Project) (cfRequest, rpc.Resp) {
+	if len(p.Cloudflare) == 0 {
+		return cfRequest{}, failure("not_found", "the manifest has no cloudflare entry")
+	}
+	s, err := cfscope.Parse(p.Cloudflare)
+	if err != nil {
+		return cfRequest{}, cfFailure(err)
+	}
+	cfg := b.items.Cloudflare
+	var mc config.CFMinter
+	if cfg != nil {
+		mc = cfg.Minters[s.Minter]
+	}
+	if mc.Name == "" {
+		return cfRequest{}, failure("not_found", fmt.Sprintf("no Cloudflare minter %q", s.Minter))
+	}
+	account, err := s.ForProject(cfapi.Kind(mc.Kind), mc.AccountID)
+	if err != nil {
+		return cfRequest{}, cfFailure(err)
+	}
+	s.Accounts[0].AccountID = account
+	refs := s.Refs()
+	denied := func(ref string) rpc.Resp {
+		return failure(cfscope.WordDenied, fmt.Sprintf("permission group %q is never granted", groupText(ref)))
+	}
+	for _, ref := range refs {
+		if cfscope.DeniedByName(ref, cfg.Deny) {
+			return cfRequest{}, denied(ref)
+		}
+	}
+	st := b.store.CF().Minters[s.Minter]
+	if len(st.Groups) == 0 {
+		// No group list to look an ID up in: only names opgate knows can
+		// be taken at face value.
+		for _, ref := range refs {
+			if !cfscope.KnownName(ref) {
+				return cfRequest{}, failure(cfscope.WordUnsupported, fmt.Sprintf("permission group %q can't be checked: minter not verified yet", groupText(ref)))
+			}
+		}
+	} else {
+		groups := cfmint.GroupsOf(st)
+		d, err := cfscope.NewDenier(groups, cfg.Deny)
+		if err != nil {
+			return cfRequest{}, failure(cfscope.WordUnsupported, "minter "+s.Minter+" cannot be used: "+err.Error())
+		}
+		for _, ref := range refs {
+			if d.DeniedRef(ref) {
+				return cfRequest{}, denied(ref)
+			}
+		}
+		for _, l := range cfscope.Lines(s, groups) {
+			if !l.Unresolved && d.DeniedRef(l.Group) {
+				return cfRequest{}, denied(l.Group)
+			}
+		}
+		if _, err := cfscope.Resolve(context.Background(), s, groups, d, placeholderZones{}); err != nil {
+			return cfRequest{}, cfFailure(err)
+		}
+	}
+	return cfRequest{scope: s, canonical: s.Canonical(), digest: s.Digest()}, rpc.Resp{}
+}
+
+// cfApproval returns the project's approved scope, if any. Needs b.mu.
+func (b *broker) cfApproval(project string) (store.CFScopeApproval, bool) {
+	for _, a := range b.store.CF().Scopes {
+		if a.Project == project {
+			return a, true
+		}
+	}
+	return store.CFScopeApproval{}, false
+}
+
+// cfTokenOp serves a project's Cloudflare deploy token. A manifest whose
+// cloudflare entry matches the approved scope goes on to the mint; anything
+// else queues a cf-scope row for the owner, answered not_approved (no
+// approval yet) or scope_changed (the entry differs from the approval, which
+// keeps working until a new one replaces it). --wait waits on that row.
+func (b *broker) cfTokenOp(ctx context.Context, caller audit.Caller, entry config.Remote, req rpc.Req, p *manifest.Project) rpc.Resp {
+	if len(req.Args) != 0 {
+		return failure("unsupported", "cf-token takes no arguments")
+	}
+	if p == nil {
+		return failure("no_manifest", "cf-token needs a project")
+	}
+	b.mu.Lock()
+	wait := min(req.Wait, b.cfg.WaitMax)
+	b.mu.Unlock()
+	end := time.Now().Add(wait)
+	var held *waiter
+	heldID := ""
+	holding := false
+	defer func() {
+		if held != nil {
+			b.releaseWaiter(heldID, held)
+		}
+		if holding {
+			b.releaseWaitSlot(caller.Remote)
+		}
+	}()
+	defer b.crashOnPanic()
+	for {
+		b.mu.Lock()
+		if ctx.Err() != nil {
+			b.mu.Unlock()
+			return failure("unavailable", "connection closed")
+		}
+		r, res := b.checkCFRequest(p)
+		if res.Word != "" {
+			b.mu.Unlock()
+			return res
+		}
+		approved, found := b.cfApproval(p.Root)
+		if found && approved.Digest == r.digest {
+			b.mu.Unlock()
+			return cfServeApproved(b, ctx, caller, approved)
+		}
+		denyKey := remoteDenyKey(caller.Remote, "cf:"+p.Root)
+		switch {
+		case strings.TrimSpace(req.Reason) == "":
+			b.mu.Unlock()
+			return failure("no_reason", "a reason is required")
+		case time.Now().Before(b.store.DeniedUntil(p.Root, denyKey)):
+			b.mu.Unlock()
+			return failure("not_approved", "recently denied")
+		case wait > 0 && !holding && b.waitSlotsFull(caller.Remote):
+			b.mu.Unlock()
+			return failure("not_approved", "too many waiting clients")
+		case wait > 0 && time.Until(end) <= 0:
+			b.mu.Unlock()
+			return failure("not_approved", "approval wait expired")
+		case b.remoteRevoked(entry):
+			b.mu.Unlock()
+			return errRemoteRevoked()
+		}
+		// Sensitive: a token grant is shown and sorted like a sensitive request.
+		pending := store.Pending{Kind: store.KindCFScope, Project: p.Root, CFMinter: r.scope.Minter, CFScope: r.canonical,
+			Digest: r.digest, Origin: caller.Remote, Reason: req.Reason, DenyKey: denyKey, Sensitive: true}
+		if wait > 0 {
+			pending.Waiting = 1
+		}
+		row, err := b.store.AddPending(pending)
+		if err != nil {
+			b.mu.Unlock()
+			if errors.Is(err, store.ErrPendingFull) {
+				return failure("unavailable", "approval queue is full")
+			}
+			return internal()
+		}
+		b.scheduleDisplay(false)
+		b.notify(row, wait > 0)
+		if wait <= 0 {
+			b.mu.Unlock()
+			resp := rpc.Resp{Word: "not_approved", Detail: "approval requested", RequestID: row.ID, PageURL: b.requestLink(row.ID)}
+			if found {
+				resp.Word, resp.Detail = "scope_changed", "the manifest's cloudflare entry differs from the approved scope; approval requested"
+			}
+			return resp
+		}
+		if !holding {
+			b.takeWaitSlot(caller.Remote)
+			holding = true
+		}
+		held, heldID = b.addWaiter(row), row.ID
+		b.mu.Unlock()
+		if res := b.waitFor(ctx, time.Until(end), row, held); res.Word != "" {
+			if found && res.Word == "not_approved" {
+				res.Word = "scope_changed"
+			}
+			return res
+		}
+		b.releaseWaiter(heldID, held)
+		held = nil
+	}
+}
+
+// cfApproved is one Cloudflare decision checked and resolved at approval
+// time, ready to record.
+type cfApproved struct {
+	d        approve.CFDecision
+	origin   string
+	account  string
+	scope    []byte
+	policies json.RawMessage
+	summary  string
+}
+
+// cfZones resolves zones through one held minter.
+type cfZones struct {
+	b      *broker
+	minter string
+}
+
+func (z cfZones) ZoneID(ctx context.Context, accountID, zone string) (string, error) {
+	return z.b.cf.ZoneID(ctx, z.minter, accountID, zone)
+}
+
+// cfRefusal is an approval refusal the page shows: the failure word and why.
+func cfRefusal(err error) error {
+	var se *cfscope.Error
+	if errors.As(err, &se) {
+		return errors.New(se.Word + ": " + se.Detail)
+	}
+	var me *cfmint.Error
+	if errors.As(err, &me) {
+		return errors.New(me.Word + ": " + me.Detail)
+	}
+	return errors.New("mint_failed: the scope could not be resolved")
+}
+
+var errCFChanged = errors.New("a Cloudflare request changed; reload")
+
+// cfSummaryMax bounds the scope summary an audit event carries.
+const cfSummaryMax = 300
+
+// cfSummary is a scope's lines as one audit string, at most cfSummaryMax runes.
+func cfSummary(lines []cfscope.Line) string {
+	parts := make([]string, 0, len(lines))
+	for _, l := range lines {
+		parts = append(parts, l.Group+" on "+strings.Join(l.Resources, ", "))
+	}
+	s := strings.Join(parts, "; ")
+	if utf8.RuneCountInString(s) > cfSummaryMax {
+		s = string([]rune(s)[:cfSummaryMax-1]) + "…"
+	}
+	return s
+}
+
+// prepareCF checks and resolves every Cloudflare decision in the plan. It
+// runs under b.mu inside the approval's budget, with the seal open: this is
+// the one place a Cloudflare call may run under b.mu (approval-time
+// resolution). Each minter is held for the length of the call and released
+// on return. Any refusal refuses the whole approval; nothing is recorded.
+func (b *broker) prepareCF(ctx context.Context, plan *applyPlan) error {
+	if len(plan.p.CF) == 0 {
+		return nil
+	}
+	cfg := b.items.Cloudflare
+	if cfg == nil {
+		return errors.New("Cloudflare is not configured")
+	}
+	held := map[string]string{}
+	defer func() {
+		for minter, reason := range held {
+			b.cf.Release(minter, reason)
+		}
+	}()
+	for _, d := range plan.p.CF {
+		row := plan.rows[d.ID]
+		if d.Kind != "scope" || row.Kind != store.KindCFScope || row.Project != d.Project || row.CFMinter != d.Minter || row.Digest != d.Digest {
+			return errCFChanged
+		}
+		if d.Mode != "daily" {
+			return errors.New("only daily mode is available")
+		}
+		s, err := cfscope.Parse(row.CFScope)
+		if err != nil || s.Digest() != d.Digest || s.Minter != d.Minter {
+			return errCFChanged
+		}
+		mc, ok := cfg.Minters[d.Minter]
+		if !ok {
+			return fmt.Errorf("no Cloudflare minter %q is configured", d.Minter)
+		}
+		account, err := s.ForProject(cfapi.Kind(mc.Kind), mc.AccountID)
+		if err != nil {
+			return cfRefusal(err)
+		}
+		if account != s.Accounts[0].AccountID {
+			return errors.New("scope_unsupported: the scope's account is not the minter's")
+		}
+		if _, ok := held[d.Minter]; !ok {
+			// Hold reasons are a set: the row ID keeps this one ours.
+			reason := "approve " + d.ID
+			if err := b.cf.Load(d.Minter, reason); err != nil {
+				return cfRefusal(err)
+			}
+			held[d.Minter] = reason
+		}
+		st := b.store.CF().Minters[d.Minter]
+		if len(st.Groups) == 0 {
+			if st, err = b.cf.Verify(ctx, d.Minter); err != nil {
+				return cfRefusal(err)
+			}
+		}
+		if st.Status != "active" {
+			return fmt.Errorf("Cloudflare minter %s is not verified: %s", d.Minter, st.Status)
+		}
+		// One group snapshot for the deny list, the lines and the policies.
+		groups := cfmint.GroupsOf(st)
+		den, err := cfscope.NewDenier(groups, cfg.Deny)
+		if err != nil {
+			return fmt.Errorf("Cloudflare minter %s cannot be used: %v", d.Minter, err)
+		}
+		lines := cfscope.Lines(s, groups)
+		for _, l := range lines {
+			if l.Unresolved {
+				return fmt.Errorf("scope_unsupported: minter %s has no permission group %s", d.Minter, l.Group)
+			}
+		}
+		policies, err := cfscope.Resolve(ctx, s, groups, den, cfZones{b, d.Minter})
+		if err != nil {
+			if ctx.Err() != nil {
+				return errBudget
+			}
+			return cfRefusal(err)
+		}
+		pj, err := json.Marshal(policies)
+		if err != nil {
+			return err
+		}
+		plan.cf = append(plan.cf, cfApproved{d: d, origin: row.Origin, account: account, scope: s.Canonical(), policies: pj, summary: cfSummary(lines)})
+	}
+	return nil
+}
+
+// checkCFRevoke refuses a revoke naming a project with no approved scope. It
+// changes nothing: commitCF removes the approvals (ruling F8). Needs b.mu.
+func (b *broker) checkCFRevoke(projects []string) error {
+	for _, project := range projects {
+		if _, ok := b.cfApproval(project); !ok {
+			return errors.New("a Cloudflare approval no longer exists; reload")
+		}
+	}
+	return nil
+}
+
+// markDaily marks every daily token of project for deletion, so serving
+// stops at once and the cf worker deletes them (ruling F9). It reports
+// whether it marked any.
+func markDaily(s *store.CFState, project string) bool {
+	marked := false
+	for i := range s.Tokens {
+		t := &s.Tokens[i]
+		if t.Project == project && t.Mode == "daily" && !t.Deleting {
+			t.Deleting, marked = true, true
+		}
+	}
+	return marked
+}
+
+// commitCF records the plan's Cloudflare decisions: each approved scope
+// replaces the project's previous one, and each revoke removes it. A scope
+// that is replaced or revoked marks the project's daily tokens for deletion,
+// so a narrower scope takes effect at once. It runs under b.mu after the
+// final budget check and makes no network call.
+func (b *broker) commitCF(plan *applyPlan) error {
+	if len(plan.cf) == 0 && len(plan.p.CFRevoke) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	var events []audit.Event
+	marked := false
+	err := b.store.UpdateCF(func(s *store.CFState) error {
+		events, marked = nil, false
+		for _, a := range plan.cf {
+			if i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == a.d.Project }); i >= 0 {
+				if s.Scopes[i].Digest != a.d.Digest && markDaily(s, a.d.Project) {
+					marked = true
+				}
+				s.Scopes = slices.Delete(s.Scopes, i, i+1)
+			}
+			s.Scopes = append(s.Scopes, store.CFScopeApproval{
+				Project: a.d.Project, Origin: a.origin, Minter: a.d.Minter, Digest: a.d.Digest, AccountID: a.account,
+				Mode: a.d.Mode, Scope: a.scope, Policies: a.policies, ApprovedAt: now, Passkey: plan.pk.ID,
+			})
+			events = append(events, audit.Event{Type: "cf-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
+				Detail: a.d.ID, CF: &audit.CF{Minter: a.d.Minter, Scope: a.summary, Mode: a.d.Mode}})
+		}
+		for _, project := range plan.p.CFRevoke {
+			i := slices.IndexFunc(s.Scopes, func(x store.CFScopeApproval) bool { return x.Project == project })
+			if i < 0 {
+				return errors.New("a Cloudflare approval no longer exists; reload")
+			}
+			old := s.Scopes[i]
+			s.Scopes = slices.Delete(s.Scopes, i, i+1)
+			if markDaily(s, project) {
+				marked = true
+			}
+			events = append(events, audit.Event{Type: "cf-scope-revoke", Result: "ok", Passkey: plan.pk.ID, Project: project,
+				CF: &audit.CF{Minter: old.Minter, Scope: b.cfStoredSummary(old, s.Minters[old.Minter]), Mode: old.Mode}})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, e := range events {
+		b.log(e)
+	}
+	if marked {
+		b.kickCF()
+	}
+	return nil
+}
+
+// cfStoredSummary describes an approved scope for the audit log, from the
+// minter's cached groups.
+func (b *broker) cfStoredSummary(a store.CFScopeApproval, st store.CFMinterStatus) string {
+	s, err := cfscope.Parse(a.Scope)
+	if err != nil {
+		return ""
+	}
+	return cfSummary(cfscope.Lines(s, cfmint.GroupsOf(st)))
+}
+
+// kickCF wakes the Cloudflare worker to act on tokens marked for deletion.
+// The worker (deletion and the hourly sweep) arrives with the daily mint;
+// until then marking a token Deleting is what stops it being served.
+func (b *broker) kickCF() {}
+
+// cfRowDigest is a pending row's stored scope as a fixed-size identity.
+func cfRowDigest(p store.Pending) string {
+	if len(p.CFScope) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(p.CFScope)
+	return hex.EncodeToString(sum[:])
 }

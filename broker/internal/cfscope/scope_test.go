@@ -184,3 +184,37 @@ func TestErrorString(t *testing.T) {
 		t.Fatalf("Error() = %q", e.Error())
 	}
 }
+
+func TestRefsListsEveryReference(t *testing.T) {
+	s := mustParse(t, `{"accounts":[{"account_id":"`+acct+`","account":["A"],"all_zones":["B"],"workers":{"w":["C","C"]},"zones":{"z.example":["D"]}},{"account_id":"`+acct2+`","account":["E"]}]}`)
+	got := s.Refs()
+	for _, want := range []string{"A", "B", "C", "D", "E"} {
+		if !slicesContains(got, want) {
+			t.Errorf("Refs() = %v, missing %q", got, want)
+		}
+	}
+}
+
+func slicesContains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+func TestKnownName(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"Workers Editor":            true,
+		"  workers   routes write ": true,
+		"Zone Read":                 true,
+		"pg-workers-editor":         false,
+		"Workers KV Storage Write":  false,
+		"":                          false,
+	} {
+		if got := cfscope.KnownName(ref); got != want {
+			t.Errorf("KnownName(%q) = %v, want %v", ref, got, want)
+		}
+	}
+}

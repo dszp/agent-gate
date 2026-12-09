@@ -11,9 +11,13 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/approve"
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/cfapi/cffake"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
+	"github.com/dszp/agent-gate/broker/internal/cfscope"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
+	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
 const cfTestAccount = "0123456789abcdef0123456789abcdef"
@@ -265,5 +269,466 @@ func TestEnrollCFMinterVerifyRunsWithoutBrokerLock(t *testing.T) {
 	}
 	if f.b.cf.Loaded("main") || f.b.cf.Held("main") {
 		t.Fatal("minter stayed in memory after the enrolment")
+	}
+}
+
+// A deploy scope a project might ask for: the Workers editor role on one
+// Worker and routes on one zone.
+const cfDeployScope = `{"minter":"main","workers":{"api":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"]}}`
+
+// cfScopeFixture is cfFixture with minter "main" enrolled and verified (so
+// its permission groups are cached), zone example.test known to the fake,
+// and a manifest whose cloudflare entry is scope.
+func cfScopeFixture(t *testing.T, scope string) (*fixture, *cffake.Server, string) {
+	t.Helper()
+	f, fake, _ := cfFixture(t)
+	token := fake.AddMinter(cfapi.KindAccount, cfTestAccount, cfapi.GroupWorkersEditor, cfapi.GroupWorkersRoutesWrite, cfapi.GroupZoneRead)
+	zone := fake.AddZone(cfTestAccount, "example.test")
+	f.b.mu.Lock()
+	if err := f.b.seal.Unlock(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.seal.Put(cfmint.SealName("main"), []byte(token)); err != nil {
+		t.Fatal(err)
+	}
+	f.b.mu.Unlock()
+	if st, err := f.b.cf.Verify(context.Background(), "main"); err != nil || st.Status != "active" {
+		t.Fatalf("verify: %+v %v", st, err)
+	}
+	f.b.mu.Lock()
+	f.b.seal.Lock()
+	f.b.mu.Unlock()
+	setCFManifest(t, f, scope)
+	return f, fake, zone
+}
+
+func setCFManifest(t *testing.T, f *fixture, scope string) {
+	t.Helper()
+	putFile(t, f.manifest, `{"cloudflare":`+scope+`}`, 0600)
+}
+
+func cfToken(f *fixture) rpc.Resp { return f.send(rpc.Req{Op: "cf-token"}) }
+
+// wantDigest is the digest the broker should record for scope: the scope as
+// parsed, with the account a project scope resolves to filled in.
+func wantDigest(t *testing.T, scope string) string {
+	t.Helper()
+	s, err := cfscope.Parse([]byte(scope))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Accounts[0].AccountID = cfTestAccount
+	return s.Digest()
+}
+
+func cfRows(f *fixture) []store.Pending {
+	var out []store.Pending
+	for _, p := range f.b.store.Pending() {
+		if p.Kind == store.KindCFScope {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// approveCF approves a pending scope row on the page, as daily.
+func approveCF(t *testing.T, f *fixture, row store.Pending) {
+	t.Helper()
+	f.approve(f.key(), cfSelection(row), nil)
+}
+
+func cfSelection(row store.Pending) map[string]any {
+	return map[string]any{"cf": map[string]any{row.ID: map[string]string{"mode": "daily", "digest": row.Digest}}}
+}
+
+func TestScopeQueuedNotApproved(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	r := cfToken(f)
+	wantWord(t, r, "not_approved")
+	if r.RequestID == "" || !strings.HasSuffix(r.PageURL, "/r/"+r.RequestID) {
+		t.Fatalf("no request ID or page link: %+v", r)
+	}
+	rows := f.b.store.Pending()
+	if len(rows) != 1 {
+		t.Fatalf("pending = %+v", rows)
+	}
+	row := rows[0]
+	if row.ID != r.RequestID || row.Kind != store.KindCFScope || row.Project != "/example" || row.CFMinter != "main" ||
+		row.Origin != "" || row.Reason != "example reason" || row.DenyKey != "cf:/example" || !row.Sensitive {
+		t.Fatalf("row = %+v", row)
+	}
+	if want := wantDigest(t, cfDeployScope); row.Digest != want {
+		t.Fatalf("digest %q, want %q", row.Digest, want)
+	}
+	// The stored scope is the canonical form the digest covers, naming the
+	// account it resolved to.
+	s, err := cfscope.Parse(row.CFScope)
+	if err != nil || s.Digest() != row.Digest || s.Accounts[0].AccountID != cfTestAccount {
+		t.Fatalf("stored scope %s (%v) does not match its digest", row.CFScope, err)
+	}
+	// The same request again merges into the same row.
+	if again := cfToken(f); again.RequestID != row.ID || len(f.b.store.Pending()) != 1 {
+		t.Fatalf("re-request: %+v, rows %d", again, len(f.b.store.Pending()))
+	}
+	if strings.Contains(auditText(t, f), "cfm-") {
+		t.Fatal("minter value in the audit log")
+	}
+}
+
+func TestScopeNoMinter(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, `{"minter":"nope","workers":{"api":["Workers Editor"]}}`)
+	r := cfToken(f)
+	wantWord(t, r, "not_found")
+	if r.Detail != `no Cloudflare minter "nope"` {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	putFile(t, f.manifest, `{"secrets":[]}`, 0600)
+	wantWord(t, cfToken(f), "not_found")
+	if len(f.b.store.Pending()) != 0 {
+		t.Fatal("a request was queued")
+	}
+}
+
+// Review Focus 3 / ruling F3: a deny-list group is refused before anything is
+// queued, by name in any spelling and by ID.
+func TestScopeDeniedNotQueued(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	for _, ref := range []string{"api tokens  write", "pg-api-tokens-write", "PG-API-TOKENS-WRITE"} {
+		setCFManifest(t, f, `{"minter":"main","account":[`+jsonString(ref)+`]}`)
+		r := cfToken(f)
+		wantWord(t, r, "scope_denied")
+		if !strings.Contains(r.Detail, "is never granted") {
+			t.Errorf("%q: detail %q", ref, r.Detail)
+		}
+		if n := len(f.b.store.Pending()); n != 0 {
+			t.Fatalf("%q: %d rows queued", ref, n)
+		}
+	}
+	// A denied group beside allowed ones still refuses the whole scope.
+	setCFManifest(t, f, `{"minter":"main","workers":{"api":["Workers Editor"]},"account":["Billing Read"]}`)
+	wantWord(t, cfToken(f), "scope_denied")
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows queued", n)
+	}
+}
+
+// Without a verified minter there is no group list: a name on the deny list
+// is still refused, and any reference that is not a known name is refused
+// rather than queued, since it cannot be checked.
+func TestScopeDeniedNoGroupCache(t *testing.T) {
+	f, _, _ := cfFixture(t)
+	setCFManifest(t, f, `{"minter":"main","account":["Account API Tokens Read"]}`)
+	wantWord(t, cfToken(f), "scope_denied")
+	for _, ref := range []string{"pg-api-tokens-write", "Workers KV Storage Write"} {
+		setCFManifest(t, f, `{"minter":"main","account":[`+jsonString(ref)+`]}`)
+		r := cfToken(f)
+		wantWord(t, r, "scope_unsupported")
+		if !strings.Contains(r.Detail, "minter not verified yet") {
+			t.Errorf("%q: detail %q", ref, r.Detail)
+		}
+	}
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows queued", n)
+	}
+	// A known name queues even before the minter is verified.
+	setCFManifest(t, f, `{"minter":"main","workers":{"api":["Workers Editor"]}}`)
+	wantWord(t, cfToken(f), "not_approved")
+}
+
+func TestScopeUnknownGroupRefused(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, `{"minter":"main","account":["Workers Teleport Write"]}`)
+	r := cfToken(f)
+	wantWord(t, r, "scope_unsupported")
+	if !strings.Contains(r.Detail, "Workers Teleport Write") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	// A zone group on a Worker would be a broad grant on a narrow line.
+	setCFManifest(t, f, `{"minter":"main","workers":{"api":["DNS Write"]}}`)
+	wantWord(t, cfToken(f), "scope_unsupported")
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows queued", n)
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestScopeApproveResolves(t *testing.T) {
+	f, fake, zone := cfScopeFixture(t, cfDeployScope)
+	// An agent waits on the request; the approval answers it.
+	done := make(chan rpc.Resp, 1)
+	go func() { done <- f.send(rpc.Req{Op: "cf-token", Wait: 5 * time.Second}) }()
+	f.waiting(1)
+	rows := cfRows(f)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	approveCF(t, f, rows[0])
+	select {
+	case r := <-done:
+		// Serving the approved scope is the next step's: it answers locked.
+		wantWord(t, r, "locked")
+		if r.Detail != "daily mint arrives in a later step" {
+			t.Fatalf("detail %q", r.Detail)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting agent was not answered")
+	}
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows still pending", n)
+	}
+	scopes := f.b.store.CF().Scopes
+	if len(scopes) != 1 {
+		t.Fatalf("scopes = %+v", scopes)
+	}
+	a := scopes[0]
+	if a.Project != "/example" || a.Minter != "main" || a.Digest != rows[0].Digest || a.Mode != "daily" ||
+		a.AccountID != cfTestAccount || a.Passkey == "" || a.ApprovedAt.IsZero() {
+		t.Fatalf("approval = %+v", a)
+	}
+	var policies []cfapi.Policy
+	if err := json.Unmarshal(a.Policies, &policies); err != nil {
+		t.Fatal(err)
+	}
+	zoneKey := "com.cloudflare.api.account.zone." + zone
+	found := false
+	for _, p := range policies {
+		if _, ok := p.Resources[zoneKey]; ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("policies do not name the resolved zone %s: %s", zone, a.Policies)
+	}
+	if n := fake.Calls("GET", "/zones"); n != 1 {
+		t.Fatalf("zone lookups = %d, want 1", n)
+	}
+	events := eventsOf(t, f, "cf-scope-approve")
+	if len(events) != 1 || events[0].CF == nil || events[0].CF.Minter != "main" || events[0].Project != "/example" ||
+		!strings.Contains(events[0].CF.Scope, "Workers Editor") || !strings.Contains(events[0].CF.Scope, "example.test") ||
+		events[0].Passkey == "" {
+		t.Fatalf("approve audit: %+v", events)
+	}
+	if f.b.seal.Unlocked() || f.b.cf.Loaded("main") {
+		t.Fatal("the seal or the minter stayed open after the approval")
+	}
+	// The approved scope now serves (next step), with no new row.
+	wantWord(t, cfToken(f), "locked")
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows queued after approval", n)
+	}
+}
+
+func TestScopeApproveUnknownZoneRefused(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, `{"minter":"main","zones":{"missing.test":["Workers Routes Write"]}}`)
+	wantWord(t, cfToken(f), "not_approved")
+	row := cfRows(f)[0]
+	begin := f.page("/api/begin", cfSelection(row))
+	if begin.Code != 200 {
+		t.Fatalf("begin: %d %s", begin.Code, begin.Body.String())
+	}
+	w := f.finish(f.key(), begin, nil)
+	if w.Code == 200 || !strings.Contains(w.Body.String(), "missing.test") {
+		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
+	}
+	if rows := cfRows(f); len(rows) != 1 || rows[0].ID != row.ID {
+		t.Fatalf("the row did not stay pending: %+v", rows)
+	}
+	if n := len(f.b.store.CF().Scopes); n != 0 {
+		t.Fatalf("%d approvals stored", n)
+	}
+	if f.b.cf.Loaded("main") {
+		t.Fatal("the minter stayed in memory after a refused approval")
+	}
+}
+
+// Approval-time resolution checks the groups again: a group the minter no
+// longer reports refuses the approval, even after the page showed it.
+func TestScopeApproveUnknownGroupRefused(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	row := cfRows(f)[0]
+	begin := f.page("/api/begin", cfSelection(row))
+	if begin.Code != 200 {
+		t.Fatalf("begin: %d %s", begin.Code, begin.Body.String())
+	}
+	if err := f.b.store.UpdateCF(func(s *store.CFState) error {
+		st := s.Minters["main"]
+		var keep []store.CFGroup
+		for _, g := range st.Groups {
+			if g.Name != cfapi.GroupWorkersRoutesWrite {
+				keep = append(keep, g)
+			}
+		}
+		st.Groups = keep
+		s.Minters["main"] = st
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := f.finish(f.key(), begin, nil)
+	if w.Code == 200 || !strings.Contains(w.Body.String(), cfapi.GroupWorkersRoutesWrite) {
+		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
+	}
+	if len(cfRows(f)) != 1 || len(f.b.store.CF().Scopes) != 0 {
+		t.Fatal("a refused approval changed state")
+	}
+}
+
+func TestScopeChanged(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	first := cfRows(f)[0]
+	approveCF(t, f, first)
+	// A daily token minted under the first scope.
+	addCFToken(t, f, store.CFToken{ID: "tok-1", Minter: "main", Project: "/example", Mode: "daily"})
+
+	wider := `{"minter":"main","workers":{"api":["Workers Editor"],"web":["Workers Editor"]},"zones":{"example.test":["Workers Routes Write"]}}`
+	setCFManifest(t, f, wider)
+	r := cfToken(f)
+	wantWord(t, r, "scope_changed")
+	if r.Detail != "the manifest's cloudflare entry differs from the approved scope; approval requested" || r.RequestID == "" || r.PageURL == "" {
+		t.Fatalf("response %+v", r)
+	}
+	rows := cfRows(f)
+	if len(rows) != 1 || rows[0].ID != r.RequestID || rows[0].Digest != wantDigest(t, wider) {
+		t.Fatalf("rows = %+v", rows)
+	}
+	// The old approval stands until the new one is approved.
+	if s := f.b.store.CF().Scopes; len(s) != 1 || s[0].Digest != first.Digest {
+		t.Fatalf("scopes = %+v", s)
+	}
+	if tok := f.b.store.CF().Tokens[0]; tok.Deleting {
+		t.Fatal("a pending change marked the live token for deletion")
+	}
+	approveCF(t, f, rows[0])
+	if s := f.b.store.CF().Scopes; len(s) != 1 || s[0].Digest != rows[0].Digest {
+		t.Fatalf("scopes after the second approval = %+v", s)
+	}
+	// The replaced scope's daily token is marked for deletion at once.
+	if tok := f.b.store.CF().Tokens[0]; !tok.Deleting {
+		t.Fatal("the replaced scope's daily token was not marked for deletion")
+	}
+}
+
+func addCFToken(t *testing.T, f *fixture, tok store.CFToken) {
+	t.Helper()
+	if err := f.b.store.UpdateCF(func(s *store.CFState) error {
+		s.Tokens = append(s.Tokens, tok)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScopeRemoteKey(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	mapRemote(t, f)
+	mf, err := os.Open(f.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Close()
+	r, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{
+		Op: "cf-token", ProjectLabel: "/p", Reason: "example reason",
+	}, mf)
+	wantWord(t, r, "not_approved")
+	rows := cfRows(f)
+	if len(rows) != 1 || rows[0].Project != "remote:mac-dev:/p" || rows[0].Origin != "mac-dev" ||
+		rows[0].DenyKey != "remote:mac-dev:cf:remote:mac-dev:/p" {
+		t.Fatalf("rows = %+v", rows)
+	}
+	// Approved, the scope belongs to the remote project only.
+	approveCF(t, f, rows[0])
+	if s := f.b.store.CF().Scopes; len(s) != 1 || s[0].Project != "remote:mac-dev:/p" || s[0].Origin != "mac-dev" {
+		t.Fatalf("scopes = %+v", s)
+	}
+}
+
+func TestScopeRevoke(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	approveCF(t, f, cfRows(f)[0])
+	addCFToken(t, f, store.CFToken{ID: "tok-1", Minter: "main", Project: "/example", Mode: "daily"})
+	addCFToken(t, f, store.CFToken{ID: "tok-2", Minter: "main", Project: "/other", Mode: "daily"})
+
+	if w := f.page("/api/begin", map[string]any{"cfRevoke": []string{"/nowhere"}}); w.Code != 400 {
+		t.Fatalf("revoke of a scope that does not exist: %d %s", w.Code, w.Body.String())
+	}
+	f.approve(f.key(), map[string]any{"cfRevoke": []string{"/example"}}, nil)
+	cf := f.b.store.CF()
+	if len(cf.Scopes) != 0 {
+		t.Fatalf("scopes after revoke = %+v", cf.Scopes)
+	}
+	for _, tok := range cf.Tokens {
+		if want := tok.Project == "/example"; tok.Deleting != want {
+			t.Errorf("token %s: deleting = %v, want %v", tok.ID, tok.Deleting, want)
+		}
+	}
+	events := eventsOf(t, f, "cf-scope-revoke")
+	if len(events) != 1 || events[0].Project != "/example" || events[0].CF == nil || events[0].CF.Minter != "main" || events[0].Passkey == "" {
+		t.Fatalf("revoke audit: %+v", events)
+	}
+	// With the approval gone, the next request queues again.
+	wantWord(t, cfToken(f), "not_approved")
+}
+
+func TestScopeDenyCooldown(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	row := cfRows(f)[0]
+	if w := f.page("/api/deny", map[string]any{"ids": []string{row.ID}}); w.Code != 200 {
+		t.Fatalf("deny: %d %s", w.Code, w.Body.String())
+	}
+	r := cfToken(f)
+	wantWord(t, r, "not_approved")
+	if r.RequestID != "" || len(f.b.store.Pending()) != 0 {
+		t.Fatalf("a denied scope was queued again during its cooldown: %+v", r)
+	}
+}
+
+// The broker checks a signed payload itself, whatever the page built: a
+// Cloudflare row approved without its decision, or with a decision that does
+// not match the row, changes nothing.
+func TestScopeApplyChecksDecision(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	wantWord(t, cfToken(f), "not_approved")
+	row := cfRows(f)[0]
+	key := f.key()
+	good := approve.CFDecision{ID: row.ID, Kind: "scope", Project: row.Project, Minter: "main", Digest: row.Digest, Mode: "daily"}
+	for name, p := range map[string]approve.Payload{
+		"no decision":    {Action: "approve", Pending: []string{row.ID}},
+		"other digest":   {Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{func() approve.CFDecision { d := good; d.Digest = strings.Repeat("0", 64); return d }()}},
+		"other project":  {Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{func() approve.CFDecision { d := good; d.Project = "/elsewhere"; return d }()}},
+		"stored mode":    {Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{func() approve.CFDecision { d := good; d.Mode = "stored"; return d }()}},
+		"change kind":    {Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{func() approve.CFDecision { d := good; d.Kind = "change"; return d }()}},
+		"revoke unknown": {Action: "revoke", CFRevoke: []string{"/nowhere"}},
+	} {
+		if err := f.b.apply(time.Now(), p, key.pk, nil, ""); err == nil {
+			t.Errorf("%s: applied", name)
+		}
+		if len(cfRows(f)) != 1 || len(f.b.store.CF().Scopes) != 0 {
+			t.Fatalf("%s: state changed", name)
+		}
+	}
+	if f.b.cf.Loaded("main") {
+		t.Fatal("a refused approval left the minter in memory")
+	}
+	if err := f.b.apply(time.Now(), approve.Payload{Action: "approve", Pending: []string{row.ID}, CF: []approve.CFDecision{good}}, key.pk, nil, ""); err != nil {
+		t.Fatalf("the matching decision: %v", err)
+	}
+	if len(f.b.store.CF().Scopes) != 1 {
+		t.Fatal("the matching decision was not recorded")
+	}
+}
+
+func TestScopeNeedsReason(t *testing.T) {
+	f, _, _ := cfScopeFixture(t, cfDeployScope)
+	r := f.send(rpc.Req{Op: "cf-token", ProjectLabel: "/example", Reason: "  "})
+	wantWord(t, r, "no_reason")
+	if n := len(f.b.store.Pending()); n != 0 {
+		t.Fatalf("%d rows queued without a reason", n)
 	}
 }

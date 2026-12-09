@@ -51,6 +51,21 @@ function facts(list) {
   return el('dl', { class: 'facts' }, ...list.flatMap((f) => [field('dt', null, f.label), field('dd', 'fact', f.value)]));
 }
 
+// cfScope renders a Cloudflare scope: the minter and account, then one entry
+// per permission group with every resource it covers and its broad marks.
+function cfScope(v) {
+  if (!v) return null;
+  const minter = v.minterLabel ? `${v.minterLabel} (${v.minter})` : v.minter;
+  return el('div', { class: 'cf' },
+    el('div', {}, 'Minter ', field('code', 'minter', minter), v.account ? ' · Account ' : null, field('code', 'account', v.account)),
+    v.mode && el('div', {}, 'Mode ', field('span', 'mode', v.mode === 'daily' ? 'Daily' : v.mode)),
+    el('ul', { class: 'cf-lines' }, ...(v.lines || []).map((l) => el('li', { class: l.broad && l.broad.length ? 'broad' : '' },
+      ...(l.broad || []).map((b) => el('span', { class: 'badge' }, b)),
+      field('span', 'title', l.group),
+      l.unresolved && el('span', { class: 'meta' }, ' (not reported by the minter)'),
+      el('div', { class: 'meta' }, (l.resources || []).join(' · '))))));
+}
+
 async function api(path, body, signal) {
   const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin', signal });
@@ -118,6 +133,7 @@ const sel = {
   open: {},    // origin ('' = this host, else remote name) -> { on, dur, sets }
   items: {},   // name -> { on, dur }
   presets: {}, // name -> { on, dur }
+  cfMode: {},  // Cloudflare pending ID -> chosen mode
 };
 
 // --- origins: a tab per machine ---
@@ -136,7 +152,9 @@ const rowsOf = (name) => (S ? S.pending.filter((p) => tabOf(p) === name) : []);
 const originLine = (p) => (configured(p.origin) ? `from ${originLabel(p.origin)} (remote)` : `from ${p.origin} (remote, not configured)`);
 // The bar acts on what the active tab shows and nothing else: ticks on other
 // tabs are kept but inert until their tab is active.
-const activeRows = () => rowsOf(activeOrigin).filter((p) => !p.truncated);
+// A row that cannot be approved as shown is never part of the selection.
+const canApprove = (p) => !p.truncated && !(p.cf && p.cf.problem);
+const activeRows = () => rowsOf(activeOrigin).filter(canApprove);
 const activeTicked = () => activeRows().filter((p) => sel.approve.has(p.id));
 function otherTicks() {
   const own = new Set(activeRows().map((p) => p.id));
@@ -158,7 +176,7 @@ function chooseOrigin(name) {
   render();
 }
 
-const approvable = () => (S ? S.pending.filter((p) => !p.truncated) : []);
+const approvable = () => (S ? S.pending.filter(canApprove) : []);
 
 // autoTick is what the page ticks by itself: the newest admin request while
 // any is pending, otherwise every request.
@@ -305,7 +323,7 @@ function renderPending() {
     b.append(el('p', { class: 'empty' }, 'No pending requests.'));
     return;
   }
-  const ids = mine.filter((p) => !p.truncated).map((p) => p.id);
+  const ids = mine.filter(canApprove).map((p) => p.id);
   const controls = el('div', { class: 'row' });
   if (ids.some((id) => sel.approve.has(id))) {
     controls.append(el('button', { type: 'button', onclick: () => { for (const id of ids) tick(id, false); render(); } }, 'Untick all'));
@@ -333,15 +351,16 @@ function renderPending() {
   if (controls.childElementCount) b.append(controls);
   for (const p of mine) {
     const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
-    box.disabled = !!p.truncated;
+    box.disabled = !!p.truncated || !!(p.cf && p.cf.problem);
     box.checked = sel.approve.has(p.id);
     box.addEventListener('change', () => { tick(p.id, box.checked); renderPending(); selectionChanged(); });
     const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}`
-      : p.kind === 'unlock' ? 'Unlock request' : 'Ref access';
+      : p.kind === 'unlock' ? 'Unlock request' : p.cf ? 'Cloudflare token scope' : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
     if (p.kind === 'unlock') meta.push('unlocks for the default time unless you pick one under Unlock');
     if (p.unverified) meta.push('not yet verified');
     if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
+    if (p.cf && p.cf.problem) meta.push('Cannot approve: ' + p.cf.problem);
     if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);
     if (p.waiting > 0) meta.push(p.waiting === 1 ? 'an agent is waiting' : `${p.waiting} agents waiting`);
     b.append(el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
@@ -352,9 +371,20 @@ function renderPending() {
           field('div', 'display', p.display),
           field('code', 'ref', p.ref),
           facts(p.facts),
+          cfScope(p.cf),
           p.admin ? null : el('div', { class: 'reason' }, p.reason || '(no reason given)'),
-          el('div', { class: 'meta' }, meta.join(' · '))))));
+          el('div', { class: 'meta' }, meta.join(' · ')))),
+      p.cf && cfModeRow(p)));
   }
+}
+
+// cfModeRow is the mode choice for a Cloudflare row.
+function cfModeRow(p) {
+  const labels = { daily: 'Daily' };
+  const cur = sel.cfMode[p.id] || p.cf.modes[0];
+  return el('div', { class: 'chips', role: 'group', 'aria-label': 'Token mode' },
+    ...p.cf.modes.map((m) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(m === cur),
+      onclick: () => { sel.cfMode[p.id] = m; renderPending(); selectionChanged(); } }, labels[m] || m)));
 }
 
 function unlockRow(title, sub, state, chips, extra) {
@@ -483,8 +513,13 @@ function renderPasskeys() {
 // --- selection to request ---
 function selection() {
   const out = {};
-  const ids = activeTicked().map((p) => p.id);
+  // A Cloudflare row is approved with its mode and the digest shown here.
+  const ticked = activeTicked();
+  const ids = ticked.filter((p) => !p.cf).map((p) => p.id);
   if (ids.length) out.approve = ids.sort();
+  const cf = {};
+  for (const p of ticked.filter((p) => p.cf)) cf[p.id] = { mode: sel.cfMode[p.id] || p.cf.modes[0], digest: p.cf.digest };
+  if (Object.keys(cf).length) out.cf = cf;
   const o = sel.open[activeOrigin];
   if (activeOrigin) {
     // A remote tab holds only that machine's open window.
@@ -612,7 +647,7 @@ function noteShown(lines, isAction) {
   if (isAction) return false;
   // Displayed fields only: a re-request bumping count or time must not hold
   // Approve off indefinitely.
-  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts]);
+  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts, p.cf]);
   const rows = new Map(activeTicked().map((p) => [p.id, rowKey(p)]));
   const keys = lines.map(lineKey);
   const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
@@ -753,6 +788,7 @@ function renderSummary(list, summary, isNew = () => false) {
       l.credential && el('div', {}, 'Credential ID ', field('code', 'credential', l.credential)),
       l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
       l.admin && adminFields(l.admin),
+      cfScope(l.cf),
     ));
   }
 }

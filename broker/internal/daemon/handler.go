@@ -200,7 +200,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		res = failure("unsupported", "not available to remote callers")
 	}
 	switch req.Op {
-	case "read", "inject", "run", "check", "vault-pass":
+	case "read", "inject", "run", "check", "vault-pass", "cf-token":
 		if res.Word != "" {
 			break
 		}
@@ -307,6 +307,8 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	}
 	switch req.Op {
 	case "read", "vault-pass", "run", "inject", "check":
+	case "cf-token":
+		return b.cfTokenOp(ctx, caller, entry, req, p), nil
 	case "ref-id":
 		return b.refIDOp(ctx, caller, req), nil
 	default:
@@ -738,6 +740,9 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	what := row.Ref
 	if row.Action != "" {
 		what = row.Action
+	}
+	if row.Kind == store.KindCFScope {
+		what = "Cloudflare deploy token scope (minter " + row.CFMinter + ")"
 	}
 	for _, f := range row.Facts {
 		what += " · " + f.Label + " " + f.Value

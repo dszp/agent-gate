@@ -269,7 +269,7 @@ func (b *broker) handleAdmin(req AdminRequest) (resp AdminResponse) {
 }
 
 func validAdminPayload(p approve.Payload) bool {
-	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce) != 0 ||
+	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce)+len(p.CF)+len(p.CFRevoke) != 0 ||
 		p.Unlock != nil || p.NewPasskey != nil || p.PRFRequested || !p.Exp.IsZero() {
 		return false
 	}

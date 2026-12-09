@@ -177,15 +177,21 @@ type applyPlan struct {
 	requirePRF bool
 	// committed is set once commitApply starts recording decisions.
 	committed bool
+	// cf holds the Cloudflare decisions prepareCF checked and resolved.
+	cf []cfApproved
 }
 
 type rowIdentity struct {
 	ID, Kind, Project, Ref, Action, Account, Digest, Origin string
 	Sensitive                                               bool
+	// CFMinter and CFDigest (of the stored scope bytes) pin a Cloudflare
+	// row to what prepareCF resolved.
+	CFMinter, CFDigest string
 }
 
 func pendingIdentity(p store.Pending) rowIdentity {
-	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive}
+	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive,
+		CFMinter: p.CFMinter, CFDigest: cfRowDigest(p)}
 }
 
 // apply holds b.mu for the whole decision (Ruling AS): lookups, routing,
@@ -282,13 +288,21 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	b.expireAdmin()
 	switch p.Action {
 	case "revoke":
+		// Cloudflare revokes are checked here and applied in commitCF
+		// (ruling F8), so a stale one refuses before anything changes.
+		if err := b.checkCFRevoke(p.CFRevoke); err != nil {
+			return nil, err
+		}
 		if err := b.store.RevokeApprovals(p.Approvals); err != nil {
 			return nil, err
 		}
 		for _, a := range p.Approvals {
 			b.log(audit.Event{Type: "revoke", Passkey: pk.ID, Project: a.Project, Ref: a.Ref, Account: a.Account, Result: "ok"})
 		}
-		return nil, nil
+		if len(p.CFRevoke) == 0 {
+			return nil, nil
+		}
+		return &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, outcomes: map[string]refOutcome{}}, nil
 	case "admin":
 		if id, ok := strings.CutPrefix(p.Admin, "remove-passkey "); ok {
 			return nil, b.removePasskey(pk, id)
@@ -308,10 +322,19 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		plan.rows[row.ID] = row
 	}
 	unverified := false
+	decided := map[string]bool{}
+	for _, d := range p.CF {
+		decided[d.ID] = true
+	}
 	for _, id := range plan.ids {
 		row := plan.rows[id]
 		if row.ID == "" || b.admin[id] != nil {
 			return nil, errors.New("a request is no longer pending")
+		}
+		// A Cloudflare row is approved only through its decision, which
+		// carries the digest the owner saw.
+		if (row.Kind == store.KindCFScope || row.Kind == store.KindCFChange) != decided[id] {
+			return nil, errCFChanged
 		}
 		if row.Ref != "" && row.VerifiedRef {
 			ref, err := manifest.ParseRef(row.Ref)
@@ -327,7 +350,8 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	}
 	// Verifying a deferred row needs its token, so the assertion loads the
 	// key when the seal is closed. lockIdle re-seals afterwards.
-	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked())
+	// A Cloudflare decision reads the sealed minter.
+	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked()) || len(p.CF) > 0
 	for _, id := range p.Once {
 		row := plan.rows[id]
 		if row.Account != "" && p.OnceTargets[id] != (store.Approval{Project: row.Project, Ref: row.Ref, Account: row.Account}) {
@@ -381,6 +405,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if (p.Unlock.Arm > 0 || p.Unlock.Open > 0 || len(p.Unlock.RemoteOpen) > 0) && len(b.names.SensitiveUnknown) > 0 {
 			return nil, fmt.Errorf("cannot classify the sensitive vaults of account %s: its vault listing failed and no earlier inventory exists; daily arm and open access stay locked until it succeeds. To re-enrol the sensitive token, run opgate-admin enroll-token; its approval opens the seal for the enrolment", strings.Join(b.names.SensitiveUnknown, ", "))
 		}
+	}
+	if err := b.prepareCF(ctx, plan); err != nil {
+		return nil, err
 	}
 	b.planLookups(plan)
 	return plan, nil
@@ -499,6 +526,10 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	if b.ctx.Err() != nil {
 		return errors.New("broker shutting down")
 	}
+	if plan.p.Action == "revoke" {
+		plan.committed = true
+		return b.commitCF(plan)
+	}
 	if plan.requirePRF {
 		// Ruling AR: the transition is resumable; a failure here leaves the
 		// marker for startup or reload to complete.
@@ -534,6 +565,10 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	failed := len(absent)+len(unchecked)+len(noncanonical) > 0
 	if !failed {
 		if err := b.store.ResolvePending(plan.ids, p.Approvals, 0); err != nil {
+			return err
+		}
+		// Before the waiters are answered, so a woken agent finds the scope.
+		if err := b.commitCF(plan); err != nil {
 			return err
 		}
 	}

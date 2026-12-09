@@ -374,3 +374,30 @@ func TestMinterNeverLogged(t *testing.T) {
 		})
 	}
 }
+
+func TestZoneID(t *testing.T) {
+	r := newRig(t, cfapi.GroupZoneRead)
+	want := r.fake.AddZone(acct, "example.test")
+	ctx := context.Background()
+	if _, err := r.m.ZoneID(ctx, "main", acct, "example.test"); err == nil {
+		t.Fatal("a lookup with the minter not loaded succeeded")
+	}
+	if err := r.m.Load("main", "test"); err != nil {
+		t.Fatal(err)
+	}
+	defer r.m.Release("main", "test")
+	got, err := r.m.ZoneID(ctx, "main", acct, "example.test")
+	if err != nil || got != want {
+		t.Fatalf("ZoneID = %q, %v; want %q", got, err, want)
+	}
+	_, err = r.m.ZoneID(ctx, "main", acct, "missing.test")
+	var ce *cfmint.Error
+	if !errors.As(err, &ce) || ce.Word != "scope_unsupported" || !strings.Contains(ce.Detail, "missing.test") {
+		t.Fatalf("missing zone: %v", err)
+	}
+	r.fake.FailNext(1, 503)
+	_, err = r.m.ZoneID(ctx, "main", acct, "example.test")
+	if !errors.As(err, &ce) || ce.Word != "mint_failed" || strings.Contains(err.Error(), r.token) {
+		t.Fatalf("outage: %v", err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
 // Error is what every serve and mint path returns. Word is a failure word the
@@ -35,3 +36,14 @@ func scrub(s string, token []byte) string {
 }
 
 func zero(b []byte) { clear(b) }
+
+// GroupsOf returns the permission groups a verification cached for a minter,
+// in cfapi's form. Callers that build a Denier, Lines and Resolve for one
+// decision pass this one snapshot to all three.
+func GroupsOf(st store.CFMinterStatus) []cfapi.PermissionGroup {
+	out := make([]cfapi.PermissionGroup, len(st.Groups))
+	for i, g := range st.Groups {
+		out[i] = cfapi.PermissionGroup{ID: g.ID, Name: g.Name, Scopes: append([]string(nil), g.Scopes...)}
+	}
+	return out
+}

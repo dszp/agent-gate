@@ -816,6 +816,8 @@ type pendingView struct {
 	// Facts are the broker's labelled description of an action, such as a
 	// git tag to sign. Each renders on its own, apart from the reason.
 	Facts []factView `json:"facts,omitempty"`
+	// CF is a Cloudflare request's scope, group by group.
+	CF *cfPendingView `json:"cf,omitempty"`
 }
 
 type factView struct {
@@ -1062,14 +1064,18 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		}
 		fields, cut := refText(p.Project, p.Ref, display)
 		title, admin := pendingTitle(p, s.d.Items)
-		v.Pending = append(v.Pending, pendingView{
+		pv := pendingView{
 			refFields: fields, Title: title, Admin: admin,
 			ID: p.ID, Kind: p.Kind, Action: visible(p.Action), Reason: visible(p.Reason), Sensitive: p.Sensitive, Facts: factViews(p.Facts),
 			First: stamp(p.First), Last: stamp(p.Last), Count: p.Count, Waiting: p.Waiting,
 			Selected:  selected != "" && p.ID == selected && cut == "",
 			Truncated: cut != "", Unverified: p.Ref != "" && !p.VerifiedRef,
 			Origin: p.Origin, Path: remotePath(fields.Project),
-		})
+		}
+		if p.Kind == store.KindCFScope {
+			pv.CF = s.cfPending(p)
+		}
+		v.Pending = append(v.Pending, pv)
 	}
 
 	for _, n := range sortedKeys(s.d.Items.Items) {
@@ -1302,6 +1308,10 @@ type selection struct {
 	Revoke        []string            `json:"revoke"`
 	AddPasskey    string              `json:"addPasskey"`
 	RemovePasskey string              `json:"removePasskey"`
+	// CF approves Cloudflare rows, each with its mode and the digest the
+	// page showed. CFRevoke removes projects' approved Cloudflare scopes.
+	CF       map[string]cfSel `json:"cf"`
+	CFRevoke []string         `json:"cfRevoke"`
 }
 
 // line is one entry of the confirmation shown before the passkey prompt.
@@ -1318,6 +1328,8 @@ type line struct {
 	Facts      []factView `json:"facts,omitempty"`
 	// Origin is the label of the remote machine that asked, "" for this host.
 	Origin string `json:"origin,omitempty"`
+	// CF is the Cloudflare scope a line approves or revokes.
+	CF *CFView `json:"cf,omitempty"`
 }
 
 // adminView is a signed admin payload, field by field, every value passed
@@ -1358,7 +1370,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rate := &s.beginRate
-	if len(sel.Revoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
+	if len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
 		rate = &s.actionRate
 	}
 	if !rate.allow(s.d.Clock.Now()) {
@@ -1413,13 +1425,18 @@ type buildExtra struct {
 	pending map[string]store.Pending
 	newKey  *store.Passkey
 	oldKey  *store.Passkey
+	// cf and cfRevoke are the views of the Cloudflare rows approved, by row
+	// ID, and of the scopes revoked, by project.
+	cf       map[string]*CFView
+	cfRevoke map[string]*CFView
 }
 
 // needsSealed: unlocking tiers or items, serving a sensitive request,
 // verifying a deferred reference and an enrolment that writes sealed data
 // need the seal open, so the assertion should carry PRF output.
 func needsSealed(p approve.Payload, x buildExtra) bool {
-	if p.Unlock != nil || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
+	// A Cloudflare approval reads the sealed minter to resolve its scope.
+	if p.Unlock != nil || len(p.CF) > 0 || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
 		return true
 	}
 	for _, id := range append(append([]string{}, p.Pending...), p.Once...) {
@@ -1431,11 +1448,12 @@ func needsSealed(p approve.Payload, x buildExtra) bool {
 }
 
 func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
-	x := buildExtra{pending: map[string]store.Pending{}}
+	x := buildExtra{pending: map[string]store.Pending{}, cf: map[string]*CFView{}, cfRevoke: map[string]*CFView{}}
 	now := s.d.Clock.Now()
-	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil
+	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0
+	revoke := len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0
 	groups := 0
-	for _, on := range []bool{general, len(sel.Revoke) > 0, sel.AddPasskey != "", sel.RemovePasskey != ""} {
+	for _, on := range []bool{general, revoke, sel.AddPasskey != "", sel.RemovePasskey != ""} {
 		if on {
 			groups++
 		}
@@ -1448,7 +1466,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 	}
 
 	switch {
-	case len(sel.Revoke) > 0:
+	case revoke:
 		if err := uniq(sel.Revoke, "approval"); err != nil {
 			return approve.Payload{}, x, err
 		}
@@ -1463,6 +1481,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 				return approve.Payload{}, x, bad("an approval no longer exists; reload")
 			}
 			p.Approvals = append(p.Approvals, a)
+		}
+		if err := s.buildCFRevoke(sel.CFRevoke, &p, &x); err != nil {
+			return approve.Payload{}, x, err
 		}
 		return p, x, nil
 
@@ -1505,6 +1526,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		if !ok {
 			return approve.Payload{}, x, bad("a request is no longer pending; reload")
 		}
+		if pe.Kind == store.KindCFScope || pe.Kind == store.KindCFChange {
+			return approve.Payload{}, x, bad("approve a Cloudflare request with its mode")
+		}
 		if pe.Admin != nil {
 			if s.d.AdminPayload == nil {
 				return approve.Payload{}, x, bad("admin request unavailable")
@@ -1513,7 +1537,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			if !ok {
 				return approve.Payload{}, x, bad("admin request is no longer pending")
 			}
-			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil {
+			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0 {
 				return approve.Payload{}, x, bad("approve an admin request on its own")
 			}
 			admin.Once = []string{id}
@@ -1550,13 +1574,16 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		p.Pending = append(p.Pending, id)
 	}
 
+	if err := s.buildCF(sel.CF, &p, &x); err != nil {
+		return approve.Payload{}, x, err
+	}
 	u, err := s.buildUnlock(sel, requested)
 	if err != nil {
 		return approve.Payload{}, x, err
 	}
 	p.Unlock = u
 	switch {
-	case len(p.Approvals) > 0:
+	case len(p.Approvals) > 0 || len(p.CF) > 0:
 		p.Action = "approve"
 	case len(p.Once) > 0:
 		p.Action = "once"
@@ -1797,6 +1824,19 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 			// A one-time signature names what it signs here too, not only
 			// on the row: the owner confirms the tag, not just the item.
 			row.Facts = factViews(pe.Facts)
+		}
+	}
+	for _, d := range p.CF {
+		pe := x.pending[d.ID]
+		if row := add("Approve", true, pe.Project, "", ""); row != nil {
+			row.Origin = s.originLabel(pe.Origin)
+			row.CF = x.cf[d.ID]
+		}
+	}
+	for _, project := range p.CFRevoke {
+		if row := add("Revoke", true, project, "", ""); row != nil {
+			row.Origin = s.originLabel(config.RemoteOfProject(project))
+			row.CF = x.cfRevoke[project]
 		}
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {
