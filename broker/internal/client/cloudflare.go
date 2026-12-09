@@ -16,7 +16,7 @@ const (
 	cfAccountVar = "CLOUDFLARE_ACCOUNT_ID"
 )
 
-const cfUsage = "usage: opgate cf run [--change <id>] [flags] -- <command> [args...] | opgate cf token [--change <id>] [flags] | opgate cf request --minter <name> [--hours <n>] -i <scope.json|->"
+const cfUsage = "usage: opgate cf run [--change <id>] [flags] -- <command> [args...] | opgate cf token [--change <id>] [flags] | opgate cf request --minter <name> [--hours <n>] -i <scope.json|-> | opgate cf draft [--env <name>] [--minter <name>]"
 
 // maxScopeFile is the largest scope the daemon accepts.
 const maxScopeFile = 16 << 10
@@ -30,8 +30,11 @@ func (s *session) cf(args []string) error {
 		return fail("unsupported", "%s", cfUsage)
 	}
 	sub, rest := args[0], args[1:]
-	if sub == "request" {
+	switch sub {
+	case "request":
 		return s.cfRequest(rest)
+	case "draft":
+		return s.cfDraft(rest)
 	}
 	var o opts
 	fs := s.flagSet("cf "+sub, &o)
