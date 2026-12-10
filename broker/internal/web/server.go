@@ -48,6 +48,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/policy"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -57,7 +58,9 @@ var staticFS embed.FS
 const (
 	maxBody    = 64 << 10
 	displayMax = 300 // runes of agent text shown before truncating
-	projectMax = 120
+	// projectMax fits the longest project key the socket accepts: the label
+	// plus a "remote:<name>:" prefix (remote names are at most 32 runes).
+	projectMax = rpc.ProjectLabelMax + len("remote:") + 32 + len(":")
 	refMax     = 320
 	nameMax    = 120
 	denyMax    = 50

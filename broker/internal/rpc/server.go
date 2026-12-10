@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -25,6 +26,12 @@ const MaxRequest = 64 << 10
 // request line may be 64 KiB; an uncapped label would let a caller fill the
 // log with a few hundred requests.
 const cwdMax = 256
+
+// ProjectLabelMax caps the project label, which is the project root's
+// absolute path. It is refused rather than cut because the label is the
+// project's key and is signed on approval; the web page sizes its display
+// limit from it so every accepted label can be shown in full.
+const ProjectLabelMax = 256
 
 // capLabel cuts s to at most max bytes without splitting a UTF-8 sequence
 // and marks the cut.
@@ -227,8 +234,8 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 		reply(c, Resp{Word: "unsupported", Detail: "request is not valid JSON"})
 		return
 	}
-	if utf8.RuneCountInString(req.ProjectLabel) > 64 {
-		reply(c, Resp{Word: WordBadRequest, Detail: "project label exceeds 64 runes"})
+	if utf8.RuneCountInString(req.ProjectLabel) > ProjectLabelMax {
+		reply(c, Resp{Word: WordBadRequest, Detail: fmt.Sprintf("project label exceeds %d runes", ProjectLabelMax)})
 		return
 	}
 	caller.Cwd = capLabel(req.CwdLabel, cwdMax)
