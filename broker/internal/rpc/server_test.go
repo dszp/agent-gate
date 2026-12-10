@@ -204,7 +204,7 @@ func TestBadJSONRejected(t *testing.T) {
 
 func TestProjectLabelIntakeLimit(t *testing.T) {
 	sock := start(t, &fakeHandler{})
-	for _, n := range []int{64, 65} {
+	for _, n := range []int{ProjectLabelMax, ProjectLabelMax + 1} {
 		c := dial(t, sock)
 		if err := peer.SendNoFD(c); err != nil {
 			t.Fatal(err)
@@ -213,7 +213,7 @@ func TestProjectLabelIntakeLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := readResp(t, c)
-		if n == 64 && !r.OK || n == 65 && (r.OK || r.Word != "bad_request" || r.Detail != "project label exceeds 64 runes") {
+		if n == ProjectLabelMax && !r.OK || n > ProjectLabelMax && (r.OK || r.Word != "bad_request" || r.Detail != "project label exceeds 256 runes") {
 			t.Fatalf("%d runes: %+v", n, r)
 		}
 	}

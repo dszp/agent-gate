@@ -28,6 +28,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfscope"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/grants"
+	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -1124,6 +1125,13 @@ func TestLongRefSummariesRemainDistinct(t *testing.T) {
 	}
 }
 
+func TestLongestAcceptedProjectKeyDisplays(t *testing.T) {
+	key := "remote:" + strings.Repeat("r", 32) + ":/" + strings.Repeat("p", rpc.ProjectLabelMax-1)
+	if _, cut := refText(key, "", ""); cut != "" {
+		t.Fatalf("a %d-rune remote project key is cut on the page", len(key))
+	}
+}
+
 func TestBeginRejectsSignedFieldsOverRenderedCap(t *testing.T) {
 	for _, tc := range []struct {
 		field   string
@@ -1131,7 +1139,8 @@ func TestBeginRejectsSignedFieldsOverRenderedCap(t *testing.T) {
 		ref     string
 		cap     int
 	}{
-		{"project", strings.Repeat("a\u200b", 14), ref(itemID, "password"), projectMax},
+		// Each "a\u200b" pair renders as 9 runes ("a⟦U+200B⟧").
+		{"project", strings.Repeat("a\u200b", projectMax/9+1), ref(itemID, "password"), projectMax},
 		{"ref", "/p", ref(itemID, strings.Repeat("a\u200b", 30)), refMax},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
