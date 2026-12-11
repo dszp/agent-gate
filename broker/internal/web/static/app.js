@@ -94,7 +94,9 @@ async function api(path, body, signal) {
   return j;
 }
 
+let refreshFailed = false; // the notice shows a refresh failure
 function notice(cls, text) {
+  refreshFailed = false;
   const n = $('notice');
   n.hidden = !text;
   n.className = 'notice ' + (cls || '');
@@ -1173,9 +1175,13 @@ async function refresh() {
       if (row) row.scrollIntoView({ block: 'center' });
     }
     if (renewDue) renew();
+    // A refresh that failed earlier (the network was down after sleep, say)
+    // left its message up; this one succeeded, so the message is stale.
+    // Other notices (Denied, passkey errors) stay until the next action.
+    if (refreshFailed) { refreshFailed = false; notice('', ''); }
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
   } catch (e) {
-    if (request === activeRefresh) notice('bad', request.signal.aborted ? 'Refresh timed out' : e.message);
+    if (request === activeRefresh) { notice('bad', request.signal.aborted ? 'Refresh timed out' : e.message); refreshFailed = true; }
   } finally {
     clearTimeout(timer);
     if (request === activeRefresh) {
