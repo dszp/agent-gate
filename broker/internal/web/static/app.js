@@ -694,6 +694,21 @@ function selectionKey() {
   try { return JSON.stringify(selection()); } catch (e) { return 'error: ' + e.message; }
 }
 
+// A ticked request's displayed fields only: a re-request bumping count or
+// time must not hold Approve off indefinitely.
+const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts, p.cf]);
+
+// approvalKey is what a prepared approval was built from: the selection and
+// the ticked requests as displayed. The server's summary is a snapshot taken
+// at /api/begin, and a request's display can change afterwards without the
+// selection changing (a label the names cache learns later, a ref verified
+// later), so a change to either asks for a new begin. The summary then always
+// describes the requests as the cards show them, and noteShown starts the
+// settle wait when the new summary is shown.
+function approvalKey() {
+  return JSON.stringify([selectionKey(), activeTicked().map(rowKey).sort()]);
+}
+
 // clearUnlocks clears the active tab's unlock selections, the ones that were sent.
 function clearUnlocks() {
   if (activeOrigin) { if (sel.open[activeOrigin]) sel.open[activeOrigin].on = false; return; }
@@ -798,9 +813,6 @@ function noteShown(lines, isAction) {
     resumeWait();
   }
   if (isAction) return false;
-  // Displayed fields only: a re-request bumping count or time must not hold
-  // Approve off indefinitely.
-  const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts, p.cf]);
   const rows = new Map(activeTicked().map((p) => [p.id, rowKey(p)]));
   const keys = lines.map(lineKey);
   const came = [...rows].some(([id, k]) => arrived.has(id) || (shownRows.has(id) && shownRows.get(id) !== k));
@@ -825,11 +837,11 @@ function discardPrepared() {
 }
 
 function selectionChanged() {
-  const key = selectionKey();
+  const key = approvalKey();
   if ((prepared && prepared.key === key && live(prepared.begin)) || preparingKey === key) { renderBar(); return; }
   discardPrepared();
   barMsg = '';
-  if (key !== '{}') beginTimer = setTimeout(prepare, BEGIN_DEBOUNCE);
+  if (selectionKey() !== '{}') beginTimer = setTimeout(prepare, BEGIN_DEBOUNCE);
   renderBar();
 }
 
@@ -837,8 +849,8 @@ async function prepare() {
   beginTimer = null;
   let s;
   try { s = selection(); } catch (e) { barMsg = e.message; renderBar(); return; }
-  const key = JSON.stringify(s);
-  if (key === '{}') { renderBar(); return; }
+  if (JSON.stringify(s) === '{}') { renderBar(); return; }
+  const key = approvalKey();
   preparing?.abort();
   const ctl = preparing = new AbortController();
   preparingKey = key;
@@ -900,7 +912,7 @@ const live = (b) => Date.now() < b.expiresAt - 2000;
 
 function shownApproval() {
   if (barAction) return live(barAction.begin) ? { key: 'action:' + barAction.begin.challenge, begin: barAction.begin } : null;
-  return prepared && prepared.key === selectionKey() && live(prepared.begin) ? prepared : null;
+  return prepared && prepared.key === approvalKey() && live(prepared.begin) ? prepared : null;
 }
 
 // Signed admin fields, labelled; the diff and diff stat keep their lines.
