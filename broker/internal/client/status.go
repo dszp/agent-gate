@@ -17,7 +17,7 @@ import (
 // get their own line; an item of unknown kind is listed under Items. modes
 // maps every configured item to its mode: locked window and budget items
 // are listed as requestable, per-use items on a line of their own.
-func FormatStatus(st grants.Status, kinds, modes map[string]string, cfOn bool, cf []rpc.CFStatus, now time.Time) string {
+func FormatStatus(st grants.Status, kinds, modes map[string]string, cfOn bool, cf []rpc.CFStatus, cfCleanup int, now time.Time) string {
 	at := func(t time.Time) string {
 		t, now := t.Local(), now.Local()
 		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
@@ -100,6 +100,12 @@ func FormatStatus(st grants.Status, kinds, modes map[string]string, cfOn bool, c
 				name = t.Change
 			}
 			fmt.Fprintf(&b, "  %s %s\n", clean(name), at(t.Expires))
+		}
+		switch {
+		case cfCleanup == 1:
+			b.WriteString("  1 token awaiting cleanup: deleted when the seal next opens\n")
+		case cfCleanup > 1:
+			fmt.Fprintf(&b, "  %d tokens awaiting cleanup: deleted when the seal next opens\n", cfCleanup)
 		}
 	}
 	return b.String()

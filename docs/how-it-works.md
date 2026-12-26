@@ -172,7 +172,7 @@ On a host with both IPv4 and IPv6, the address the probe sees may belong to the 
 
 ### Locking and restarts
 
-`opgate lock cf` and `opgate lock all` delete every daily and per-change token at Cloudflare before they return. Restarting opgate also ends them: it keeps no unlock in memory, so it deletes the leftover tokens as soon as the sealed store can open. Under `require_prf` the store opens only with a passkey, so the tokens wait for the next arm, unlock or approval, and Cloudflare's own expiry ends them first if that comes sooner. The page shows "N Cloudflare tokens awaiting cleanup" until they are gone. opgate also sweeps expired tokens every hour.
+`opgate lock cf` and `opgate lock all` delete every daily and per-change token at Cloudflare before they return. If a delete fails, or a token can't be deleted yet, the command exits `unavailable` and says how many tokens are left; opgate has already stopped serving them. Restarting opgate also ends them: it keeps no unlock in memory, so it deletes the leftover tokens as soon as the sealed store can open. Under `require_prf` the store opens only with a passkey, so the tokens wait for the next arm, unlock or approval, and Cloudflare's own expiry ends them first if that comes sooner. Until they are gone, the page shows "N Cloudflare tokens awaiting cleanup", `opgate status` shows the same count, and `lock cf` exits `unavailable` with it. opgate also sweeps expired tokens every hour.
 
 opgate deletes tokens through the minter that minted them, so it refuses a config reload that removes a minter, or changes its kind or account, while an approval, an unlocked change, a token or a stored item still uses it. Revoke or lock those first.
 

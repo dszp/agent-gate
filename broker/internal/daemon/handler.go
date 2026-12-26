@@ -262,6 +262,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		resp := rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}
 		// Reads the store and the clock only: no network, no b.mu.
 		resp.CFConfigured, resp.CF = b.cfStatus(caller.Remote)
+		if resp.CFConfigured && caller.Remote == "" {
+			// Like the page, which shows the count on this host's tab only.
+			resp.CFCleanup = b.cf.AwaitingCleanup()
+		}
 		return resp, nil
 	case "request-unlock":
 		defer b.mu.Unlock()
@@ -299,6 +303,11 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		b.mu.Unlock()
 		if err != nil {
 			return failure("not_found", err.Error()), nil
+		}
+		if target == grants.All() && b.cfCfg.Load().Active() {
+			// lock all ends every daily and per-change token: delete them
+			// before answering, as lock cf does, not only on the next pass.
+			return b.cfLockOp(caller), nil
 		}
 		return rpc.Resp{OK: true}, nil
 	}

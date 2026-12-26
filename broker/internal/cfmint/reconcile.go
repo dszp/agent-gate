@@ -184,12 +184,13 @@ func (m *Manager) minterFor(minter string) (am cfapi.Minter, release func(), ok 
 }
 
 // deleteAll marks recs Deleting and deletes each at Cloudflare. It reports
-// how many could not be deleted, counting none for a minter not in memory:
-// those records wait for cleanup, untouched.
-func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFToken, why string) int {
+// how many could not be deleted. With the minter not in memory it deletes
+// nothing and reports loaded false: those records wait for cleanup,
+// untouched.
+func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFToken, why string) (failed int, loaded bool) {
 	am, release, ok := m.minterFor(minter)
 	if !ok {
-		return 0
+		return 0, false
 	}
 	defer release()
 	ids := map[string]bool{}
@@ -205,13 +206,12 @@ func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFT
 		return nil
 	})
 	st := m.d.Store.CF() // once, for every record's audit summary
-	failed := 0
 	for _, t := range recs {
 		if !m.deleteOne(ctx, am, st, t, why) {
 			failed++
 		}
 	}
-	return failed
+	return failed, true
 }
 
 // deleteOne deletes one recorded token. On success the record, the value in
@@ -667,12 +667,21 @@ func (m *Manager) lock(ctx context.Context, force, stop bool, stopKey string, se
 		}
 		return false
 	})
+	waiting := 0
 	for minter, recs := range m.byMinter(marked) {
-		failed += m.deleteAll(ctx, minter, recs, "locked")
+		n, loaded := m.deleteAll(ctx, minter, recs, "locked")
+		if !loaded {
+			// After a restart under require_prf: no minter in memory.
+			waiting += len(recs)
+		}
+		failed += n
 	}
 	m.dropIdle()
-	if failed > 0 {
-		return changed, &Error{"unavailable", fmt.Sprintf("%d Cloudflare tokens are no longer served but could not be deleted yet; the deletes are retried", failed)}
+	switch {
+	case waiting > 0:
+		return changed, &Error{"unavailable", fmt.Sprintf("%s no longer served but cannot be deleted until the seal opens: approve an arm, an unlock or a request on the page. Cloudflare ends each at its expiry if that comes first", tokensWord(waiting+failed))}
+	case failed > 0:
+		return changed, &Error{"unavailable", fmt.Sprintf("%s no longer served but could not be deleted yet; the deletes are retried", tokensWord(failed))}
 	}
 	return changed, nil
 }
@@ -842,4 +851,12 @@ func (m *Manager) Snapshot() Snapshot {
 		}
 	}
 	return out
+}
+
+// tokensWord is "1 Cloudflare token is" or "N Cloudflare tokens are".
+func tokensWord(n int) string {
+	if n == 1 {
+		return "1 Cloudflare token is"
+	}
+	return fmt.Sprintf("%d Cloudflare tokens are", n)
 }

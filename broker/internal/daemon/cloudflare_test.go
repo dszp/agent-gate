@@ -1882,3 +1882,42 @@ func TestOwnerLockRetriesFailedDeleteAtOnce(t *testing.T) {
 	}
 	wantCFDeleted(t, f, fake, id)
 }
+
+// After a restart under require_prf the minter is not in memory, so a token
+// served before the restart cannot be deleted until the seal opens. lock cf
+// and the page's lock say so, with the count, instead of answering ok.
+func TestLockCFAfterRestartReportsWaitingTokens(t *testing.T) {
+	f, fake, _ := mintedFixture(t)
+	prfOnly(t, f, f.key(), bytes.Repeat([]byte{0x44}, 32))
+	restartCF(f, fake)
+	f.b.cfStartupCleanup()
+	r := lockOp(f, "cf")
+	wantWord(t, r, "unavailable")
+	if !strings.Contains(r.Detail, "1 Cloudflare token") || !strings.Contains(r.Detail, "seal") {
+		t.Fatalf("lock cf detail %q", r.Detail)
+	}
+	if err := f.b.cfPageLock(""); err == nil {
+		t.Fatal("page lock answered ok with a token still live at Cloudflare")
+	}
+	if len(fake.Live()) != 1 {
+		t.Fatalf("live tokens %d", len(fake.Live()))
+	}
+	for _, e := range eventsOf(t, f, "lock") {
+		if e.Tier == "cf" && e.Result == "ok" {
+			t.Fatalf("lock recorded as ok: %+v", e)
+		}
+	}
+	if st := f.send(rpc.Req{Op: "status"}); st.CFCleanup != 1 {
+		t.Fatalf("status cleanup count %d", st.CFCleanup)
+	}
+}
+
+// lock all deletes the daily and per-change tokens before it answers, as
+// lock cf does.
+func TestLockAllDeletesCFTokensBeforeAnswering(t *testing.T) {
+	f, fake, _ := mintedFixture(t)
+	wantOK(t, lockOp(f))
+	if n := len(fake.Live()); n != 0 {
+		t.Fatalf("%d tokens still live when lock all answered", n)
+	}
+}

@@ -63,8 +63,11 @@ type Resp struct {
 	// shows nothing. CF lists the caller's origin's live tokens.
 	CFConfigured bool
 	CF           []CFStatus
-	PageURL      string // the opgate page address when configured: status gives the page, a queued request its row
-	RequestID    string // set when a request was queued (only when Wait was 0)
+	// CFCleanup counts tokens opgate stopped serving but could not delete
+	// yet because their minter waits for the seal to open. Local callers only.
+	CFCleanup int
+	PageURL   string // the opgate page address when configured: status gives the page, a queued request its row
+	RequestID string // set when a request was queued (only when Wait was 0)
 }
 
 // CFStatus is one live Cloudflare token as status shows it: never its value.
