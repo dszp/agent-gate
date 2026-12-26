@@ -37,9 +37,9 @@ func minutes(evs []Event) []int {
 	return out
 }
 
-func TestDecisionsSinceSpansRotation(t *testing.T) {
+func TestActivitySinceSpansRotation(t *testing.T) {
 	l := writeDecisions(t, 60)
-	got, err := l.DecisionsSince(base.Add(20 * time.Minute))
+	got, err := l.ActivitySince(base.Add(20 * time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,12 +49,12 @@ func TestDecisionsSinceSpansRotation(t *testing.T) {
 	}
 }
 
-func TestDecisionsBeforePagesBackAcrossRotation(t *testing.T) {
+func TestActivityBeforePagesBackAcrossRotation(t *testing.T) {
 	l := writeDecisions(t, 60)
 	before := base.Add(time.Hour)
 	var all []int
 	for page := 0; ; page++ {
-		evs, more, err := l.DecisionsBefore(before, 25)
+		evs, more, err := l.ActivityBefore(before, 25)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +80,7 @@ func TestDecisionsBeforePagesBackAcrossRotation(t *testing.T) {
 	}
 }
 
-func TestDecisionsBeforeKeepsEqualTimesTogether(t *testing.T) {
+func TestActivityBeforeKeepsEqualTimesTogether(t *testing.T) {
 	l, err := Open(t.TempDir(), 1<<20, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -91,14 +91,14 @@ func TestDecisionsBeforeKeepsEqualTimesTogether(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	evs, more, err := l.DecisionsBefore(base.Add(time.Hour), 2)
+	evs, more, err := l.ActivityBefore(base.Add(time.Hour), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m := minutes(evs); len(m) != 4 || m[0] != 1 || m[3] != 2 || !more {
 		t.Fatalf("page %v more=%v", m, more)
 	}
-	evs, more, err = l.DecisionsBefore(evs[0].Time, 2)
+	evs, more, err = l.ActivityBefore(evs[0].Time, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestDecisionWindowsReadOnlyNeededFiles(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root reads unreadable files")
 	}
-	got, err := l.DecisionsSince(active[len(active)-1].Time)
+	got, err := l.ActivitySince(active[len(active)-1].Time)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("window inside the active file: %d events, %v", len(got), err)
 	}
@@ -151,7 +151,7 @@ func TestDecisionWindowsReadOnlyNeededFiles(t *testing.T) {
 	if err != nil || len(evs1) < 2 {
 		t.Fatal(err)
 	}
-	if _, _, err := l.DecisionsBefore(evs1[1].Time.Add(time.Nanosecond), 1); err != nil {
+	if _, _, err := l.ActivityBefore(evs1[1].Time.Add(time.Nanosecond), 1); err != nil {
 		t.Fatalf("history page inside file 1: %v", err)
 	}
 }

@@ -311,7 +311,7 @@ $ OPGATE_REASON="run the staging migration: needs the staging database password"
 <the secret value>
 ```
 
-From now on, this project gets this ref whenever the daily arm is on, with no new request. opgate records the approval and every value it serves in `/var/log/opgate/`. The page's Activity section lists the decisions from the last 3 days.
+From now on, this project gets this ref whenever the daily arm is on, with no new request. opgate records the approval and every value it serves in `/var/log/opgate/`. The page's Activity section lists the decisions and serves from the last 3 days.
 
 ## What you set up
 

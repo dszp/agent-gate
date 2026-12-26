@@ -21,31 +21,59 @@ const (
 	baseName = "audit"
 	// decisionsName holds a second copy of every decision event. Refusals
 	// never go there, so a flood of refused requests (which any local agent
-	// can cause) cannot rotate the record of what the owner decided and
-	// what was served off disk.
+	// can cause) cannot rotate the record of what the owner decided off
+	// disk.
 	decisionsName = "decisions"
-	ext           = ".jsonl"
+	// servesName holds a second copy of every serve event. An agent writes
+	// one whenever it uses a standing grant, at a rate it controls, so serves
+	// rotate in their own file and can never push decisions out.
+	servesName = "serves"
+	ext        = ".jsonl"
 )
 
 // decisionTypes are the event types copied to decisions.jsonl when their
-// result is not "refused".
+// result is not "refused": what the owner, root or opgate itself decided.
+// No agent can write one at will: a lock that changes nothing is logged as
+// lock-noop instead.
 var decisionTypes = map[string]bool{
-	"served": true, "grant-use": true, "delivery-failed": true, "grant": true, "grant-expire": true,
+	"grant": true, "grant-expire": true,
 	"unlock": true, "approve": true, "revoke": true, "deny": true, "lock": true,
 	"web-approve": true, "web-deny": true, "web-lock": true,
 	"admin-request": true, "admin-consume": true, "admin-operation": true,
 	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
 	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true, "seal": true,
-	"config-reload": true, "ssh-sign": true, "git-sign": true, "startup": true, "shutdown": true,
+	"config-reload": true, "startup": true, "shutdown": true,
 	// cf-refused is left out: it is logged with Result "refused", so it never
 	// reaches decisions.jsonl and a flood of refused requests cannot rotate
 	// the decisions out.
-	"cf-mint": true, "cf-extend": true, "cf-delete": true, "cf-serve": true,
+	"cf-mint": true, "cf-extend": true, "cf-delete": true,
 	"cf-scope-approve": true, "cf-scope-revoke": true, "cf-minter-verify": true, "cf-minter-missing": true,
 }
 
+// serveTypes are the event types copied to serves.jsonl when their result is
+// not "refused": a value, signature or token handed to a caller under a grant.
+// Failed daily and per-change mints go there too (failedAgentMint).
+var serveTypes = map[string]bool{
+	"served": true, "grant-use": true, "delivery-failed": true,
+	"ssh-sign": true, "git-sign": true, "cf-serve": true,
+}
+
 // IsDecision reports whether e is copied to the decisions file.
-func IsDecision(e Event) bool { return decisionTypes[e.Type] && e.Result != "refused" }
+func IsDecision(e Event) bool {
+	return decisionTypes[e.Type] && e.Result != "refused" && !failedAgentMint(e)
+}
+
+// IsServe reports whether e is copied to the serves file.
+func IsServe(e Event) bool {
+	return (serveTypes[e.Type] || failedAgentMint(e)) && e.Result != "refused"
+}
+
+// failedAgentMint reports a daily or per-change mint that failed. An agent's
+// cf run starts those mints and can repeat a failed one at will, so they go
+// with the serves. A mint that succeeds happens once per arm or approval.
+func failedAgentMint(e Event) bool {
+	return e.Type == "cf-mint" && e.Result == "failed" && e.CF != nil && (e.CF.Mode == "daily" || e.CF.Mode == "change")
+}
 
 // Caller identifies the process that made a request.
 type Caller struct {
@@ -156,11 +184,12 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 // chmod is os.Chmod, replaceable in tests.
 var chmod = os.Chmod
 
-// Log is the audit log: dir/audit.jsonl with every event, and
-// dir/decisions.jsonl with a copy of every decision event (IsDecision). Each
-// file rotates on its own. It is safe for concurrent use.
+// Log is the audit log: dir/audit.jsonl with every event,
+// dir/decisions.jsonl with a copy of every decision event (IsDecision), and
+// dir/serves.jsonl with a copy of every serve event (IsServe). Each file
+// rotates on its own. It is safe for concurrent use.
 type Log struct {
-	main, decisions *stream
+	main, decisions, serves *stream
 }
 
 // stream is one size-rotated JSON Lines file.
@@ -174,8 +203,8 @@ type stream struct {
 	size     int64
 }
 
-// Open creates dir (0750) if needed and opens dir/audit.jsonl and
-// dir/decisions.jsonl (0640) for appending. When a write would take a file
+// Open creates dir (0750) if needed and opens dir/audit.jsonl,
+// dir/decisions.jsonl and dir/serves.jsonl (0640) for appending. When a write would take a file
 // past maxBytes, it is rotated to <name>.1.jsonl, shifting older ones up and
 // dropping any beyond keep.
 func Open(dir string, maxBytes int64, keep int) (*Log, error) {
@@ -197,6 +226,7 @@ func Open(dir string, maxBytes int64, keep int) (*Log, error) {
 	l := &Log{
 		main:      &stream{dir: dir, base: baseName, maxBytes: maxBytes, keep: keep},
 		decisions: &stream{dir: dir, base: decisionsName, maxBytes: maxBytes, keep: keep},
+		serves:    &stream{dir: dir, base: servesName, maxBytes: maxBytes, keep: keep},
 	}
 	if err := l.main.openActive(); err != nil {
 		return nil, err
@@ -205,11 +235,18 @@ func Open(dir string, maxBytes int64, keep int) (*Log, error) {
 		l.main.close()
 		return nil, err
 	}
+	if err := l.serves.openActive(); err != nil {
+		l.main.close()
+		l.decisions.close()
+		return nil, err
+	}
 	return l, nil
 }
 
 // Paths returns the active files, for setting their group.
-func (l *Log) Paths() []string { return []string{l.main.path(0), l.decisions.path(0)} }
+func (l *Log) Paths() []string {
+	return []string{l.main.path(0), l.decisions.path(0), l.serves.path(0)}
+}
 
 func (l *stream) path(n int) string {
 	if n == 0 {
@@ -264,8 +301,8 @@ func (l *stream) rotate() error {
 	return oerr
 }
 
-// Write appends e as one JSON line to audit.jsonl and, for a decision
-// event, to decisions.jsonl. A zero Time is set to the current UTC time. An
+// Write appends e as one JSON line to audit.jsonl and, for a decision or
+// serve event, to decisions.jsonl or serves.jsonl. A zero Time is set to the current UTC time. An
 // error from either file is returned.
 func (l *Log) Write(e Event) error {
 	if e.Time.IsZero() {
@@ -277,8 +314,11 @@ func (l *Log) Write(e Event) error {
 	}
 	b = append(b, '\n')
 	err = l.main.write(b)
-	if IsDecision(e) {
+	switch {
+	case IsDecision(e):
 		err = errors.Join(err, l.decisions.write(b))
+	case IsServe(e):
+		err = errors.Join(err, l.serves.write(b))
 	}
 	return err
 }
@@ -310,7 +350,7 @@ func (l *stream) write(b []byte) error {
 
 // Close releases the active log files after their writers have stopped.
 func (l *Log) Close() error {
-	return errors.Join(l.main.close(), l.decisions.close())
+	return errors.Join(l.main.close(), l.decisions.close(), l.serves.close())
 }
 
 func (l *stream) close() error {
@@ -332,6 +372,9 @@ func (l *Log) Tail(n int) ([]Event, error) { return l.main.tail(n) }
 // TailDecisions is Tail over decisions.jsonl.
 func (l *Log) TailDecisions(n int) ([]Event, error) { return l.decisions.tail(n) }
 
+// TailServes is Tail over serves.jsonl.
+func (l *Log) TailServes(n int) ([]Event, error) { return l.serves.tail(n) }
+
 func (l *stream) tail(n int) ([]Event, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -352,21 +395,74 @@ func (l *stream) tail(n int) ([]Event, error) {
 	return out, nil
 }
 
-// DecisionsSince returns the decision events at or after since, oldest
-// first, reading rotated files only as far back as needed.
-func (l *Log) DecisionsSince(since time.Time) ([]Event, error) {
-	return l.decisions.collect(
-		func(e Event) bool { return !e.Time.Before(since) },
-		func(file []Event) bool { return len(file) > 0 && file[0].Time.Before(since) },
-		nil)
+// ActivitySince returns the decision and serve events at or after since,
+// oldest first, reading rotated files only as far back as needed.
+func (l *Log) ActivitySince(since time.Time) ([]Event, error) {
+	var both [2][]Event
+	for i, s := range []*stream{l.decisions, l.serves} {
+		evs, err := s.collect(
+			func(e Event) bool { return !e.Time.Before(since) },
+			func(file []Event) bool { return len(file) > 0 && file[0].Time.Before(since) },
+			nil)
+		if err != nil {
+			return nil, err
+		}
+		both[i] = evs
+	}
+	return mergeByTime(both[0], both[1]), nil
 }
 
-// DecisionsBefore returns up to n of the newest decision events strictly
-// before before, oldest first, and whether older ones exist. Events that
-// share the oldest returned time are never split across pages, so a page
-// can hold more than n; the next page is DecisionsBefore(page[0].Time, n).
-func (l *Log) DecisionsBefore(before time.Time, n int) ([]Event, bool, error) {
-	evs, err := l.decisions.collectFrom(
+// ActivityBefore returns up to n of the newest decision and serve events
+// strictly before before, oldest first, and whether older ones exist. Events
+// that share the oldest returned time are never split across pages, so a
+// page can hold more than n; the next page is ActivityBefore(page[0].Time, n).
+func (l *Log) ActivityBefore(before time.Time, n int) ([]Event, bool, error) {
+	// Each stream's page holds its newest n events and every event at its
+	// own boundary time, so together they hold the merged page.
+	d, dmore, err := l.decisions.pageBefore(before, n)
+	if err != nil {
+		return nil, false, err
+	}
+	s, smore, err := l.serves.pageBefore(before, n)
+	if err != nil {
+		return nil, false, err
+	}
+	evs := mergeByTime(d, s)
+	if len(evs) <= n {
+		return evs, dmore || smore, nil
+	}
+	i := keepBoundary(evs, n)
+	return evs[i:], i > 0 || dmore || smore, nil
+}
+
+// keepBoundary returns where the newest n events of evs start, moved back so
+// that events sharing the boundary time stay together.
+func keepBoundary(evs []Event, n int) int {
+	boundary := evs[len(evs)-n].Time
+	i := len(evs) - n
+	for i > 0 && evs[i-1].Time.Equal(boundary) {
+		i--
+	}
+	return i
+}
+
+// mergeByTime merges two oldest-first slices into one, oldest first. An
+// event from a keeps its place before an event from b at the same time.
+func mergeByTime(a, b []Event) []Event {
+	out := make([]Event, 0, len(a)+len(b))
+	for len(a) > 0 && len(b) > 0 {
+		if b[0].Time.Before(a[0].Time) {
+			out, b = append(out, b[0]), b[1:]
+		} else {
+			out, a = append(out, a[0]), a[1:]
+		}
+	}
+	return append(append(out, a...), b...)
+}
+
+// pageBefore is ActivityBefore over one stream.
+func (l *stream) pageBefore(before time.Time, n int) ([]Event, bool, error) {
+	evs, err := l.collectFrom(
 		// A file that starts at or after the cursor holds nothing for this
 		// page; its first line is enough to skip it.
 		func(first Event) bool { return !first.Time.Before(before) },
@@ -378,11 +474,7 @@ func (l *Log) DecisionsBefore(before time.Time, n int) ([]Event, bool, error) {
 	if err != nil || len(evs) <= n {
 		return evs, false, err
 	}
-	boundary := evs[len(evs)-n].Time
-	i := len(evs) - n
-	for i > 0 && evs[i-1].Time.Equal(boundary) {
-		i--
-	}
+	i := keepBoundary(evs, n)
 	return evs[i:], i > 0, nil
 }
 

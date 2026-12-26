@@ -1135,9 +1135,9 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		v.Approved = append(v.Approved, projectView{visible(p), origin, visible(path), refs})
 	}
 
-	// Decisions only: refusals any local agent can cause would otherwise
-	// push them off the list.
-	if events, err := s.d.Audit.DecisionsSince(s.d.Clock.Now().Add(-activityWindow)); err == nil {
+	// Decisions and serves only: refusals any local agent can cause would
+	// otherwise push them off the list.
+	if events, err := s.d.Audit.ActivitySince(s.d.Clock.Now().Add(-activityWindow)); err == nil {
 		v.ActivityCount = len(events)
 		for i := len(events) - 1; i >= 0 && len(v.Activity) < activityMax; i-- {
 			v.Activity = append(v.Activity, eventViewOf(events[i]))
@@ -1193,7 +1193,7 @@ func (s *server) activity(w http.ResponseWriter, r *http.Request) {
 		}
 		before = t
 	}
-	events, more, err := s.d.Audit.DecisionsBefore(before, historyPage)
+	events, more, err := s.d.Audit.ActivityBefore(before, historyPage)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, "could not read the activity log")
 		return

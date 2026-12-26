@@ -259,9 +259,9 @@ func TestGitSignRefusedBeforeQueueing(t *testing.T) {
 			}
 		})
 	}
-	// Refusals cost no approval, so they stay out of decisions.jsonl.
+	// Refusals cost no approval, so they stay out of decisions.jsonl and serves.jsonl.
 	if events := eventsOf(t, f, "git-sign"); len(events) != 0 {
-		t.Fatalf("refusals reached decisions: %+v", events)
+		t.Fatalf("refusals reached decisions or serves: %+v", events)
 	}
 }
 

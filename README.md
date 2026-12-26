@@ -180,7 +180,7 @@ A Mac, or another machine you develop on, can use this opgate over SSH. On the o
 
 #### Logs
 
-opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change. Approvals, unlocks, revokes, locks, admin actions and served secrets are also copied to `decisions.jsonl` in the same directory.
+opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change. Approvals, unlocks, revokes, locks and admin actions are also copied to `decisions.jsonl` in the same directory, and every secret, signature and token served to `serves.jsonl`. Each file rotates on its own, so an agent using a grant cannot push your decisions out.
 
 On the Mac, `opgate serve`, `opgate admin` and `opgate relay` print that they run only on Linux.
 

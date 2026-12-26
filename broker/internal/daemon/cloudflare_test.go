@@ -1069,13 +1069,14 @@ type loggedEvent struct {
 }
 
 // eventsOfAll reads every event of typ from the audit log, refusals
-// included (eventsOf sees only decisions).
+// included (eventsOf sees only decisions and serves).
 func eventsOfAll(t *testing.T, f *fixture, typ string) []loggedEvent {
 	t.Helper()
 	files, _ := filepath.Glob(filepath.Join(f.dir, "audit", "*"))
 	var out []loggedEvent
 	for _, p := range files {
-		if strings.Contains(filepath.Base(p), "decisions") {
+		// decisions and serves files hold copies of audit.jsonl lines.
+		if base := filepath.Base(p); strings.HasPrefix(base, "decisions") || strings.HasPrefix(base, "serves") {
 			continue
 		}
 		data, err := os.ReadFile(p)
