@@ -204,7 +204,7 @@ func TestLockCFRecord(t *testing.T) {
 	if len(l.locked) != 2 || l.locked[1] != "" {
 		t.Fatalf("CFLock calls = %v", l.locked)
 	}
-	events, _ := l.au.DecisionsSince(t0.Add(-time.Hour))
+	events, _ := l.au.ActivitySince(t0.Add(-time.Hour))
 	var n int
 	for _, e := range events {
 		if e.Type == "web-lock" && e.Tier == "cf" {
@@ -272,7 +272,7 @@ func TestLockCFFailureAudited(t *testing.T) {
 		l.lockFn = func(string) error { return err }
 		l.json(l.do(http.MethodPost, "/api/lock", map[string]string{"kind": "cf", "what": "rec-1"}), http.StatusBadGateway, &out)
 	}
-	events, _ := l.au.DecisionsSince(t0.Add(-time.Hour))
+	events, _ := l.au.ActivitySince(t0.Add(-time.Hour))
 	failed := 0
 	for _, e := range events {
 		if e.Type == "web-lock" && e.Tier == "cf" && e.Result == "failed" {
@@ -502,7 +502,7 @@ func TestStateCloudflareUnmintedChange(t *testing.T) {
 	if len(l.changesLocked) != 1 || l.changesLocked[0] != "chg-1" || len(l.locked) != 0 {
 		t.Fatalf("CFLockChange calls = %v, CFLock calls = %v", l.changesLocked, l.locked)
 	}
-	events, _ := l.au.DecisionsSince(t0.Add(-time.Hour))
+	events, _ := l.au.ActivitySince(t0.Add(-time.Hour))
 	if !slices.ContainsFunc(events, func(e audit.Event) bool { return e.Type == "web-lock" && e.Tier == "cf" && e.Detail == "change chg-1" }) {
 		t.Fatalf("no web-lock event for the change: %+v", events)
 	}

@@ -220,9 +220,14 @@ func (b *broker) cfServe(ctx context.Context, caller audit.Caller, entry config.
 		}
 		return failure("locked", "the daily arm ended")
 	}
-	b.log(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,
+	// The token leaves only with its audit record written, like a secret or
+	// a signature. Its record stays, so a later request reuses it.
+	if err := b.writeAudit(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,
 		CF: &audit.CF{TokenID: s.RecordID, Minter: a.Minter, Scope: cfmint.ScopeSummary(a, b.store.CF().Minters[a.Minter]),
-			Mode: "daily", Expires: s.Expires}})
+			Mode: "daily", Expires: s.Expires}}); err != nil {
+		log.Printf("opgate audit: %v", err)
+		return internal()
+	}
 	return rpc.Resp{OK: true, Values: map[string]string{"CLOUDFLARE_API_TOKEN": s.Token, "CLOUDFLARE_ACCOUNT_ID": s.AccountID}}
 }
 
@@ -1135,20 +1140,21 @@ func (b *broker) cfLockOp(caller audit.Caller) rpc.Resp {
 	if !b.cfCfg.Load().Active() {
 		return failure("not_found", "unknown lock target")
 	}
-	had := slices.ContainsFunc(b.store.CF().Tokens, func(t store.CFToken) bool { return t.Mode == "daily" || t.Mode == "change" })
-	armed := b.grants.Armed()
 	ctx, cancel := context.WithTimeout(b.ctx, cfLockTimeout)
 	defer cancel()
-	err := b.cf.Lock(ctx, "")
+	changed, err := b.cf.LockAll(ctx)
 	e := audit.Event{Type: "lock", Result: "ok", Tier: "cf", Caller: &caller}
 	if err != nil {
 		// Same Result word as the page's web-lock failure.
 		e.Result, e.Detail = "failed", cfErrText(err)
 	}
 	b.mu.Lock()
-	// An armed lock stops the next mint (until the next arm) even when there
-	// was nothing to delete, so it is a real lock.
-	if had || err != nil || armed {
+	// A lock that ends a token or a change is a real lock. So is the first
+	// lock in an arm epoch, which stops the next mint (until the next arm)
+	// even when there was nothing to delete. A repeat changes nothing,
+	// failed or not, and any agent can repeat it: it is rate-limited and
+	// stays out of decisions.jsonl, while the caller still gets the error.
+	if changed {
 		b.log(e)
 	} else {
 		// Nothing to delete costs no approval: rate-limited, out of

@@ -117,7 +117,16 @@ func (s *State) notify(changed bool) {
 	}
 }
 
-func live(exp, now time.Time) bool { return now.Before(exp) }
+func live(exp, now time.Time) bool { return Live(exp, now) }
+
+// Live reports whether a grant ending at exp is still live at now. Go
+// compares two times by their monotonic readings when both have one, and on
+// Linux that clock stops while the machine is suspended or its VM paused, so
+// a grant would outlive the end time the owner was shown by the length of
+// the pause. A grant is live only while both readings say so: the wall
+// reading ends it at the time shown, and the monotonic reading keeps a wall
+// clock stepped back from extending it.
+func Live(exp, now time.Time) bool { return now.Before(exp) && now.Round(0).Before(exp.Round(0)) }
 
 // Apply validates u against the configured maxima and, if everything is
 // valid, sets each expiry to now+d. On any error nothing changes.

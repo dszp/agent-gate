@@ -349,7 +349,7 @@ func (b *broker) adminPayload(id string) (approve.Payload, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	a := b.admin[id]
-	if a == nil || a.status != store.AdminPending || !time.Now().Before(a.expires) {
+	if a == nil || a.status != store.AdminPending || !grants.Live(a.expires, time.Now()) {
 		return approve.Payload{}, false
 	}
 	return a.payload, true
@@ -361,7 +361,7 @@ func (b *broker) approveAdmin(p approve.Payload, pk string, prf []byte) error {
 	}
 	id := p.Once[0]
 	a := b.admin[id]
-	if a == nil || a.status != store.AdminPending || !time.Now().Before(a.expires) {
+	if a == nil || a.status != store.AdminPending || !grants.Live(a.expires, time.Now()) {
 		return errors.New("admin request is no longer pending")
 	}
 	signed := p
@@ -442,7 +442,7 @@ func (b *broker) redeemAdmin(id, tok, target string, consume bool) AdminResponse
 	}
 	a := b.admin[id]
 	digest := sha256.Sum256([]byte(tok))
-	if a == nil || subtle.ConstantTimeCompare(digest[:], a.digest[:]) != 1 || !time.Now().Before(a.expires) {
+	if a == nil || subtle.ConstantTimeCompare(digest[:], a.digest[:]) != 1 || !grants.Live(a.expires, time.Now()) {
 		return adminError(75, "invalid, expired or consumed approval")
 	}
 	switch a.status {
@@ -475,7 +475,7 @@ func (b *broker) redeemAdmin(id, tok, target string, consume bool) AdminResponse
 func (b *broker) expireAdmin() {
 	now := time.Now()
 	for id, a := range b.admin {
-		if now.Before(a.expires) {
+		if grants.Live(a.expires, now) {
 			continue
 		}
 		if err := b.store.RemovePending(id); err != nil {

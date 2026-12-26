@@ -234,7 +234,7 @@ opgate replaces the token in the same item before it ends, but only while the da
 - `bad_request` from `cf request`: `--minter` names a different minter than the scope file's `minter` key, or `--hours` is out of range. Make them agree, or drop the key from the file.
 - `unsupported` from `cf run` or `cf token`: the project is in stored mode (above), or the command was malformed; read the usage line.
 
-`opgate status` has a `Cloudflare` line listing live tokens and their end times. `opgate lock cf` deletes every daily and per-change token now. Run it only when the owner asks. Daily tokens then mint again only after the next daily arm.
+`opgate status` has a `Cloudflare` line listing live tokens and their end times, and any tokens awaiting cleanup. `opgate lock cf` deletes every daily and per-change token now; if it exits `unavailable`, the tokens are no longer served but some are not deleted yet, so tell the owner the count it gives. Run it only when the owner asks. Daily tokens then mint again only after the next daily arm.
 
 ## Ask the owner to unlock
 

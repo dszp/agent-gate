@@ -77,7 +77,8 @@ func (m *Manager) Reconcile(ctx context.Context) {
 
 // reconcile is one pass; the caller holds m.pass. A record whose delete
 // failed is retried at most once per RetryEvery unless force is set
-// (cleanup at a seal opening); a Lock deletes what it marks at once.
+// (cleanup at a seal opening); a Lock deletes what it marks at once, except
+// a record still waiting for its retry.
 func (m *Manager) reconcile(ctx context.Context, sweep, force bool) {
 	now := m.d.Now()
 	m.dropEnded(now)
@@ -183,12 +184,13 @@ func (m *Manager) minterFor(minter string) (am cfapi.Minter, release func(), ok 
 }
 
 // deleteAll marks recs Deleting and deletes each at Cloudflare. It reports
-// how many could not be deleted, counting none for a minter not in memory:
-// those records wait for cleanup, untouched.
-func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFToken, why string) int {
+// how many could not be deleted. With the minter not in memory it deletes
+// nothing and reports loaded false: those records wait for cleanup,
+// untouched.
+func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFToken, why string) (failed int, loaded bool) {
 	am, release, ok := m.minterFor(minter)
 	if !ok {
-		return 0
+		return 0, false
 	}
 	defer release()
 	ids := map[string]bool{}
@@ -204,13 +206,12 @@ func (m *Manager) deleteAll(ctx context.Context, minter string, recs []store.CFT
 		return nil
 	})
 	st := m.d.Store.CF() // once, for every record's audit summary
-	failed := 0
 	for _, t := range recs {
 		if !m.deleteOne(ctx, am, st, t, why) {
 			failed++
 		}
 	}
-	return failed
+	return failed, true
 }
 
 // deleteOne deletes one recorded token. On success the record, the value in
@@ -532,30 +533,45 @@ func (m *Manager) dropIdle() {
 // again, whether or not it had a token yet. Serving stops before Lock makes
 // any network call: the records are marked Deleting first. A delete
 // Cloudflare refuses is kept and retried by the next pass; Lock then returns
-// an error naming how many.
+// an error naming how many. Lock is for the owner and for shutdown: it
+// retries every failed delete it covers at once.
 func (m *Manager) Lock(ctx context.Context, recordID string) error {
+	_, err := m.lockRecord(ctx, recordID, true)
+	return err
+}
+
+// LockAll is Lock(ctx, "") for a caller any agent can repeat. It leaves a
+// record whose delete failed less than RetryEvery ago to the pass, and
+// counts it as not deleted. changed reports whether this call did
+// anything: ended a token or a change, or stopped daily mints for the
+// current arm epoch. A repeat changes nothing.
+func (m *Manager) LockAll(ctx context.Context) (changed bool, err error) {
+	return m.lockRecord(ctx, "", false)
+}
+
+func (m *Manager) lockRecord(ctx context.Context, recordID string, force bool) (bool, error) {
 	if !m.d.Config().Active() {
 		// No minter is configured: nothing to lock, nothing written.
-		return nil
+		return false, nil
 	}
 	toks := m.d.Store.CF().Tokens
 	var target store.CFToken
 	if recordID != "" {
 		i := slices.IndexFunc(toks, func(t store.CFToken) bool { return t.ID == recordID })
 		if i < 0 {
-			return &Error{"not_found", "no Cloudflare token " + recordID}
+			return false, &Error{"not_found", "no Cloudflare token " + recordID}
 		}
 		target = toks[i]
 		if target.Mode == "stored" {
 			// A stored token lives in 1Password; Lock never reaches it.
-			return &Error{"not_found", "no Cloudflare token " + recordID}
+			return false, &Error{"not_found", "no Cloudflare token " + recordID}
 		}
 	}
 	stop, stopKey := recordID == "" || target.Mode == "daily", ""
 	if recordID != "" {
 		stopKey = target.Project
 	}
-	return m.lock(ctx, stop, stopKey,
+	return m.lock(ctx, force, stop, stopKey,
 		func(t store.CFToken) bool {
 			return (recordID == "" && (t.Mode == "daily" || t.Mode == "change")) || t.ID == recordID
 		},
@@ -572,22 +588,28 @@ func (m *Manager) LockChange(ctx context.Context, changeID string) error {
 	if _, ok := m.findChange(changeID); !ok || !m.d.Config().Active() {
 		return &Error{"not_found", "no Cloudflare change " + changeID}
 	}
-	return m.lock(ctx, false, "",
+	_, err := m.lock(ctx, true, false, "",
 		func(t store.CFToken) bool { return t.Mode == "change" && t.Change == changeID },
 		func(c store.CFChange) bool { return !c.Locked && c.ID == changeID })
+	return err
 }
 
 // lock marks the selected token records Deleting and the selected changes
 // Locked in one write, then deletes the records at Cloudflare. With stop
 // set it also stops daily mints until the next arm epoch: for stopKey's
-// project, or for every project with "".
-func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected func(store.CFToken) bool, lockedChange func(store.CFChange) bool) error {
+// project, or for every project with "". Without force, a record whose
+// delete failed less than RetryEvery ago is left to the pass. changed
+// reports whether this call marked a token or a change, or set the stop.
+func (m *Manager) lock(ctx context.Context, force, stop bool, stopKey string, selected func(store.CFToken) bool, lockedChange func(store.CFChange) bool) (changed bool, err error) {
 	// Mints check this inside their record write, so one in flight either
 	// lands before the write below (and is marked there) or is discarded.
 	// A disarmed broker mints nothing, and the next arm may start at this
 	// same epoch, so there is nothing to stop then.
 	if arm := m.d.Arm(); stop && !arm.Until.IsZero() {
 		m.mu.Lock()
+		if e, ok := m.locked[stopKey]; !ok || e != arm.Epoch {
+			changed = true
+		}
 		m.locked[stopKey] = arm.Epoch
 		m.mu.Unlock()
 	}
@@ -595,28 +617,36 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 	// never minted again (ruling F16). A mint in flight checks Locked in
 	// its record write and discards its token.
 	var marked []store.CFToken
+	// retrying holds the records an earlier lock or pass already marked;
+	// ended reports that this write marked a token or a change.
+	var retrying map[string]bool
+	var ended bool
 	// A record written after this check saw the stop above and discards its
 	// token, so skipping the write when nothing matches loses nothing.
 	cur := m.d.Store.CF()
 	if slices.ContainsFunc(cur.Tokens, selected) || slices.ContainsFunc(cur.Changes, lockedChange) {
 		if err := m.d.Store.UpdateCF(func(s *store.CFState) error {
-			marked = nil
+			marked, retrying, ended = nil, map[string]bool{}, false
 			for i, t := range s.Tokens {
 				if selected(t) {
+					ended = ended || !t.Deleting
+					retrying[t.ID] = t.Deleting
 					s.Tokens[i].Deleting = true
 					marked = append(marked, s.Tokens[i])
 				}
 			}
 			for i, c := range s.Changes {
 				if lockedChange(c) {
+					ended = true
 					s.Changes[i].Locked = true
 				}
 			}
 			return nil
 		}); err != nil {
-			return &Error{"unavailable", "the Cloudflare token records could not be written"}
+			return changed, &Error{"unavailable", "the Cloudflare token records could not be written"}
 		}
 	}
+	changed = changed || ended
 	m.pass.Lock()
 	defer m.pass.Unlock()
 	// A pass may have deleted some of them while Lock waited for its turn.
@@ -625,15 +655,35 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 		present[t.ID] = true
 	}
 	marked = slices.DeleteFunc(marked, func(t store.CFToken) bool { return !present[t.ID] })
-	failed := 0
+	// Without force, a record whose delete failed recently is left to the
+	// pass, which retries it once per RetryEvery: any agent can repeat
+	// lock cf, and a repeat must not call Cloudflare or record a failed
+	// delete each time. It is still not deleted, so it counts in the answer.
+	now, failed := m.d.Now(), 0
+	marked = slices.DeleteFunc(marked, func(t store.CFToken) bool {
+		if !force && retrying[t.ID] && now.Before(m.delRetry[t.ID]) {
+			failed++
+			return true
+		}
+		return false
+	})
+	waiting := 0
 	for minter, recs := range m.byMinter(marked) {
-		failed += m.deleteAll(ctx, minter, recs, "locked")
+		n, loaded := m.deleteAll(ctx, minter, recs, "locked")
+		if !loaded {
+			// After a restart under require_prf: no minter in memory.
+			waiting += len(recs)
+		}
+		failed += n
 	}
 	m.dropIdle()
-	if failed > 0 {
-		return &Error{"unavailable", fmt.Sprintf("%d Cloudflare tokens are no longer served but could not be deleted yet; the deletes are retried", failed)}
+	switch {
+	case waiting > 0:
+		return changed, &Error{"unavailable", fmt.Sprintf("%s no longer served but cannot be deleted until the seal opens: approve an arm, an unlock or a request on the page. Cloudflare ends each at its expiry if that comes first", tokensWord(waiting+failed))}
+	case failed > 0:
+		return changed, &Error{"unavailable", fmt.Sprintf("%s no longer served but could not be deleted yet; the deletes are retried", tokensWord(failed))}
 	}
-	return nil
+	return changed, nil
 }
 
 // LoadForCleanup holds, for cleanup, every configured minter whose
@@ -801,4 +851,12 @@ func (m *Manager) Snapshot() Snapshot {
 		}
 	}
 	return out
+}
+
+// tokensWord is "1 Cloudflare token is" or "N Cloudflare tokens are".
+func tokensWord(n int) string {
+	if n == 1 {
+		return "1 Cloudflare token is"
+	}
+	return fmt.Sprintf("%d Cloudflare tokens are", n)
 }

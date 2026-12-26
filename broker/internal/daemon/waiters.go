@@ -137,7 +137,7 @@ func (b *broker) discardOnce(key string) {
 		return
 	}
 	delete(b.onceKeys, key)
-	if !time.Now().Before(grant.expiry) {
+	if !grants.Live(grant.expiry, time.Now()) {
 		e := grant.target
 		e.Type, e.Tier, e.Result = "grant-expire", "once", "expired"
 		b.log(e)
@@ -180,7 +180,7 @@ func (b *broker) answer(id, word string, once bool) {
 }
 
 func (b *broker) onceAvailable(w *waiter) bool {
-	return w != nil && time.Now().Before(b.onceKeys[w.key].expiry)
+	return w != nil && grants.Live(b.onceKeys[w.key].expiry, time.Now())
 }
 
 // clearOnceFor discards the one-time grants for one configured item: its

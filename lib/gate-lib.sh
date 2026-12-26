@@ -346,11 +346,14 @@ _secret_from_ref() { # <name> <read-secs> -> secret on stdout; rc=1 if no ref or
 }
 
 _secret_from_blob() { # <name> -> secret on stdout; PROMPTS. rc=1 wrong pass / no blob
-    local name="$1" blob magic plain
+    local name="$1" blob magic plain pass
     blob="$(secret_blob "$name")"; magic="$(secret_magic "$name")"
     [[ -f "$blob" ]] || { echo "No enrolled secret for $name at $blob. Enroll with: unlock $name enroll" >&2; return 1; }
     echo "Enter the $(secret_label "$name") gate passphrase:" >&2
-    plain="$(GATE_PASS="$(gate_read_pass "$(secret_label "$name")")" openssl enc -d "${GATE_OSSL[@]}" -pass env:GATE_PASS -in "$blob" 2>/dev/null)"
+    pass="$(gate_read_pass "$(secret_label "$name")")"
+    # The passphrase reaches openssl on a pipe (fd 3), never in its environment,
+    # which any process of the same user can read in /proc.
+    plain="$(openssl enc -d "${GATE_OSSL[@]}" -pass fd:3 -in "$blob" 3< <(printf '%s' "$pass") 2>/dev/null)"
     [[ $? -eq 0 && "$plain" == "$magic"* ]] || { echo "Wrong passphrase or corrupt blob — $name NOT unlocked." >&2; return 1; }
     printf '%s' "${plain#"$magic"}"
 }
@@ -377,7 +380,7 @@ secret_enroll() { # <name> — secret on stdin (one line) or prompted; passphras
     [[ -n "$secret" ]] || { echo "empty secret — aborting" >&2; return 1; }
     pass="$(gate_read_pass "$(secret_label "$name")")"; [[ -n "$pass" ]] || { echo "empty passphrase — aborting" >&2; return 1; }
     umask 077; mkdir -p "$(dirname "$blob")"
-    printf '%s%s' "$magic" "$secret" | GATE_PASS="$pass" openssl enc "${GATE_OSSL[@]}" -salt -pass env:GATE_PASS -out "$blob" || return 1
+    printf '%s%s' "$magic" "$secret" | openssl enc "${GATE_OSSL[@]}" -salt -pass fd:3 -out "$blob" 3< <(printf '%s' "$pass") || return 1
     chmod 600 "$blob"; unset secret pass
     echo "Enrolled $name -> $blob (encrypted, mode 600). Test: unlock $name 15m"
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -147,9 +148,13 @@ func (b *broker) cfChangeOp(ctx context.Context, caller audit.Caller, entry conf
 	if i := slices.IndexFunc(st.Changes, func(x store.CFChange) bool { return x.ID == id }); i >= 0 {
 		c = st.Changes[i]
 	}
-	b.log(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: p.Root,
+	// The token leaves only with its audit record written; its record stays.
+	if err := b.writeAudit(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: p.Root,
 		CF: &audit.CF{TokenID: s.RecordID, Minter: c.Minter, Scope: cfmint.ChangeSummary(c, st.Minters[c.Minter]),
-			Change: id, Mode: "change", Expires: s.Expires}})
+			Change: id, Mode: "change", Expires: s.Expires}}); err != nil {
+		log.Printf("opgate audit: %v", err)
+		return internal()
+	}
 	values := map[string]string{"CLOUDFLARE_API_TOKEN": s.Token}
 	if s.AccountID != "" {
 		// Only a scope naming one account says which account to use.

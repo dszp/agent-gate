@@ -1069,13 +1069,14 @@ type loggedEvent struct {
 }
 
 // eventsOfAll reads every event of typ from the audit log, refusals
-// included (eventsOf sees only decisions).
+// included (eventsOf sees only decisions and serves).
 func eventsOfAll(t *testing.T, f *fixture, typ string) []loggedEvent {
 	t.Helper()
 	files, _ := filepath.Glob(filepath.Join(f.dir, "audit", "*"))
 	var out []loggedEvent
 	for _, p := range files {
-		if strings.Contains(filepath.Base(p), "decisions") {
+		// decisions and serves files hold copies of audit.jsonl lines.
+		if base := filepath.Base(p); strings.HasPrefix(base, "decisions") || strings.HasPrefix(base, "serves") {
 			continue
 		}
 		data, err := os.ReadFile(p)
@@ -1706,7 +1707,11 @@ func TestReloadRestoresMovedMinter(t *testing.T) {
 	if st := missingMinters(t, f); len(st.CFMissingMinters) != 0 {
 		t.Fatalf("page still flags: %+v", st)
 	}
-	wantOK(t, lockOp(f, "cf"))
+	// The startup check's failed delete is waiting for its retry; the
+	// owner's lock retries it at once.
+	if err := f.b.cfPageLock(""); err != nil {
+		t.Fatalf("page lock = %v", err)
+	}
 	wantCFDeleted(t, f, fake, id)
 }
 
@@ -1787,5 +1792,161 @@ func TestStartupBackfillsLegacyToken(t *testing.T) {
 	}
 	if len(f.b.store.CF().Tokens) != 1 {
 		t.Fatal("the record went")
+	}
+}
+
+// While the daily arm is on, the first "lock cf" stops daily mints until the
+// next arm and is a decision. Repeats change nothing, so they are rate-limited
+// lock-noop events and never reach decisions.jsonl.
+func TestLockCFRepeatsWhileArmedAreNoops(t *testing.T) {
+	f, _, _ := cfFixture(t)
+	f.arm()
+	cfLocks := func() int {
+		n := 0
+		for _, e := range eventsOf(t, f, "lock") {
+			if e.Tier == "cf" {
+				n++
+			}
+		}
+		return n
+	}
+	before := cfLocks()
+	for range 200 {
+		wantOK(t, lockOp(f, "cf"))
+	}
+	if got := cfLocks() - before; got != 1 {
+		t.Fatalf("200 lock cf calls while armed wrote %d lock decisions, want 1", got)
+	}
+	if len(eventsOfAll(t, f, "lock-noop")) == 0 {
+		t.Fatal("repeated locks left no lock-noop record")
+	}
+	// A new arm starts mints again, so the next lock cf is a decision again.
+	wantOK(t, lockOp(f, "arm"))
+	f.arm()
+	wantOK(t, lockOp(f, "cf"))
+	if got := cfLocks() - before; got != 2 {
+		t.Fatalf("lock cf after a new arm: %d lock decisions in all, want 2", got)
+	}
+}
+
+// A lock whose deletes fail ends the tokens and is a decision; repeats only
+// retry the deletes, answer the same error and stay out of decisions.jsonl.
+func TestLockCFFailedRepeatsAreNoops(t *testing.T) {
+	f, fake, _ := mintedFixture(t)
+	fake.FailNextMethod("DELETE", 1000, 500)
+	cfLocks := func() int {
+		n := 0
+		for _, e := range eventsOf(t, f, "lock") {
+			if e.Tier == "cf" {
+				n++
+			}
+		}
+		return n
+	}
+	before, deletes := cfLocks(), len(eventsOf(t, f, "cf-delete"))
+	wantWord(t, lockOp(f, "cf"), "unavailable")
+	calls := fake.Calls("DELETE", "")
+	for range 19 {
+		r := lockOp(f, "cf")
+		wantWord(t, r, "unavailable")
+		if !strings.Contains(r.Detail, "1 Cloudflare token") {
+			t.Fatalf("repeat lock detail %q", r.Detail)
+		}
+	}
+	if got := cfLocks() - before; got != 1 {
+		t.Fatalf("20 failing lock cf calls wrote %d lock decisions, want 1", got)
+	}
+	// The pass retries a failed delete on its own schedule; a repeated lock
+	// neither calls Cloudflare again nor records another failed delete.
+	if got := len(eventsOf(t, f, "cf-delete")) - deletes; got != 1 {
+		t.Fatalf("20 failing lock cf calls recorded %d cf-delete events, want 1", got)
+	}
+	if got := fake.Calls("DELETE", ""); got != calls {
+		t.Fatalf("repeat locks made %d more DELETE calls", got-calls)
+	}
+}
+
+// The owner's page lock, like shutdown, retries a delete that failed less
+// than a minute ago; an agent's lock cf leaves it to the pass.
+func TestOwnerLockRetriesFailedDeleteAtOnce(t *testing.T) {
+	f, fake, id := mintedFixture(t)
+	fake.FailNextMethod("DELETE", 1, 500)
+	wantWord(t, lockOp(f, "cf"), "unavailable")
+	calls := fake.Calls("DELETE", "")
+	wantWord(t, lockOp(f, "cf"), "unavailable")
+	if fake.Calls("DELETE", "") != calls {
+		t.Fatal("a repeated lock cf retried the delete at once")
+	}
+	if err := f.b.cfPageLock(""); err != nil {
+		t.Fatalf("page lock = %v", err)
+	}
+	wantCFDeleted(t, f, fake, id)
+}
+
+// After a restart under require_prf the minter is not in memory, so a token
+// served before the restart cannot be deleted until the seal opens. lock cf
+// and the page's lock say so, with the count, instead of answering ok.
+func TestLockCFAfterRestartReportsWaitingTokens(t *testing.T) {
+	f, fake, _ := mintedFixture(t)
+	prfOnly(t, f, f.key(), bytes.Repeat([]byte{0x44}, 32))
+	restartCF(f, fake)
+	f.b.cfStartupCleanup()
+	r := lockOp(f, "cf")
+	wantWord(t, r, "unavailable")
+	if !strings.Contains(r.Detail, "1 Cloudflare token") || !strings.Contains(r.Detail, "seal") {
+		t.Fatalf("lock cf detail %q", r.Detail)
+	}
+	if err := f.b.cfPageLock(""); err == nil {
+		t.Fatal("page lock answered ok with a token still live at Cloudflare")
+	}
+	if len(fake.Live()) != 1 {
+		t.Fatalf("live tokens %d", len(fake.Live()))
+	}
+	for _, e := range eventsOf(t, f, "lock") {
+		if e.Tier == "cf" && e.Result == "ok" {
+			t.Fatalf("lock recorded as ok: %+v", e)
+		}
+	}
+	if st := f.send(rpc.Req{Op: "status"}); st.CFCleanup != 1 {
+		t.Fatalf("status cleanup count %d", st.CFCleanup)
+	}
+}
+
+// lock all deletes the daily and per-change tokens before it answers, as
+// lock cf does.
+func TestLockAllDeletesCFTokensBeforeAnswering(t *testing.T) {
+	f, fake, _ := mintedFixture(t)
+	wantOK(t, lockOp(f))
+	if n := len(fake.Live()); n != 0 {
+		t.Fatalf("%d tokens still live when lock all answered", n)
+	}
+}
+
+// A Cloudflare token leaves only with its cf-serve record written, as a
+// secret or a signature does. The minted token stays recorded, so the next
+// request after the log recovers is served it without a new mint.
+func TestCFServeNeedsAuditRecord(t *testing.T) {
+	f, fake := cfApprovedFixture(t)
+	f.arm()
+	real := f.b.writeAudit
+	f.b.mu.Lock()
+	f.b.writeAudit = func(e audit.Event) error {
+		if e.Type == "cf-serve" {
+			return errors.New("example: disk full")
+		}
+		return real(e)
+	}
+	f.b.mu.Unlock()
+	r := cfToken(f)
+	if r.OK || len(r.Values) != 0 {
+		t.Fatalf("token served without its audit record: ok=%v values=%d", r.OK, len(r.Values))
+	}
+	wantWord(t, r, "internal")
+	f.b.mu.Lock()
+	f.b.writeAudit = real
+	f.b.mu.Unlock()
+	wantOK(t, cfToken(f))
+	if n := len(fake.Live()); n != 1 {
+		t.Fatalf("%d live tokens after the retry, want the first one reused", n)
 	}
 }

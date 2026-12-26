@@ -63,9 +63,10 @@ func TestRefusalFloodIsRateLimitedPerUID(t *testing.T) {
 	}
 }
 
+// eventsOf returns the decision and serve events of typ, oldest first.
 func eventsOf(t *testing.T, f *fixture, typ string) []audit.Event {
 	t.Helper()
-	events, err := f.b.audit.TailDecisions(1000)
+	events, err := f.b.audit.ActivitySince(time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

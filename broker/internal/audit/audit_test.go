@@ -289,11 +289,20 @@ func TestRefusalFloodKeepsDecisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].Type != "unlock" || got[0].Duration != time.Hour || got[1].Type != "served" {
+	if len(got) != 1 || got[0].Type != "unlock" || got[0].Duration != time.Hour {
 		t.Fatalf("decisions = %+v", got)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "decisions.jsonl")); err != nil || fi.Mode().Perm() != 0o640 {
-		t.Fatalf("decisions.jsonl: %v %v", fi, err)
+	served, err := l.TailServes(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(served) != 1 || served[0].Type != "served" {
+		t.Fatalf("serves = %+v", served)
+	}
+	for _, name := range []string{"decisions.jsonl", "serves.jsonl"} {
+		if fi, err := os.Stat(filepath.Join(dir, name)); err != nil || fi.Mode().Perm() != 0o640 {
+			t.Fatalf("%s: %v %v", name, fi, err)
+		}
 	}
 }
 
@@ -373,7 +382,7 @@ func TestCFDecisionTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	types := []string{"cf-mint", "cf-extend", "cf-delete", "cf-serve", "cf-scope-approve", "cf-scope-revoke", "cf-minter-verify"}
+	types := []string{"cf-mint", "cf-extend", "cf-delete", "cf-scope-approve", "cf-scope-revoke", "cf-minter-verify"}
 	for _, ty := range types {
 		if !IsDecision(Event{Type: ty, Result: "ok"}) {
 			t.Errorf("%s with result ok is not a decision", ty)
@@ -395,6 +404,16 @@ func TestCFDecisionTypes(t *testing.T) {
 	if err := l.Write(Event{Type: "cf-refused", Result: "refused", Word: "scope_denied"}); err != nil {
 		t.Fatal(err)
 	}
+	// A served token goes to serves.jsonl, not decisions.jsonl.
+	if IsDecision(Event{Type: "cf-serve", Result: "ok"}) || !IsServe(Event{Type: "cf-serve", Result: "ok"}) {
+		t.Error("cf-serve is not a serve event")
+	}
+	if err := l.Write(Event{Type: "cf-serve", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLines(t, filepath.Join(dir, "serves.jsonl")); len(got) != 1 {
+		t.Fatalf("serves.jsonl has %d lines, want 1: %v", len(got), got)
+	}
 	got := readLines(t, filepath.Join(dir, "decisions.jsonl"))
 	if len(got) != len(types) {
 		t.Fatalf("decisions.jsonl has %d lines, want %d: %v", len(got), len(types), got)
@@ -405,7 +424,103 @@ func TestCFDecisionTypes(t *testing.T) {
 			t.Errorf("decisions line %d = %s, want type %s", i, ln, types[i])
 		}
 	}
-	if all := readLines(t, filepath.Join(dir, "audit.jsonl")); len(all) != len(types)+1 {
-		t.Fatalf("audit.jsonl has %d lines, want %d", len(all), len(types)+1)
+	if all := readLines(t, filepath.Join(dir, "audit.jsonl")); len(all) != len(types)+2 {
+		t.Fatalf("audit.jsonl has %d lines, want %d", len(all), len(types)+2)
+	}
+}
+
+// Serve events are written whenever an agent uses a standing grant, at a rate
+// the agent controls. A flood of them must not rotate the owner's decisions
+// off disk, and every serve must still be recorded.
+func TestServeFloodKeepsDecisions(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, 400, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Write(Event{Type: "unlock", Tier: "ssh-group", Item: "example", Result: "ok", Duration: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	for range 200 {
+		for _, ty := range []string{"ssh-sign", "grant-use", "served", "git-sign", "cf-serve", "delivery-failed"} {
+			if err := l.Write(Event{Type: ty, Result: "ok", Item: "example"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	got, err := l.TailDecisions(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Type != "unlock" || got[0].Item != "example" {
+		t.Fatalf("decisions after a serve flood = %d events, first %+v", len(got), got)
+	}
+	served, err := l.TailServes(1)
+	if err != nil || len(served) != 1 || served[0].Type != "delivery-failed" {
+		t.Fatalf("newest serve = %+v, %v", served, err)
+	}
+	// The page's activity list still shows the decision beside the serves.
+	act, err := l.ActivitySince(time.Time{})
+	if err != nil || len(act) < 2 || act[0].Type != "unlock" || act[len(act)-1].Type != "delivery-failed" {
+		t.Fatalf("activity = %d events, %v", len(act), err)
+	}
+}
+
+// Activity pages merge decisions and serves in time order, keep events that
+// share the boundary time together, and report older events in either file.
+func TestActivityBeforeMergesStreams(t *testing.T) {
+	l, err := Open(t.TempDir(), 1<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	write := func(m int, ty string) {
+		if err := l.Write(Event{Time: at(m), Type: ty, Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(0, "unlock")   // decision
+	write(1, "ssh-sign") // serve
+	write(2, "ssh-sign")
+	write(3, "approve")
+	write(3, "served") // same minute as the approve
+	write(4, "ssh-sign")
+	evs, more, err := l.ActivityBefore(at(10), 2)
+	if err != nil || !more || len(evs) != 3 || !evs[0].Time.Equal(at(3)) || !evs[2].Time.Equal(at(4)) {
+		t.Fatalf("first page = %d events from %v, more=%v, %v", len(evs), minutes(evs), more, err)
+	}
+	evs, more, err = l.ActivityBefore(evs[0].Time, 2)
+	if err != nil || !more || len(evs) != 2 || evs[0].Type != "ssh-sign" || !evs[1].Time.Equal(at(2)) {
+		t.Fatalf("second page = %v, more=%v, %v", minutes(evs), more, err)
+	}
+	evs, more, err = l.ActivityBefore(evs[0].Time, 2)
+	if err != nil || more || len(evs) != 1 || evs[0].Type != "unlock" {
+		t.Fatalf("last page = %v, more=%v, %v", minutes(evs), more, err)
+	}
+}
+
+// A failed daily or per-change mint is started by an agent's cf run and can
+// be repeated at will, so it goes to serves.jsonl. A stored-mode failure, a
+// maintenance retry on opgate's own schedule, and every successful mint stay
+// decisions.
+func TestFailedAgentMintsAreServes(t *testing.T) {
+	cases := []struct {
+		e               Event
+		decision, serve bool
+	}{
+		{Event{Type: "cf-mint", Result: "failed", CF: &CF{Mode: "daily"}}, false, true},
+		{Event{Type: "cf-mint", Result: "failed", CF: &CF{Mode: "change"}}, false, true},
+		{Event{Type: "cf-mint", Result: "failed", CF: &CF{Mode: "stored"}}, true, false},
+		{Event{Type: "cf-mint", Result: "ok", CF: &CF{Mode: "daily"}}, true, false},
+		{Event{Type: "cf-mint", Result: "ok", CF: &CF{Mode: "change"}}, true, false},
+		{Event{Type: "cf-mint", Result: "failed"}, true, false},
+	}
+	for _, c := range cases {
+		if IsDecision(c.e) != c.decision || IsServe(c.e) != c.serve {
+			t.Errorf("%s %s mode %v: decision %v serve %v, want %v %v", c.e.Type, c.e.Result, c.e.CF,
+				IsDecision(c.e), IsServe(c.e), c.decision, c.serve)
+		}
 	}
 }

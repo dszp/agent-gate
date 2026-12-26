@@ -263,7 +263,7 @@ func (b *broker) maintenance() {
 		}
 		b.cancelOpenIfChanged()
 		for key, grant := range b.onceKeys {
-			if !time.Now().Before(grant.expiry) {
+			if !grants.Live(grant.expiry, time.Now()) {
 				b.discardOnce(key)
 			}
 		}
