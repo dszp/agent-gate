@@ -536,3 +536,35 @@ func TestChangeMintRefusedAfterAccountChange(t *testing.T) {
 		t.Fatalf("%d creates reached Cloudflare after the account changed", n-posts)
 	}
 }
+
+// After a lock cf has stopped mints for this arm, a later lock cf that ends
+// an approved change whose mint failed is still a decision.
+func TestLockCFEndingChangeIsDecision(t *testing.T) {
+	f, fake := cfChangeFixture(t)
+	f.arm()
+	wantOK(t, lockOp(f, "cf"))
+	cfLocks := func() int {
+		n := 0
+		for _, e := range eventsOf(t, f, "lock") {
+			if e.Tier == "cf" {
+				n++
+			}
+		}
+		return n
+	}
+	before := cfLocks()
+	fake.FailNextMethod("POST", 10, 500)
+	row := requestChange(t, f, "main", "1", cfChangeScope)
+	f.approve(f.key(), changeSelection(row, 1), nil)
+	eventually(t, "the change mint did not fail", func() bool {
+		c, ok := cfChange(f, row.ID)
+		return ok && c.MintError != ""
+	})
+	wantOK(t, lockOp(f, "cf"))
+	if c, _ := cfChange(f, row.ID); !c.Locked {
+		t.Fatal("lock cf left the change unlocked")
+	}
+	if got := cfLocks() - before; got != 1 {
+		t.Fatalf("lock cf that ended a change wrote %d lock decisions, want 1", got)
+	}
+}
