@@ -166,6 +166,14 @@ if [[ "\$*" == 'mod edit -json' ]]; then
     if [[ -e "$TMP/mod.json" ]]; then cat "$TMP/mod.json"; else echo '{}'; fi
     exit 0
 fi
+if [[ "\$*" == 'mod verify' ]]; then
+    if [[ -e "$TMP/modcache_tampered" ]]; then
+        echo 'example.com/dep v1.0.0: dir has been modified (/modcache/example.com/dep@v1.0.0)'
+        exit 1
+    fi
+    echo 'all modules verified'
+    exit 0
+fi
 if [[ -e "$TMP/symlink_output" ]]; then
     ln -s "$TMP/symlink_output" "\$FIXTURE_OUTPUT/opgate"
 else
@@ -465,15 +473,17 @@ assert_build_argv() {
         --setenv PATH /go/bin -- /go/bin/go)
     assert_eq "exact bubblewrap build argv" "$(tr '\0' '\n' <"$TMP/argv.build")" \
         "$(printf '%s\n' "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
-    assert_eq "exact bubblewrap module check argv" "$(tr '\0' '\n' <"$TMP/argv.mod")" \
-        "$(printf '%s\n' "${common[@]}" mod edit -json)"
+    assert_eq "exact bubblewrap module verify argv" "$(tr '\0' '\n' <"$TMP/argv.mod")" \
+        "$(printf '%s\n' "${common[@]}" mod verify)"
     launcher=(--reuid=opgate-build --regid=opgate-build --clear-groups --no-new-privs
         --inh-caps=-all --bounding-set=-all -- /usr/bin/bwrap)
-    assert_eq "exact setpriv argv for both invocations" "$(tr '\0' '\n' <"$TMP/argv.setpriv")" \
+    assert_eq "exact setpriv argv for every invocation" "$(tr '\0' '\n' <"$TMP/argv.setpriv")" \
         "$(printf '%s\n' "${launcher[@]}" "${common[@]}" mod edit -json \
+            "${launcher[@]}" "${common[@]}" mod verify \
             "${launcher[@]}" "${common[@]}" build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate)"
-    assert_eq "private mount namespace for both invocations" "$(tr '\0' '\n' <"$TMP/argv.unshare")" \
-        "$(printf '%s\n' --mount --propagation private -- --mount --propagation private --)"
+    assert_eq "private mount namespace for every invocation" "$(tr '\0' '\n' <"$TMP/argv.unshare")" \
+        "$(printf '%s\n' --mount --propagation private -- --mount --propagation private -- \
+            --mount --propagation private --)"
 }
 
 test_builder_mounts() {
@@ -562,6 +572,19 @@ test_external_assembly_include() {
     assert_exit "isolated Go build accepts an include in the mounted checkout" "$rc" "0"
     if [[ $rc -ne 0 ]]; then printf '%s\n' "$out"; fi
     assert_eq "isolated Go build produced a regular executable" "$(test -f "$TMP/out/probe" && test -x "$TMP/out/probe" && printf built)" "built"
+    teardown
+}
+
+test_install_refuses_modified_modcache() {
+    dsetup; admin_tree; touch "$TMP/active" "$TMP/modcache_tampered"; echo 0 > "$TMP/consume_rc"
+    local out rc
+    rc=0; out="$(bash "$ADMIN" install "$C1" </dev/null 2>&1)" || rc=$?
+    assert_exit "modified module cache refused" "$rc" "2"
+    assert_contains "names the failed check" "$out" "module cache does not match its recorded hashes"
+    assert_contains "verify ran in the sandbox" "$(stub_log)" "go mod verify"
+    assert_not_contains "no build after failed verify" "$(stub_log)" "go build"
+    assert_not_contains "no approval requested" "$(stub_log)" "admin request install"
+    assert_contains "binary unchanged" "$(cat "$R/usr/local/libexec/opgate/opgate")" "OLD-BINARY"
     teardown
 }
 
@@ -1234,6 +1257,7 @@ test_install_survives_noop_run_during_wait
 test_builder_mounts
 test_build_artifact_checks
 test_external_assembly_include
+test_install_refuses_modified_modcache
 test_install_head_mismatch
 test_bootstrap_needs_tty
 test_bootstrap_never_from_deploy

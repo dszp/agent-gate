@@ -559,6 +559,13 @@ cmd_install() {
         replacement && /^[[:space:]]*"Version": ""/ { exit 1 }
         replacement && /^[[:space:]]*}/ { replacement = 0 }
     ' || deny "invalid go.mod or local module replacement"
+    # go build compares go.sum with the cache's recorded hashes, not with the
+    # extracted files it compiles. mod verify re-hashes the extracted tree and
+    # zip against those records; build then ties the records to go.sum.
+    # Neither check alone covers a cache edited before root copied it.
+    run_go mod verify >"$WORK/modverify" 2>&1 \
+        || { /usr/bin/sed 's/^/  /' "$WORK/modverify" | clean >&2
+             deny "module cache does not match its recorded hashes (go mod verify failed)"; }
     run_go build -trimpath -buildvcs=false -o /out/opgate ./cmd/opgate
     # Bubblewrap has exited. Revoke traversal before reading a regular artifact
     # into root's staging area so approval and promotion use the same snapshot.
