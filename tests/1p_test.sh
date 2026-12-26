@@ -41,6 +41,7 @@ run() { bash "$ONEP" "$@"; }   # captures nothing; caller redirects
 
 assert_eq()      { if [[ "$2" == "$3" ]]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $1: expected [$3] got [$2]"; fi; }
 assert_contains(){ if [[ "$2" == *"$3"* ]]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $1: [$2] missing [$3]"; fi; }
+assert_not_contains(){ if [[ "$2" != *"$3"* ]]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $1: output contains [$3]"; fi; }
 assert_exit()    { if [[ "$2" == "$3" ]]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $1: exit expected $3 got $2"; fi; }
 
 test_help() {
@@ -618,11 +619,39 @@ test_enroll_writes_encrypted; test_enroll_rejects_bad_token
 test_unlock_writes_tmpfs; test_unlock_wrong_passphrase; test_unlock_write_fails_closed; test_unlock_partial_write_scrubs_token; test_unlock_rejects_unknown_arg
 test_unlock_single_default_profile
 test_status_unlocked; test_lock_scrubs; test_lock_all
+# openssl must never hold the passphrase in its environment, which any
+# process of the same user can read in /proc. A blob enrolled the old way
+# (passphrase from the environment) still opens.
+_openssl_spy() { # wraps openssl, appending each call's environment to $TMP/openssl.env
+    local real; real="$(PATH="${PATH#"$TMP/bin:"}" command -v openssl)"
+    printf '#!/usr/bin/env bash\ntr "\\0" "\\n" </proc/$$/environ >>"%s/openssl.env"\nexec "%s" "$@"\n' "$TMP" "$real" > "$TMP/bin/openssl"
+    chmod +x "$TMP/bin/openssl"
+}
+test_openssl_passphrase_not_in_env() {
+    setup; _openssl_spy
+    local pw=fake-pass-9f3 out rc
+    printf 'Agent-Test\nops_tok1\n' | GATE_PASSPHRASE_FD=3 run enroll acme 3<<<"$pw" >/dev/null; rc=$?
+    assert_exit "fd enroll exit" "$rc" "0"
+    out="$(GATE_PASSPHRASE_FD=3 run unlock acme 15m 3<<<"$pw" 2>&1 </dev/null)"; rc=$?
+    assert_exit "fd unlock exit" "$rc" "0"
+    assert_eq "token after fd unlock" "$(cat "$XDG_RUNTIME_DIR/agent-gate/1p/acme/token")" "ops_tok1"
+    assert_contains "openssl ran" "$(cat "$TMP/openssl.env" 2>/dev/null)" "PATH="
+    assert_not_contains "no passphrase in openssl env" "$(cat "$TMP/openssl.env" 2>/dev/null)" "$pw"
+    run lock acme >/dev/null 2>&1
+    printf 'OPSAv2\nvaults=Old\ntoken=ops_old\n' | P="$pw" openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
+        -pass env:P -out "$HOME/.config/agent-gate/1p/old.enc"
+    out="$(GATE_PASSPHRASE_FD=3 run unlock old 15m 3<<<"$pw" 2>&1 </dev/null)"; rc=$?
+    assert_exit "old blob unlock exit" "$rc" "0"
+    assert_eq "old blob token" "$(cat "$XDG_RUNTIME_DIR/agent-gate/1p/old/token" 2>/dev/null)" "ops_old"
+    teardown
+}
+
 test_read_locked; test_read_injects_token; test_blocked_verb; test_item_get_allowed
 test_routing_by_vault; test_routing_ambiguous_requires_p; test_write_verbs_allowed
 test_lock_shred_fallback; test_enroll_rejects_invalid_profile_name; test_force_profile_rejects_traversal
 test_unlock_passphrase_from_fd; test_unlock_all_by_default; test_whoami_all_when_multiple
 test_internal_token_unlocked; test_internal_token_locked
+test_openssl_passphrase_not_in_env
 test_profiles_lists_enrolled
 test_vaults_unlocked; test_vaults_locked
 test_opgate_read_routes; test_opgate_1p_off_uses_old_gate; test_opgate_args_unchanged; test_opgate_profile_becomes_account; test_opgate_ignores_path_and_bad_override

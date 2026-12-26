@@ -713,7 +713,24 @@ test_install_seeds_and_never_overwrites() {
 
 test_defaults; test_config_file_overrides; test_config_file_unbound_var_is_safe; test_double_source_is_safe
 test_deprecated_env; test_timeout_parse_and_precedence; test_registry
-test_secret_unlock_from_ref; test_secret_per_gate_op_bin; test_secret_bare_number_is_hours; test_secret_ref_fails_then_blob; test_secret_ref_hang_times_out_to_blob; test_secret_wrong_passphrase; test_secret_no_ref_no_blob
+# The blob gates hand openssl the passphrase on a descriptor, never in its
+# environment, which any process of the same user can read in /proc.
+test_secret_openssl_passphrase_not_in_env() {
+    _secret_setup
+    stub op 'exit 1'
+    local real; real="$(PATH="${PATH#"$TMP/bin:"}" command -v openssl)"
+    printf '#!/usr/bin/env bash\ntr "\\0" "\\n" </proc/$$/environ >>"%s/openssl.env"\nexec "%s" "$@"\n' "$TMP" "$real" > "$TMP/bin/openssl"
+    chmod +x "$TMP/bin/openssl"
+    printf 'blobsecret\n' | GATE_1P_PASSPHRASE=pw _run_secret 'secret_enroll tok' >/dev/null 2>&1
+    out="$(GATE_1P_PASSPHRASE=pw _run_secret 'secret_unlock tok 10m' 2>&1)"; rc=$?
+    assert_exit "blob unlock rc" "$rc" "0"
+    assert_eq "token from blob" "$(cat "$XDG_RUNTIME_DIR/agent-gate/tok/token" 2>/dev/null)" "blobsecret"
+    assert_contains "openssl ran" "$(cat "$TMP/openssl.env" 2>/dev/null)" "PATH="
+    assert_not_contains "no GATE_PASS in openssl env" "$(cat "$TMP/openssl.env" 2>/dev/null)" "GATE_PASS="
+    teardown
+}
+
+test_secret_unlock_from_ref; test_secret_per_gate_op_bin; test_secret_bare_number_is_hours; test_secret_ref_fails_then_blob; test_secret_ref_hang_times_out_to_blob; test_secret_wrong_passphrase; test_secret_no_ref_no_blob; test_secret_openssl_passphrase_not_in_env
 test_secret_write_fails_closed; test_secret_partial_write_scrubs_token; test_secret_custom_rt_and_lock; test_secret_expired_is_locked
 test_agent_unlock_starts_agent_when_absent; test_agent_unlock_missing_key; test_agent_status_and_lock
 test_gate_ssh_locked_and_unlocked; test_gate_ssh_missing_key_or_sock

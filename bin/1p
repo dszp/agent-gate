@@ -118,18 +118,19 @@ cmd_enroll() {
     pass="$(get_pass)"
     [[ -n "$pass" ]] || die "empty passphrase — aborting"
     printf '%s\n%s\n%s\n' "$VERSION_TAG" "vaults=$vaults" "token=$token" \
-        | GATE_1P_PASSPHRASE="$pass" openssl enc "${OSSL[@]}" -salt \
-              -pass env:GATE_1P_PASSPHRASE -out "$enc"
+        | openssl enc "${OSSL[@]}" -salt -pass fd:3 -out "$enc" 3< <(printf '%s' "$pass")
     unset token pass
     chmod 600 "$enc"
     echo "Enrolled -> $enc (encrypted, mode 600)."
     echo "Validate:  1p unlock $p 15m   &&   1p -p $p whoami"
 }
 
+# openssl reads the passphrase from a pipe on fd 3, never from its environment
+# or argv: /proc/<pid>/environ is readable by every process of the same user.
+# printf is a builtin, so the value is never in a child's environ either.
 decrypt_profile() { # <profile> <pass> -> plaintext blob on stdout (rc≠0 on failure)
     local p="$1" pass="$2"
-    GATE_1P_PASSPHRASE="$pass" openssl enc -d "${OSSL[@]}" \
-        -pass env:GATE_1P_PASSPHRASE -in "$ONEP_DIR/$p.enc" 2>/dev/null
+    openssl enc -d "${OSSL[@]}" -pass fd:3 -in "$ONEP_DIR/$p.enc" 3< <(printf '%s' "$pass") 2>/dev/null
 }
 
 unlock_one() { # <profile> <pass> <secs> <label>  -> rc≠0 on failure
