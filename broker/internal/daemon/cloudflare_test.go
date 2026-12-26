@@ -1921,3 +1921,32 @@ func TestLockAllDeletesCFTokensBeforeAnswering(t *testing.T) {
 		t.Fatalf("%d tokens still live when lock all answered", n)
 	}
 }
+
+// A Cloudflare token leaves only with its cf-serve record written, as a
+// secret or a signature does. The minted token stays recorded, so the next
+// request after the log recovers is served it without a new mint.
+func TestCFServeNeedsAuditRecord(t *testing.T) {
+	f, fake := cfApprovedFixture(t)
+	f.arm()
+	real := f.b.writeAudit
+	f.b.mu.Lock()
+	f.b.writeAudit = func(e audit.Event) error {
+		if e.Type == "cf-serve" {
+			return errors.New("example: disk full")
+		}
+		return real(e)
+	}
+	f.b.mu.Unlock()
+	r := cfToken(f)
+	if r.OK || len(r.Values) != 0 {
+		t.Fatalf("token served without its audit record: ok=%v values=%d", r.OK, len(r.Values))
+	}
+	wantWord(t, r, "internal")
+	f.b.mu.Lock()
+	f.b.writeAudit = real
+	f.b.mu.Unlock()
+	wantOK(t, cfToken(f))
+	if n := len(fake.Live()); n != 1 {
+		t.Fatalf("%d live tokens after the retry, want the first one reused", n)
+	}
+}

@@ -220,9 +220,14 @@ func (b *broker) cfServe(ctx context.Context, caller audit.Caller, entry config.
 		}
 		return failure("locked", "the daily arm ended")
 	}
-	b.log(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,
+	// The token leaves only with its audit record written, like a secret or
+	// a signature. Its record stays, so a later request reuses it.
+	if err := b.writeAudit(audit.Event{Type: "cf-serve", Result: "ok", Caller: &caller, Project: a.Project,
 		CF: &audit.CF{TokenID: s.RecordID, Minter: a.Minter, Scope: cfmint.ScopeSummary(a, b.store.CF().Minters[a.Minter]),
-			Mode: "daily", Expires: s.Expires}})
+			Mode: "daily", Expires: s.Expires}}); err != nil {
+		log.Printf("opgate audit: %v", err)
+		return internal()
+	}
 	return rpc.Resp{OK: true, Values: map[string]string{"CLOUDFLARE_API_TOKEN": s.Token, "CLOUDFLARE_ACCOUNT_ID": s.AccountID}}
 }
 
