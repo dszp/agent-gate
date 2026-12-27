@@ -468,12 +468,20 @@ func TestStuckStatReleasesSlotAndClosesLater(t *testing.T) {
 		t.Fatalf("resp = %+v", r)
 	}
 	got := <-seen
-	// Slot is free although the stat is still stuck.
-	c2 := dial(t, sock)
-	peer.SendNoFD(c2)
-	c2.Write([]byte(`{"Op":"whoami"}` + "\n"))
-	if r := readResp(t, c2); !r.OK {
-		t.Fatalf("slot not released: %+v", r)
+	// Slot is free although the stat is still stuck. The reply is written
+	// before the slot is released, so allow the release a moment.
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		c2 := dial(t, sock)
+		peer.SendNoFD(c2)
+		c2.Write([]byte(`{"Op":"whoami"}` + "\n"))
+		r := readResp(t, c2)
+		if r.OK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot not released: %+v", r)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	// The abandoned fd stays open until the stat returns, then is closed.
 	if _, err := got.Stat(); err != nil {
@@ -559,8 +567,8 @@ func TestCFExitCodes(t *testing.T) {
 }
 
 // A UID that holds every per-UID slot can still send a lock: agents run as
-// the owner's UID and must not be able to shut the owner out of locking.
-// Only lockReserve such connections are read at a time.
+// the owner's UID and must not be able to shut the owner out of locking,
+// with other requests or with silent connections in the reserve.
 func TestLockPastPerUIDCap(t *testing.T) {
 	h := newCtxHandler()
 	sock := startLim(t, h, Limits{MaxConns: 32, MaxPerUID: 1})
@@ -569,6 +577,11 @@ func TestLockPastPerUIDCap(t *testing.T) {
 	<-h.started
 	defer close(h.release)
 
+	// Silent connections fill the reserve; a lock still gets through.
+	for range lockReserve {
+		peer.SendNoFD(dial(t, sock))
+	}
+	time.Sleep(20 * time.Millisecond)
 	c := dial(t, sock)
 	peer.SendNoFD(c)
 	c.Write([]byte(`{"Op":"lock"}` + "\n"))
@@ -578,23 +591,11 @@ func TestLockPastPerUIDCap(t *testing.T) {
 		t.Fatal("lock past the per-UID cap never reached the handler")
 	}
 
-	// The lock above still holds one reserve slot while its handler runs.
-	var held []*net.UnixConn
-	for range lockReserve - 1 {
-		h := dial(t, sock)
-		peer.SendNoFD(h)
-		held = append(held, h)
-	}
-	time.Sleep(50 * time.Millisecond)
-	extra := dial(t, sock)
-	peer.SendNoFD(extra)
-	if r := readResp(t, extra); r.Detail != "too many connections" {
-		t.Fatalf("connection past the lock reserve = %+v", r)
-	}
-	for _, h := range held {
-		h.Write([]byte(`{"Op":"whoami"}` + "\n"))
-		if r := readResp(t, h); r.Detail != "too many connections" {
-			t.Fatalf("non-lock request past the cap = %+v", r)
-		}
+	// Anything but a lock is refused once its request arrives.
+	other := dial(t, sock)
+	peer.SendNoFD(other)
+	other.Write([]byte(`{"Op":"whoami"}` + "\n"))
+	if r := readResp(t, other); r.Detail != "too many connections" {
+		t.Fatalf("non-lock request past the cap = %+v", r)
 	}
 }
