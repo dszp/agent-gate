@@ -118,6 +118,8 @@ type broker struct {
 	routeGen uint64
 	// refusals rate-limits refused-request events per caller UID.
 	refusals map[int]*refusalWindow
+	// refIDUse counts ref-id lookups per caller in the current minute.
+	refIDUse map[refIDCaller]*refIDWindow
 	// discoveryPending explains routing a token enrolment could not finish.
 	discoveryPending string
 	// cf manages Cloudflare minting tokens. cfAPI is the client it calls,

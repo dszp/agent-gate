@@ -205,6 +205,15 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			break
 		}
 		p, res = b.loadManifest(ctx, mf, req.ProjectLabel, caller)
+	case "ref-id":
+		// The project only widens what ref-id may look up in a sensitive
+		// vault, so a manifest that does not load leaves the caller outside
+		// any project instead of failing the conversion.
+		if res.Word == "" {
+			if lp, lres := b.loadManifest(ctx, mf, req.ProjectLabel, caller); lres.Word == "" {
+				p = lp
+			}
+		}
 	}
 	project := ""
 	if p != nil {
@@ -333,7 +342,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	case "cf-request":
 		return b.cfRequestOp(caller, entry, req, p), nil
 	case "ref-id":
-		return b.refIDOp(ctx, caller, req), nil
+		return b.refIDOp(ctx, caller, req, p), nil
 	default:
 		return b.openOp(ctx, caller, req), nil
 	}

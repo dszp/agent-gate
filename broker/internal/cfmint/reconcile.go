@@ -360,9 +360,13 @@ func (m *Manager) extend(ctx context.Context, arm ArmState, now time.Time) {
 }
 
 // extendOne updates one token's expires_on and reads it back, since
-// Cloudflare's docs don't promise the update takes. The update sends the
-// token's own name, policies and condition, so it can never widen it. When
-// the expiry did not move, or Cloudflare refused the update, the minter is
+// Cloudflare's docs don't promise the update takes. An update replaces the
+// whole token, so it sends what opgate holds, never what Cloudflare
+// returned: the policies of the approval the token was minted from and the
+// IP filter recorded at mint. A response opgate failed to read in full (a
+// condition keyed another way, say) can then never drop the filter or carry
+// a stray grant. When the expiry did not move, the read-back filter differs
+// from the recorded one, or Cloudflare refused the update, the minter is
 // marked "replace" and the token is replaced. A 5xx or an unreachable
 // Cloudflare leaves the token as it is for the next pass.
 func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) {
@@ -383,6 +387,18 @@ func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) 
 		m.extendFailed(event, err, am.Token)
 		return
 	}
+	st := m.d.Store.CF()
+	i := slices.IndexFunc(st.Scopes, func(a store.CFScopeApproval) bool { return a.Project == t.Project })
+	if i < 0 || st.Scopes[i].Minter != t.Minter {
+		m.deleteAll(ctx, t.Minter, []store.CFToken{t}, "its approval was revoked")
+		return
+	}
+	var policies []cfapi.Policy
+	if err := json.Unmarshal(st.Scopes[i].Policies, &policies); err != nil || len(policies) == 0 {
+		m.extendFailed(event, errors.New("the approved scope's policies could not be read"), am.Token)
+		return
+	}
+	filter := recordedFilter(t)
 	// Record the expiry Cloudflare may hold before asking for it: if the
 	// update lands but its read-back or record write does not, the record
 	// still knows the token may live until then (LastExpiry).
@@ -397,14 +413,14 @@ func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) 
 			return
 		}
 	}
-	err = m.d.API.Update(ctx, am, t.ID, cfapi.TokenSpec{Name: cur.Name, Policies: cur.Policies, IPIn: cur.IPIn, ExpiresOn: arm.Until})
+	err = m.d.API.Update(ctx, am, t.ID, cfapi.TokenSpec{Name: cur.Name, Policies: policies, IPIn: filter, ExpiresOn: arm.Until})
 	if err == nil {
 		cur, err = m.d.API.Get(ctx, am, t.ID)
 		if err != nil {
 			m.extendFailed(event, err, am.Token)
 			return
 		}
-		if cur.ExpiresOn.Unix() == arm.Until.Unix() {
+		if cur.ExpiresOn.Unix() == arm.Until.Unix() && sameFilter(cur.IPIn, filter) {
 			if m.d.Store.UpdateCF(func(s *store.CFState) error {
 				if i := slices.IndexFunc(s.Tokens, func(x store.CFToken) bool { return x.ID == t.ID }); i >= 0 {
 					s.Tokens[i].Expires = arm.Until

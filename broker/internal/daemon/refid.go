@@ -16,15 +16,31 @@ import (
 // refIDMax bounds one ref-id request; each ref costs one op item get.
 const refIDMax = 64
 
+// refIDPerMinute bounds the lookups one caller can make in a minute, so a
+// caller cannot spend the service account's request quota on guesses.
+const refIDPerMinute = 256
+
+type refIDCaller struct {
+	uid    int
+	remote string
+}
+
+type refIDWindow struct {
+	start time.Time
+	count int
+}
+
 // refIDOp converts references by name into the same references by ID, one
 // output line per argument, in order.
 //
-// It needs no grant and covers every vault set, sensitive included: it
-// returns only IDs, never a value, and its purpose is to keep vault and item
-// names out of project files. It does need a readable service account token,
-// so it fails with locked while the seal is locked. A failure names the
-// argument it stopped at; nothing is printed for the refs after it.
-func (b *broker) refIDOp(ctx context.Context, caller audit.Caller, req rpc.Req) rpc.Resp {
+// It returns only IDs, never a value, but a successful lookup confirms that a
+// named vault, item and field exist, so it needs what a name lookup needs
+// elsewhere: Daily Arm or the caller's open access. It never resolves a vault
+// or item name in a sensitive vault; there only a field name is looked up,
+// and only under the same rule that serving it would follow (mayResolveName).
+// A failure names the argument it stopped at; nothing is printed for the refs
+// after it.
+func (b *broker) refIDOp(ctx context.Context, caller audit.Caller, req rpc.Req, project *manifest.Project) rpc.Resp {
 	if len(req.Args) == 0 || len(req.Args) > refIDMax {
 		return failure("unsupported", "ref-id takes 1 to 64 references")
 	}
@@ -36,9 +52,21 @@ func (b *broker) refIDOp(ctx context.Context, caller audit.Caller, req rpc.Req) 
 		}
 		refs[i] = ref
 	}
+	b.mu.Lock()
+	// Checked before any vault name is looked up, so a locked caller cannot
+	// tell a vault that exists from one that does not.
+	if !b.grants.Armed() && !b.grants.OpenFor(caller.Remote, "shared") && !b.grants.OpenFor(caller.Remote, "project") {
+		b.mu.Unlock()
+		return failure("locked", "ref-id needs Daily Arm or open access")
+	}
+	if !b.takeRefIDBudget(caller, len(refs)) {
+		b.mu.Unlock()
+		return failure("unavailable", "too many ref-id lookups; try again in a minute")
+	}
+	b.mu.Unlock()
 	var out strings.Builder
 	for i, ref := range refs {
-		line, resp := b.refID(ctx, caller, req, ref)
+		line, resp := b.refID(ctx, caller, req, ref, project)
 		if !resp.OK {
 			if len(refs) > 1 {
 				resp.Detail = "reference " + strconv.Itoa(i+1) + ": " + resp.Detail
@@ -50,7 +78,35 @@ func (b *broker) refIDOp(ctx context.Context, caller audit.Caller, req rpc.Req) 
 	return rpc.Resp{OK: true, Out: []byte(out.String())}
 }
 
-func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, ref manifest.Ref) (string, rpc.Resp) {
+// takeRefIDBudget spends n lookups from the caller's budget for this minute.
+// It needs b.mu.
+func (b *broker) takeRefIDBudget(caller audit.Caller, n int) bool {
+	if b.refIDUse == nil {
+		b.refIDUse = map[refIDCaller]*refIDWindow{}
+	}
+	now := time.Now()
+	k := refIDCaller{caller.UID, caller.Remote}
+	w := b.refIDUse[k]
+	if w == nil || now.Sub(w.start) >= time.Minute {
+		if len(b.refIDUse) >= 1024 {
+			for old, ow := range b.refIDUse {
+				if now.Sub(ow.start) >= time.Minute {
+					delete(b.refIDUse, old)
+				}
+			}
+		}
+		w = &refIDWindow{start: now}
+		b.refIDUse[k] = w
+	}
+	if w.count+n > refIDPerMinute {
+		return false
+	}
+	w.count += n
+	return true
+}
+
+func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, ref manifest.Ref, project *manifest.Project) (string, rpc.Resp) {
+	idPath := ref.HasIDPath()
 	b.mu.Lock()
 	v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
 	vaultID := ref.Vault
@@ -71,6 +127,22 @@ func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, re
 		b.mu.Unlock()
 		return "", failure("not_found", "vault not found")
 	}
+	ref.Vault = vaultID
+	sensitive := key.Set == "sensitive" || b.names.SensitiveVaults[vaultID]
+	switch {
+	case sensitive && !idPath:
+		b.mu.Unlock()
+		return "", failure("name_ref", "a sensitive vault takes IDs for the vault and item; only the field may be a name")
+	case sensitive && !b.mayResolveName(caller.Remote, key, vaultID, ref.Item, project, project != nil):
+		b.mu.Unlock()
+		return "", failure("locked", "the item must be configured for this project and unlocked")
+	case !sensitive && b.sensitiveUnknown(key.Account):
+		b.mu.Unlock()
+		return "", failure("locked", "sensitive vault inventory unavailable")
+	case !sensitive && !b.grants.Armed() && !b.grants.OpenFor(caller.Remote, key.Set):
+		b.mu.Unlock()
+		return "", failure("locked", "ref-id needs Daily Arm or open access to this vault's set")
+	}
 	cfg := b.cfg
 	token, err := b.seal.Get(tokenName(cfg, key))
 	b.mu.Unlock()
@@ -80,9 +152,8 @@ func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, re
 	defer clear(token)
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	ref.Vault = vaultID
 	id, err := b.runner(cfg).ToIDRef(lctx, token, ref.String())
-	event := audit.Event{Type: "ref-id", Result: "ok", Ref: vaultID + "/" + ref.Item, Account: key.Account, Caller: &caller}
+	event := audit.Event{Type: "ref-id", Result: "ok", Ref: ref.String(), Account: key.Account, Caller: &caller}
 	if err != nil {
 		event.Result, event.Word = "failed", opFailureWord(err)
 	}

@@ -28,7 +28,7 @@ If `OPGATE_REMOTE` is set in your environment, you are on a remote machine, such
 | `opgate inject [-i template] [-o file]` | Replaces each `{{ op://... }}` in the template, read from stdin without `-i`. `-o` writes a new mode-0600 file. |
 | `opgate run [--env-file f]... -- <cmd> [args]` | Runs the command with each `NAME=op://...` line set to its secret value. Other `NAME=value` lines are set as written. |
 | `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
-| `opgate ref-id <ref>...` | Prints the ID form of each ref, one per line. Needs no unlock; covers sensitive vaults. |
+| `opgate ref-id <ref>...` | Prints the ID form of each ref, one per line. Needs Daily Arm or open access. In a sensitive vault, only the field may be a name. |
 | `opgate ref-id --rewrite <file>` | Replaces every name ref in the file with its ID form, keeping the file mode. |
 | `opgate ref-id --keep-field ...` | Same, but keeps the field name you wrote: `op://<vaultid>/<itemid>/<field name>`. Ask the user first (see below). |
 | `opgate whoami` | Shows the service account. |
@@ -121,7 +121,7 @@ Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowerc
 
 The field may be a name, such as `op://<vaultid>/<itemid>/Client ID`, as long as the vault and item (and any section) are IDs. A field name only picks a field within the one item the IDs fix, and opgate resolves it to the field ID before anything is approved, so the approval binds to that ID. Resolving a field name inside a project needs Daily Arm, or for a sensitive item the item's own unlock.
 
-To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name/field'`. To convert every name ref in a file (a `.env`, a compose file, a template), run `opgate ref-id --rewrite <file>`; it fails without changing the file if any ref can't be resolved or parsed. `ref-id` returns only IDs, so it needs no unlock and works for sensitive vaults; it fails with `locked` only when nothing at all is unlocked (no Daily Arm, open access or item), because the service account tokens are sealed then. Refs are at most 256 bytes.
+To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name/field'`. To convert every name ref in a file (a `.env`, a compose file, a template), run `opgate ref-id --rewrite <file>`; it fails without changing the file if any ref can't be resolved or parsed. `ref-id` returns only IDs, but it needs Daily Arm or open access, and fails with `locked` otherwise. In a sensitive vault it never resolves a vault or item name and answers `name_ref`: ask the owner for the item's ID ref. There a field name in an ID ref resolves only from a project the item lists, while the item is unlocked. Each caller can convert up to 256 refs a minute; past that it answers `unavailable` until the minute ends. Refs are at most 256 bytes.
 
 A field created from an item JSON template keeps the ID the template chose, such as `client-id`, and `ref-id` prints that ID.
 
@@ -316,7 +316,7 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 | `expired` | 75 | The unlock or one-time approval ended while you were using it. | Tell the owner. Ask again only after they renew it. |
 | `denied` | 78 | The owner denied the request. The owner can deny from the page without a passkey. | Stop. Ask the owner in chat before you request it again. |
 | `no_reason` | 65 | No reason, or one longer than the limit. | Set `OPGATE_REASON` to one short line and run the command once more. |
-| `name_ref` | 68 | A project or sensitive ref named its vault, item or section. | Rewrite the ref with `opgate ref-id`, then run the command once more. |
+| `name_ref` | 68 | A project or sensitive ref named its vault, item or section. | Rewrite the ref with `opgate ref-id`, then run the command once more. For a sensitive vault, ask the owner for the ID ref. |
 | `no_manifest` | 66 | The command needs a project and none was found above the working directory. | Run it from inside the project, or ask the owner to add `.agents/vault.json`. |
 | `not_found` | 67 | The vault, item or command does not exist, or is outside what you can reach. | Check the ref. Don't guess other refs. |
 | `bad_request` | 67 | A ref over 256 bytes, a project label over 64 characters, or invalid characters in a ref. | Fix the input. |

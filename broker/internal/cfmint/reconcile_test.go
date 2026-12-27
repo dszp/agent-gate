@@ -767,3 +767,43 @@ func TestDropWaitsForUnrecordedExtension(t *testing.T) {
 		t.Fatal("a delete was sent")
 	}
 }
+
+// An extension sends the filter recorded at mint, not the one Cloudflare
+// returned: a response that came back without its condition must not drop
+// the token's IP filter. The read-back then cannot confirm the filter, so the
+// token is replaced rather than counted as extended.
+func TestRearmExtendKeepsRecordedFilter(t *testing.T) {
+	for name, hide := range map[string]bool{"visible": false, "hidden": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, allGroups...)
+			cidrs := []string{"192.0.2.0/24"}
+			r.useMintedIP(cidrs, false)
+			r.clock(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC))
+			r.setArm(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), 7, 3)
+			s := r.mint("/home/x/proj")
+			r.fake.SetHideCondition(hide)
+			r.setArm(time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC), 7, 3)
+			r.m.Reconcile(context.Background())
+			for _, tok := range r.fake.Live() {
+				if len(tok.IPIn) != 1 || tok.IPIn[0] != cidrs[0] {
+					t.Fatalf("token %s has filter %v, want %v", tok.ID, tok.IPIn, cidrs)
+				}
+			}
+			want, posts := "in-place", 1
+			if hide {
+				want, posts = "replace", 2
+			}
+			if st := r.status().ExpiryUpdate; st != want {
+				t.Fatalf("ExpiryUpdate = %q, want %q", st, want)
+			}
+			if r.posts() != posts {
+				t.Fatalf("%d POSTs, want %d", r.posts(), posts)
+			}
+			if !hide {
+				if live := r.fake.Live(); len(live) != 1 || live[0].ID != s.RecordID {
+					t.Fatalf("live = %+v", live)
+				}
+			}
+		})
+	}
+}

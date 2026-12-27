@@ -92,14 +92,7 @@ func (m *Manager) filterMoved(ctx context.Context, mc config.CFMinter, origin st
 	if err != nil {
 		return false, false, err
 	}
-	have := t.Filter
-	if len(have) == 0 && t.IP != "" {
-		// Recorded before Filter existed: its filter was this address alone.
-		if a, perr := netip.ParseAddr(t.IP); perr == nil {
-			have = []string{netip.PrefixFrom(a, a.BitLen()).String()}
-		}
-	}
-	if slices.Equal(have, want) {
+	if slices.Equal(recordedFilter(t), want) {
 		return false, false, nil
 	}
 	return true, !(t.IP != "" && egressFilter(mc, origin)), nil
@@ -173,4 +166,36 @@ func (m *Manager) StaleIP(recordID string) bool {
 		}
 	}
 	return false
+}
+
+// recordedFilter is the client IP filter t was minted with.
+func recordedFilter(t store.CFToken) []string {
+	if len(t.Filter) == 0 && t.IP != "" {
+		// Recorded before Filter existed: its filter was this address alone.
+		if a, err := netip.ParseAddr(t.IP); err == nil {
+			return []string{netip.PrefixFrom(a, a.BitLen()).String()}
+		}
+	}
+	return t.Filter
+}
+
+// sameFilter reports whether two IP filters admit the same addresses as
+// written: each entry is compared as a prefix, a bare address as its
+// single-address prefix, so a filter Cloudflare echoes back in another
+// spelling still matches. An entry that parses as neither compares as text.
+func sameFilter(a, b []string) bool {
+	norm := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		for _, s := range in {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				s = p.Masked().String()
+			} else if a, err := netip.ParseAddr(s); err == nil {
+				s = netip.PrefixFrom(a, a.BitLen()).String()
+			}
+			out = append(out, s)
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	return slices.Equal(norm(a), norm(b))
 }

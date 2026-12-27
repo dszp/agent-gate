@@ -62,6 +62,7 @@ type Server struct {
 	clientIP   string
 	now        func() time.Time
 	expiryTake bool
+	hideCond   bool
 	seq        int
 	onCreate   func()
 }
@@ -218,6 +219,15 @@ func (s *Server) SetExpiryUpdate(applies bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expiryTake = applies
+}
+
+// SetHideCondition(true) leaves condition out of every token it returns, the
+// way a response opgate cannot read in full would look to it. The token
+// keeps its condition.
+func (s *Server) SetHideCondition(hide bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hideCond = hide
 }
 
 func parsePrefixes(in []string) ([]netip.Prefix, error) {
@@ -635,7 +645,7 @@ func (s *Server) wire(r *record) map[string]any {
 	if !t.ExpiresOn.IsZero() {
 		out["expires_on"] = t.ExpiresOn.UTC().Format(time.RFC3339)
 	}
-	if len(r.cond) > 0 {
+	if len(r.cond) > 0 && !s.hideCond {
 		out["condition"] = r.cond
 	}
 	return out
