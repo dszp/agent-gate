@@ -245,6 +245,15 @@ test_secret_expired_is_locked() {
     teardown
 }
 
+test_secret_expiry_not_evaluated() { # the expiry file is data, never arithmetic
+    _secret_setup
+    rt="$XDG_RUNTIME_DIR/agent-gate/tok"; mkdir -p "$rt"; echo x > "$rt/token"
+    printf 'a[$(touch %s/pwned)]' "$TMP" > "$rt/expiry"
+    _run_secret 'secret_remaining tok' >/dev/null 2>&1; assert_exit "crafted expiry rc" "$?" "1"
+    [[ -e "$TMP/pwned" ]] && { FAIL=$((FAIL+1)); echo "FAIL expiry file was evaluated"; } || PASS=$((PASS+1))
+    teardown
+}
+
 _agent_setup() { setup; export GATE_BUILTIN_DIR="$REPO/gates.d"; }
 
 test_agent_unlock_starts_agent_when_absent() {
@@ -731,7 +740,7 @@ test_secret_openssl_passphrase_not_in_env() {
 }
 
 test_secret_unlock_from_ref; test_secret_per_gate_op_bin; test_secret_bare_number_is_hours; test_secret_ref_fails_then_blob; test_secret_ref_hang_times_out_to_blob; test_secret_wrong_passphrase; test_secret_no_ref_no_blob; test_secret_openssl_passphrase_not_in_env
-test_secret_write_fails_closed; test_secret_partial_write_scrubs_token; test_secret_custom_rt_and_lock; test_secret_expired_is_locked
+test_secret_write_fails_closed; test_secret_partial_write_scrubs_token; test_secret_custom_rt_and_lock; test_secret_expired_is_locked; test_secret_expiry_not_evaluated
 test_agent_unlock_starts_agent_when_absent; test_agent_unlock_missing_key; test_agent_status_and_lock
 test_gate_ssh_locked_and_unlocked; test_gate_ssh_missing_key_or_sock
 test_dispatcher_status_rows; test_dispatcher_bare_never_unlocks; test_dispatcher_unlock_all_order; test_dispatcher_all_prompts_back_to_back; test_dispatcher_unlock_all_subset; test_dispatcher_unlock_all_unknown_name; test_dispatcher_lock_all_and_enroll

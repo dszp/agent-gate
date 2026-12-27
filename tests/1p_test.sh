@@ -203,6 +203,25 @@ test_lock_all() {
     teardown
 }
 
+test_lock_rejects_invalid_profile() {
+    setup
+    out="$(run lock '../x' 2>&1)"; rc=$?
+    assert_exit "lock traversal exit" "$rc" "2"
+    assert_contains "lock traversal text" "$out" "invalid profile"
+    teardown
+}
+
+test_expiry_not_evaluated() { # a crafted expiry file is read as data, never as arithmetic
+    setup
+    _enroll "Agent-Test" "ops_tok1" pw acme
+    GATE_1P_PASSPHRASE=pw run unlock acme 15m >/dev/null 2>&1
+    printf 'a[$(touch %s/pwned)]' "$TMP" > "$XDG_RUNTIME_DIR/agent-gate/1p/acme/expiry"
+    out="$(run status 2>&1)"
+    assert_contains "crafted expiry is locked" "$out" "LOCKED   — acme"
+    [[ -e "$TMP/pwned" ]] && { FAIL=$((FAIL+1)); echo "FAIL expiry file was evaluated"; } || PASS=$((PASS+1))
+    teardown
+}
+
 test_read_locked() {
     setup
     _enroll "Agent-Test" "ops_tok1" pw acme
@@ -649,6 +668,7 @@ test_openssl_passphrase_not_in_env() {
 test_read_locked; test_read_injects_token; test_blocked_verb; test_item_get_allowed
 test_routing_by_vault; test_routing_ambiguous_requires_p; test_write_verbs_allowed
 test_lock_shred_fallback; test_enroll_rejects_invalid_profile_name; test_force_profile_rejects_traversal
+test_lock_rejects_invalid_profile; test_expiry_not_evaluated
 test_unlock_passphrase_from_fd; test_unlock_all_by_default; test_whoami_all_when_multiple
 test_internal_token_unlocked; test_internal_token_locked
 test_openssl_passphrase_not_in_env
