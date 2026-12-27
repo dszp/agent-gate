@@ -61,7 +61,7 @@ profile_unlocked() { # <profile> -> 0 if token present and not expired
     local p="$1" rt now exp
     rt="$RT_BASE/$p"
     [[ -s "$rt/token" && -f "$rt/expiry" ]] || return 1
-    now=$(date +%s); exp=$(cat "$rt/expiry" 2>/dev/null || echo 0)
+    now=$(date +%s); exp=$(gate_read_epoch "$rt/expiry")
     [[ "$now" -lt "$exp" ]]
 }
 
@@ -73,7 +73,7 @@ cmd_status() {
     for p in "${profiles[@]}"; do
         vaults="?"; [[ -f "$RT_BASE/$p/meta" ]] && vaults="$(sed -n 's/^vaults=//p' "$RT_BASE/$p/meta")"
         if profile_unlocked "$p"; then
-            exp=$(cat "$RT_BASE/$p/expiry"); rem=$(( exp - now )); any=0
+            exp=$(gate_read_epoch "$RT_BASE/$p/expiry"); rem=$(( exp - now )); any=0
             printf 'UNLOCKED — %s (%s), ~%s left.  Lock: 1p lock %s\n' "$p" "$vaults" "$(gate_fmt_remaining "$rem")" "$p"
         else
             printf 'LOCKED   — %s (%s).  Unlock: 1p unlock %s\n' "$p" "$vaults" "$p"
@@ -167,7 +167,12 @@ unlock_one() { # <profile> <pass> <secs> <label>  -> rc≠0 on failure
 
 cmd_lock() {
     local -a targets
-    if [[ -n "${1:-}" ]]; then targets=("$1"); else mapfile -t targets < <(list_profiles); fi
+    if [[ -n "${1:-}" ]]; then
+        valid_profile "$1" || die "invalid profile name: $1"
+        targets=("$1")
+    else
+        mapfile -t targets < <(list_profiles)
+    fi
     local p rt
     for p in "${targets[@]}"; do
         rt="$RT_BASE/$p"

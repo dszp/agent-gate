@@ -466,7 +466,7 @@ function cfModeRow(p) {
     el('div', { class: 'chips', role: 'group', 'aria-label': 'Stored token lifetime' },
       ...(p.cf.days || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.days === days),
         onclick: pick('cfDays', c.days) }, c.label))),
-    el('p', { class: 'hint' }, 'opgate writes the token to an item in this vault; locking does not delete it.'));
+    el('p', { class: 'hint' }, 'opgate writes the token to an item in this vault and renews it while the daily arm is on. Locking does not delete it; revoke the approval to end it.'));
   return row;
 }
 
@@ -593,7 +593,7 @@ function renderCloudflare() {
         el('div', { class: 'title' }, `${where} · ${sc.minterLabel || sc.minter} · ${CF_MODES[sc.mode] || sc.mode}`),
         // sc.project is the key the server revokes by; it is never shown.
         el('button', { type: 'button', class: 'danger', onclick: () => runAction({ cfRevoke: [sc.project] }, 'Revoked.') }, 'Revoke')),
-      sc.mode === 'stored' && el('div', { class: 'meta' }, [sc.vault && `Vault ${sc.vault}`, sc.lifetime, sc.expires && `ends ${day(sc.expires)}`].filter(Boolean).join(' · ')),
+      sc.mode === 'stored' && el('div', { class: 'meta' }, [sc.vault && `Vault ${sc.vault}`, sc.lifetime, sc.expires && `current token ends ${day(sc.expires)}`].filter(Boolean).join(' · ')),
       sc.item && el('div', {}, 'Ref ', field('code', 'ref', sc.item)),
       sc.item && el('p', { class: 'hint' }, "List this ref in the project's secrets to use the token."),
       // A first mint that stopped (a restart) is retried by the next armed pass.

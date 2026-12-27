@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,21 @@ const (
 	defaultWaitMax   = 10 * time.Minute
 	defaultMaxConns  = 64
 	defaultMaxPerUID = 16
+	// lockReserve is how many connections past MaxPerUID one UID may have
+	// open while their request is read, to send a lock. Agents run as the
+	// owner's UID, so without it an agent holding every slot in waits would
+	// also refuse the owner's opgate lock.
+	lockReserve = 4
+	// lockReadTimeout bounds the read of a connection past MaxPerUID. The
+	// client sends its request at once, so a connection still silent after
+	// it is not a lock worth keeping a reserve slot for.
+	lockReadTimeout = 250 * time.Millisecond
+	// lockMinRead is how long a reserve connection is safe from eviction, so
+	// a burst of new connections cannot close a lock before it is sent.
+	lockMinRead = 50 * time.Millisecond
+	// lockRunMax bounds the locks one UID can have running past MaxPerUID,
+	// so a UID cannot take the whole MaxConns with them.
+	lockRunMax = 4
 )
 
 // Test hooks. Knobs, not plain vars: an abandoned admission stat outlives its
@@ -117,17 +133,31 @@ func Serve(ctx context.Context, l *net.UnixListener, h Handler, lim Limits) erro
 	return serve(ctx, l.AcceptUnix, l.Close, h, lim)
 }
 
+// reserved is a connection in the lock reserve and when it was admitted.
+type reserved struct {
+	c     *net.UnixConn
+	since time.Time
+}
+
 type server struct {
 	h     Handler
 	lim   Limits
 	sem   chan struct{}
 	mu    sync.Mutex
 	perID map[int]int
+	// reserve holds, per UID, the connections admitted past MaxPerUID whose
+	// request is still being read, oldest first. Such a connection may carry
+	// only a lock. When the reserve is full the oldest is closed, so silent
+	// connections cannot keep a lock out.
+	reserve map[int][]reserved
+	// lockRun counts, per UID, the locks admitted past MaxPerUID that are
+	// running.
+	lockRun map[int]int
 }
 
 func serve(ctx context.Context, accept func() (*net.UnixConn, error), closeL func() error, h Handler, lim Limits) error {
 	lim = lim.withDefaults()
-	s := &server{h: h, lim: lim, sem: make(chan struct{}, lim.MaxConns), perID: map[int]int{}}
+	s := &server{h: h, lim: lim, sem: make(chan struct{}, lim.MaxConns), perID: map[int]int{}, reserve: map[int][]reserved{}, lockRun: map[int]int{}}
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -189,25 +219,66 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	if err != nil {
 		return
 	}
+	// Past MaxPerUID a connection is still read, briefly, but served only
+	// if it asks for a lock.
 	s.mu.Lock()
-	over := s.perID[caller.UID] >= s.lim.MaxPerUID
-	if !over {
+	lockOnly := s.perID[caller.UID] >= s.lim.MaxPerUID
+	var evict *net.UnixConn
+	full := false
+	if lockOnly {
+		r := s.reserve[caller.UID]
+		if len(r) >= lockReserve {
+			// Evict the oldest only once it has had lockMinRead to send.
+			if time.Since(r[0].since) < lockMinRead {
+				full = true
+			} else {
+				evict, r = r[0].c, r[1:]
+			}
+		}
+		if !full {
+			s.reserve[caller.UID] = append(r, reserved{c, time.Now()})
+		}
+	} else {
 		s.perID[caller.UID]++
 	}
 	s.mu.Unlock()
-	if over {
+	if evict != nil {
+		evict.Close()
+	}
+	if full {
 		reply(c, Resp{Word: "unavailable", Detail: "too many connections"})
 		return
 	}
-	defer func() {
+	leaveReserve := func() {
 		s.mu.Lock()
-		if s.perID[caller.UID]--; s.perID[caller.UID] == 0 {
-			delete(s.perID, caller.UID)
+		defer s.mu.Unlock()
+		r := s.reserve[caller.UID]
+		if i := slices.IndexFunc(r, func(x reserved) bool { return x.c == c }); i >= 0 {
+			r = slices.Delete(r, i, i+1)
 		}
-		s.mu.Unlock()
-	}()
+		if len(r) == 0 {
+			delete(s.reserve, caller.UID)
+		} else {
+			s.reserve[caller.UID] = r
+		}
+	}
+	if lockOnly {
+		defer leaveReserve()
+	} else {
+		defer func() {
+			s.mu.Lock()
+			if s.perID[caller.UID]--; s.perID[caller.UID] == 0 {
+				delete(s.perID, caller.UID)
+			}
+			s.mu.Unlock()
+		}()
+	}
 
-	c.SetReadDeadline(time.Now().Add(readTimeout.Get()))
+	if lockOnly {
+		c.SetReadDeadline(time.Now().Add(lockReadTimeout))
+	} else {
+		c.SetReadDeadline(time.Now().Add(readTimeout.Get()))
+	}
 	mf, err := peer.RecvFirst(c)
 	if err != nil {
 		return // protocol violation or silent client: nothing worth answering
@@ -233,6 +304,32 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	if err := json.Unmarshal(line, &req); err != nil {
 		reply(c, Resp{Word: "unsupported", Detail: "request is not valid JSON"})
 		return
+	}
+	if lockOnly {
+		if req.Op != "lock" {
+			reply(c, Resp{Word: "unavailable", Detail: "too many connections"})
+			return
+		}
+		// Read in full: a running lock holds no reserve slot, but counts
+		// toward lockRunMax.
+		leaveReserve()
+		s.mu.Lock()
+		busy := s.lockRun[caller.UID] >= lockRunMax
+		if !busy {
+			s.lockRun[caller.UID]++
+		}
+		s.mu.Unlock()
+		if busy {
+			reply(c, Resp{Word: "unavailable", Detail: "too many connections"})
+			return
+		}
+		defer func() {
+			s.mu.Lock()
+			if s.lockRun[caller.UID]--; s.lockRun[caller.UID] == 0 {
+				delete(s.lockRun, caller.UID)
+			}
+			s.mu.Unlock()
+		}()
 	}
 	if utf8.RuneCountInString(req.ProjectLabel) > ProjectLabelMax {
 		reply(c, Resp{Word: WordBadRequest, Detail: fmt.Sprintf("project label exceeds %d runes", ProjectLabelMax)})

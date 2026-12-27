@@ -767,3 +767,87 @@ func TestDropWaitsForUnrecordedExtension(t *testing.T) {
 		t.Fatal("a delete was sent")
 	}
 }
+
+// An extension sends the filter recorded at mint, not the one Cloudflare
+// returned: a response that came back without its condition must not drop
+// the token's IP filter. The read-back then cannot confirm the filter, so the
+// token is replaced rather than counted as extended.
+func TestRearmExtendKeepsRecordedFilter(t *testing.T) {
+	for name, hide := range map[string]bool{"visible": false, "hidden": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, allGroups...)
+			cidrs := []string{"192.0.2.0/24"}
+			r.useMintedIP(cidrs, false)
+			r.clock(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC))
+			r.setArm(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), 7, 3)
+			s := r.mint("/home/x/proj")
+			r.fake.SetHideCondition(hide)
+			r.setArm(time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC), 7, 3)
+			r.m.Reconcile(context.Background())
+			for _, tok := range r.fake.Live() {
+				if len(tok.IPIn) != 1 || tok.IPIn[0] != cidrs[0] {
+					t.Fatalf("token %s has filter %v, want %v", tok.ID, tok.IPIn, cidrs)
+				}
+			}
+			want, posts := "in-place", 1
+			if hide {
+				want, posts = "replace", 2
+			}
+			if st := r.status().ExpiryUpdate; st != want {
+				t.Fatalf("ExpiryUpdate = %q, want %q", st, want)
+			}
+			if r.posts() != posts {
+				t.Fatalf("%d POSTs, want %d", r.posts(), posts)
+			}
+			if !hide {
+				if live := r.fake.Live(); len(live) != 1 || live[0].ID != s.RecordID {
+					t.Fatalf("live = %+v", live)
+				}
+			}
+		})
+	}
+}
+
+// A token is extended in place only under the approval it was minted from.
+// After a re-approval with another scope, extending would hand the old
+// token the new scope, so it is replaced from the new approval instead; a
+// record from before Digest is replaced the same way.
+func TestRearmAfterReapprovalReplaces(t *testing.T) {
+	for name, change := range map[string]func(*rig){
+		"reapproved": func(r *rig) {
+			r.approval("/home/x/proj", "", `{"minter":"main","account":["Workers Scripts Write","Workers Editor"]}`)
+		},
+		"no digest": func(r *rig) {
+			if err := r.st.UpdateCF(func(s *store.CFState) error {
+				s.Tokens[0].Digest = ""
+				return nil
+			}); err != nil {
+				r.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, allGroups...)
+			r.clock(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC))
+			r.setArm(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), 7, 3)
+			old := r.mint("/home/x/proj")
+			change(r)
+			r.setArm(time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC), 7, 3)
+			r.m.Reconcile(context.Background())
+			if n := r.fake.Calls("PUT", "/accounts/"); n != 0 {
+				t.Fatalf("%d PUTs: the old token was updated in place", n)
+			}
+			if r.posts() != 2 {
+				t.Fatalf("%d POSTs, want 2", r.posts())
+			}
+			for _, rec := range r.records() {
+				if rec.ID == old.RecordID && rec.GraceUntil.IsZero() {
+					t.Fatalf("old record %+v is not in grace", rec)
+				}
+			}
+			if st := r.status().ExpiryUpdate; st == "replace" {
+				t.Fatal("a scope change marked the minter's in-place updates as failing")
+			}
+		})
+	}
+}

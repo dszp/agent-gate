@@ -287,10 +287,17 @@ secret_blob()    { printf '%s' "$(gate_opt "$1" blob "$GATE_CONF/$1.enc")"; }
 secret_magic()   { printf '%s' "$(gate_opt "$1" magic "$(tr '[:lower:]-' '[:upper:]_' <<<"$1")v1:")"; }
 secret_label()   { printf '%s' "$(gate_opt "$1" label "$(tr '[:lower:]' '[:upper:]' <<<"$1")")"; }
 
+gate_read_epoch() { # <file> -> its contents if they are a plain decimal number, else 0
+    # Never compare a file's contents with [[ -lt ]] or $(( )) directly: both
+    # evaluate them as arithmetic, which runs any $(...) or a[...] inside.
+    local v; v="$(cat "$1" 2>/dev/null)" || v=""
+    if [[ "$v" =~ ^[0-9]{1,15}$ ]]; then printf '%s' "$((10#$v))"; else printf 0; fi
+}
+
 secret_remaining() { # <name> -> seconds left; rc=1 if locked/expired
     local rt tok exp now e; rt="$(secret_rt "$1")"; tok="$rt/$(secret_tokfile "$1")"; exp="$rt/expiry"
     [[ -s "$tok" && -f "$exp" ]] || return 1
-    now=$(date +%s); e=$(cat "$exp" 2>/dev/null || echo 0)
+    now=$(date +%s); e=$(gate_read_epoch "$exp")
     [[ "$now" -lt "$e" ]] || return 1
     printf '%s' $(( e - now ))
 }

@@ -4,7 +4,9 @@ This file records notable changes to agent-gate and opgate. Versions follow [Sem
 
 Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag signing. To check a tag, run `git tag -v vX.Y.Z`. To install a release, pass the commit the tag points to: `git rev-parse vX.Y.Z^{commit}`.
 
-## Unreleased
+## 0.2.0 — 2026-12-26
+
+This release adds minted Cloudflare tokens and fixes the findings of two security reviews. Read each section's **Before upgrading** list.
 
 ### Minted Cloudflare tokens (new)
 
@@ -29,6 +31,34 @@ Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag
 - With `minted_ip = "egress"`, the probe's address family can differ from the one the client tool uses, and the `/32` or `/128` filter then refuses the token. Use CIDRs that cover both families. `"egress"` doesn't cover remote machines.
 - Cloudflare's own `cf` CLI keeps an OAuth login besides wrangler's. Run both `wrangler logout` and `cf auth logout`; both read `CLOUDFLARE_API_TOKEN`.
 - Some Cloudflare details were written from documentation and are unverified against a live account: the Workers permission group names, the text of a refused resource, and the 1Password API Credential field IDs. A live account confirmed that the deny-list groups appear in an account minter's listing and that code 9109 is the IP-refusal code. Cloudflare also returns 9109 for a bad or revoked token, so opgate reads the message as well: only "Cannot use the access token from location" is an IP refusal. [Before first use, verify](broker/deploy/README.md#before-first-use-verify) lists them.
+
+### Security fixes
+
+- **Serves have their own audit file.** Every secret, signature and Cloudflare token served now goes to `/var/log/opgate/serves.jsonl` as well as `audit.jsonl`. `decisions.jsonl` keeps only what the owner decided (approvals, unlocks, revokes, locks, admin events). An agent using a standing grant could fill `decisions.jsonl` with serve records and rotate the owner's decisions off disk; it can now rotate only serve records.
+- **A repeated `opgate lock cf` writes nothing** when there is nothing to delete, so it can't be used to fill `decisions.jsonl` either.
+- **`lock cf` and `lock all` say when a token can't be deleted.** After a restart under `require_prf`, they answered success while deleting nothing. They now exit `unavailable` with the number of tokens still waiting, and `opgate status` and the page show "N tokens awaiting cleanup". `lock all` waits for the Cloudflare deletes before it answers.
+- **A Cloudflare token is served only with its audit record written.** If the record can't be written, the serve fails with `internal`.
+- **Grants end on time after a suspend.** Grant expiry used Go's monotonic clock, which stops while the machine sleeps or the VM is paused, so a grant could outlive its end by the length of the pause. Expiry now compares wall-clock time.
+- **The build verifies the module cache.** `opgate-admin install` runs `go mod verify` against `/var/lib/opgate-build/modcache` before every build and refuses to build if it fails.
+- **`ref-id` needs Daily Arm or open access.** It returned no values but confirmed that guessed vault, item and field names existed, with no grant at all. It now needs the daily arm or the caller's open access, checked before any vault name is looked up. In a sensitive vault it resolves no vault or item name (`name_ref`); a field name in an ID ref resolves only from a project the item lists, while the item is unlocked. Each caller can look up 256 refs a minute.
+- **Extending a daily Cloudflare token keeps its IP filter.** The extension re-sent the filter and policies that Cloudflare returned, so a response read in part could drop the filter. It now sends the filter recorded at mint and the approved policies, and extends in place only while the token's own approval stands. Otherwise it replaces the token.
+- **The owner's lock gets through a full connection limit.** Agents share the owner's 16 connections; an agent holding them all refused `opgate lock` from the shell. A few connections past the limit are now read briefly and served if they ask for a lock. An agent that keeps opening connections can still crowd a lock out; the page's Lock buttons don't use the socket.
+- **The old gates hand `openssl` the passphrase on a pipe** (`-pass fd:3`), not in its environment. Blobs enrolled before this still open.
+- **`1p lock <profile>` validates the profile name**, and the gates read expiry files as plain numbers. A crafted expiry file was evaluated as shell arithmetic.
+
+**Before upgrading:**
+- This release changes `opgate-admin`. After `opgate-admin install <commit>`, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout.
+- `go mod verify` must pass against the build's module cache. If it fails, reseed the cache as step 3 of `broker/deploy/README.md` describes.
+- Agents that ran `opgate ref-id` with nothing armed now get `locked`. A ref-id that names a sensitive vault or item by name now gets `name_ref`; give agents the ID ref instead.
+- Daily Cloudflare tokens minted before this release record no approval digest. The first re-arm replaces each one instead of extending it.
+- Scripts that read serve events from `decisions.jsonl` must read `serves.jsonl`.
+
+### Other fixes
+
+- The socket accepts project paths up to 256 characters, up from 64, so projects in deep folders can request a scope.
+- The approval summary is prepared again when a ticked request's display changes, such as a label resolved after the page loaded, and Approve waits for the new summary.
+- A failed page refresh no longer leaves "Failed to fetch" on screen after later refreshes succeed.
+- A stored Cloudflare token's name date is compared in UTC.
 
 ## 0.1.0 — 2026-12-05
 

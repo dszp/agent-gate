@@ -64,6 +64,11 @@ type CFToken struct {
 	// back. A record no minter can delete is dropped only after the later
 	// of the two (cfmint LastExpiry).
 	PendingExpires time.Time `json:",omitzero"`
+	// Digest is the digest of the approval a daily token was minted from.
+	// An in-place extension re-sends that approval's policies only while
+	// the approval standing for the project still has this digest. ""
+	// for a record from before it, which is replaced instead of extended.
+	Digest string `json:",omitempty"`
 }
 
 // CFChange is an approved per-change token request, kept until its Until

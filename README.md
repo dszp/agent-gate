@@ -150,7 +150,7 @@ A project lists the refs it needs in `.agents/vault.json` at its root:
 { "secrets": ["op://<vault-id>/<item-id>/<field-id>"] }
 ```
 
-Refs in a manifest name the vault and item by 1Password ID, so a committed manifest names no account, vault or item. The field may be a name; opgate resolves it to the field ID before approval. `opgate ref-id` converts name refs to their ID form, and `opgate ref-id --rewrite <file>` converts every name ref in a file in place (`--keep-field` keeps field names). It returns only IDs, so it needs no unlock and covers sensitive vaults; it works while anything is unlocked (Daily Arm, open access or any item), because the service account tokens are sealed otherwise.
+Refs in a manifest name the vault and item by 1Password ID, so a committed manifest names no account, vault or item. The field may be a name; opgate resolves it to the field ID before approval. `opgate ref-id` converts name refs to their ID form, and `opgate ref-id --rewrite <file>` converts every name ref in a file in place (`--keep-field` keeps field names). It returns only IDs, but a successful lookup confirms that the named vault, item and field exist, so it needs Daily Arm or open access. In a sensitive vault it resolves no vault or item name: the ref must give both as IDs, and only a field name is looked up, in a project the item lists while the item is unlocked. Each caller may convert up to 256 refs a minute.
 
 The first time a project asks for a ref, opgate refuses, queues the ref for approval and lists it on the page with the agent's reason. The owner approves each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, with no further prompt.
 
@@ -166,7 +166,7 @@ opgate can replace `wrangler login` with Cloudflare tokens that it mints for one
 
 The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.
 
-- Every pending request is pre-ticked. Untick what you don't want, one by one or with **Untick all**. Unlocks are never pre-ticked.
+- Every pending request on the open tab is pre-ticked, including requests to unlock an item or turn on the daily arm, which carry their default duration. Untick what you don't want, one by one or with **Untick all**. The manual unlock controls (arm, open access, items) start off. An admin request is approved on its own: while one is pending, only the newest admin request is ticked.
 - A sticky bar at the bottom shows a summary, built by opgate, of exactly what the passkey will sign. **Approve** (or Return when no field has focus) approves everything ticked with one passkey assertion.
 - When a request arrives after the page has loaded, the bar holds **Approve** and Return off for a short wait (2 seconds by default), marks the new lines "New" and opens the summary. The initial page load and your own ticks never start the wait.
 - **Deny selected** denies the ticked requests after a confirmation. Deny needs no passkey. A denied ref can't be requested again for 5 minutes.
@@ -180,7 +180,7 @@ A Mac, or another machine you develop on, can use this opgate over SSH. On the o
 
 #### Logs
 
-opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change. Approvals, unlocks, revokes, locks and admin actions are also copied to `decisions.jsonl` in the same directory, and every secret, signature and token served to `serves.jsonl`. Each file rotates on its own, so an agent using a grant cannot push your decisions out.
+opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change; refusals past a per-caller rate limit are counted in one summary line instead. Approvals, unlocks, revokes, locks and admin actions are also copied to `decisions.jsonl` in the same directory, and every secret, signature and token served to `serves.jsonl`. Each file rotates on its own, so an agent using a grant cannot push your decisions out.
 
 On the Mac, `opgate serve`, `opgate admin` and `opgate relay` print that they run only on Linux.
 

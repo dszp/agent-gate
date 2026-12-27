@@ -246,7 +246,7 @@ func (m *Manager) mintDaily(ctx context.Context, a store.CFScopeApproval, arm Ar
 	m.d.Log(event)
 
 	rec := store.CFToken{ID: created.ID, Minter: a.Minter, MinterKind: string(am.Kind), Account: am.AccountID, Name: name, Project: a.Project, Origin: a.Origin,
-		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, IP: ip, Filter: cidrs}
+		Mode: "daily", Expires: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, IP: ip, Filter: cidrs, Digest: a.Digest}
 	moved := func() bool {
 		now := m.d.Arm()
 		return now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() || m.lockedFor(a.Project, now)
