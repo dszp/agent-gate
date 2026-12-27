@@ -168,6 +168,8 @@ Every minted token is named `opgate <host-label> <project> daily <date>`, `opgat
 
 Each minter's `minted_ip` setting puts a client IP filter on the tokens it mints. `"none"` (the default) sets no filter. A list of CIDRs is always applied. `"egress"` filters to this host's public address, which opgate learns from Cloudflare's trace endpoint and re-checks every 5 minutes: a daily token is replaced when the address changes, and a per-change token is deleted and answers `mint_failed`, so the agent requests a new change. Callers on a remote machine leave from another address, so `"egress"` doesn't filter their tokens; configure CIDRs for them.
 
+When you arm again while a daily token is live, opgate moves the token's expiry to the new arm's end. Cloudflare's update replaces the whole token, so opgate sends the policies you approved and the filter it recorded at mint, never what Cloudflare returned. If the token read back afterwards doesn't show the new expiry and the recorded filter, opgate mints a replacement and deletes the old token after a short grace period.
+
 On a host with both IPv4 and IPv6, the address the probe sees may belong to the other family from the one the client tool uses. A `/128` filter then refuses a token that a `/32` would accept. Use CIDRs that cover both families.
 
 ### Locking and restarts
