@@ -577,11 +577,12 @@ func TestLockPastPerUIDCap(t *testing.T) {
 	<-h.started
 	defer close(h.release)
 
-	// Silent connections fill the reserve; a lock still gets through.
+	// Silent connections fill the reserve; once they have had their
+	// minimum read window, a lock still gets through.
 	for range lockReserve {
 		peer.SendNoFD(dial(t, sock))
 	}
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(lockMinRead + 20*time.Millisecond)
 	c := dial(t, sock)
 	peer.SendNoFD(c)
 	c.Write([]byte(`{"Op":"lock"}` + "\n"))
@@ -597,5 +598,32 @@ func TestLockPastPerUIDCap(t *testing.T) {
 	other.Write([]byte(`{"Op":"whoami"}` + "\n"))
 	if r := readResp(t, other); r.Detail != "too many connections" {
 		t.Fatalf("non-lock request past the cap = %+v", r)
+	}
+}
+
+// Locks past the per-UID cap are capped too, so one UID cannot take every
+// connection with locks that are running.
+func TestRunningLocksPastCapBounded(t *testing.T) {
+	h := newCtxHandler()
+	sock := startLim(t, h, Limits{MaxConns: 32, MaxPerUID: 1})
+	c1 := dial(t, sock)
+	sendWaitReq(t, c1)
+	<-h.started
+	defer close(h.release)
+	for i := range lockRunMax {
+		c := dial(t, sock)
+		peer.SendNoFD(c)
+		c.Write([]byte(`{"Op":"lock"}` + "\n"))
+		select {
+		case <-h.started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("lock %d never reached the handler", i)
+		}
+	}
+	c := dial(t, sock)
+	peer.SendNoFD(c)
+	c.Write([]byte(`{"Op":"lock"}` + "\n"))
+	if r := readResp(t, c); r.Detail != "too many connections" {
+		t.Fatalf("lock past lockRunMax = %+v", r)
 	}
 }
