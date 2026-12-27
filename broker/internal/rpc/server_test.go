@@ -397,6 +397,7 @@ func TestConnectionCaps(t *testing.T) {
 			<-h.started
 			c2 := dial(t, sock)
 			peer.SendNoFD(c2)
+			c2.Write([]byte(`{"Op":"whoami"}` + "\n"))
 			r := readResp(t, c2)
 			if r.OK || r.Word != "unavailable" || r.Detail != "too many connections" {
 				t.Fatalf("resp = %+v", r)
@@ -554,5 +555,46 @@ func TestCFExitCodes(t *testing.T) {
 	// not_approved keeps its meaning.
 	if got := ExitCode("not_approved"); got != 77 {
 		t.Errorf("ExitCode(not_approved) = %d, want 77", got)
+	}
+}
+
+// A UID that holds every per-UID slot can still send a lock: agents run as
+// the owner's UID and must not be able to shut the owner out of locking.
+// Only lockReserve such connections are read at a time.
+func TestLockPastPerUIDCap(t *testing.T) {
+	h := newCtxHandler()
+	sock := startLim(t, h, Limits{MaxConns: 32, MaxPerUID: 1})
+	c1 := dial(t, sock)
+	sendWaitReq(t, c1)
+	<-h.started
+	defer close(h.release)
+
+	c := dial(t, sock)
+	peer.SendNoFD(c)
+	c.Write([]byte(`{"Op":"lock"}` + "\n"))
+	select {
+	case <-h.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lock past the per-UID cap never reached the handler")
+	}
+
+	// The lock above still holds one reserve slot while its handler runs.
+	var held []*net.UnixConn
+	for range lockReserve - 1 {
+		h := dial(t, sock)
+		peer.SendNoFD(h)
+		held = append(held, h)
+	}
+	time.Sleep(50 * time.Millisecond)
+	extra := dial(t, sock)
+	peer.SendNoFD(extra)
+	if r := readResp(t, extra); r.Detail != "too many connections" {
+		t.Fatalf("connection past the lock reserve = %+v", r)
+	}
+	for _, h := range held {
+		h.Write([]byte(`{"Op":"whoami"}` + "\n"))
+		if r := readResp(t, h); r.Detail != "too many connections" {
+			t.Fatalf("non-lock request past the cap = %+v", r)
+		}
 	}
 }

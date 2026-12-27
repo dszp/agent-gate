@@ -56,6 +56,10 @@ const (
 	defaultWaitMax   = 10 * time.Minute
 	defaultMaxConns  = 64
 	defaultMaxPerUID = 16
+	// lockReserve is how many connections past MaxPerUID one UID may open
+	// to send a lock. Agents run as the owner's UID, so without it an agent
+	// holding every slot in waits would also refuse the owner's opgate lock.
+	lockReserve = 4
 )
 
 // Test hooks. Knobs, not plain vars: an abandoned admission stat outlives its
@@ -123,11 +127,14 @@ type server struct {
 	sem   chan struct{}
 	mu    sync.Mutex
 	perID map[int]int
+	// lockID counts connections admitted past MaxPerUID that may carry
+	// only a lock.
+	lockID map[int]int
 }
 
 func serve(ctx context.Context, accept func() (*net.UnixConn, error), closeL func() error, h Handler, lim Limits) error {
 	lim = lim.withDefaults()
-	s := &server{h: h, lim: lim, sem: make(chan struct{}, lim.MaxConns), perID: map[int]int{}}
+	s := &server{h: h, lim: lim, sem: make(chan struct{}, lim.MaxConns), perID: map[int]int{}, lockID: map[int]int{}}
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -189,20 +196,27 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	if err != nil {
 		return
 	}
+	// Past MaxPerUID a connection is still read, up to lockReserve of them,
+	// but served only if it asks for a lock.
+	counts := s.perID
 	s.mu.Lock()
-	over := s.perID[caller.UID] >= s.lim.MaxPerUID
-	if !over {
-		s.perID[caller.UID]++
+	lockOnly := s.perID[caller.UID] >= s.lim.MaxPerUID
+	if lockOnly {
+		counts = s.lockID
+	}
+	full := lockOnly && s.lockID[caller.UID] >= lockReserve
+	if !full {
+		counts[caller.UID]++
 	}
 	s.mu.Unlock()
-	if over {
+	if full {
 		reply(c, Resp{Word: "unavailable", Detail: "too many connections"})
 		return
 	}
 	defer func() {
 		s.mu.Lock()
-		if s.perID[caller.UID]--; s.perID[caller.UID] == 0 {
-			delete(s.perID, caller.UID)
+		if counts[caller.UID]--; counts[caller.UID] == 0 {
+			delete(counts, caller.UID)
 		}
 		s.mu.Unlock()
 	}()
@@ -232,6 +246,10 @@ func (s *server) serveConn(ctx context.Context, c *net.UnixConn) {
 	var req Req
 	if err := json.Unmarshal(line, &req); err != nil {
 		reply(c, Resp{Word: "unsupported", Detail: "request is not valid JSON"})
+		return
+	}
+	if lockOnly && req.Op != "lock" {
+		reply(c, Resp{Word: "unavailable", Detail: "too many connections"})
 		return
 	}
 	if utf8.RuneCountInString(req.ProjectLabel) > ProjectLabelMax {
