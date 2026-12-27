@@ -393,9 +393,18 @@ func (m *Manager) extendOne(ctx context.Context, t store.CFToken, arm ArmState) 
 		m.deleteAll(ctx, t.Minter, []store.CFToken{t}, "its approval was revoked")
 		return
 	}
+	a := st.Scopes[i]
+	if a.Mode == "stored" {
+		m.deleteAll(ctx, t.Minter, []store.CFToken{t}, "its approval moved to stored mode")
+		return
+	}
 	var policies []cfapi.Policy
-	if err := json.Unmarshal(st.Scopes[i].Policies, &policies); err != nil || len(policies) == 0 {
-		m.extendFailed(event, errors.New("the approved scope's policies could not be read"), am.Token)
+	if t.Digest == "" || a.Digest != t.Digest || json.Unmarshal(a.Policies, &policies) != nil || len(policies) == 0 {
+		// The approval standing now is not the one the token was minted
+		// from (or the record predates Digest): extending in place would
+		// give the token another scope. Replace it from the approval as it
+		// stands; the minter's in-place updates are not in question.
+		m.replace(ctx, t, arm, event)
 		return
 	}
 	filter := recordedFilter(t)
