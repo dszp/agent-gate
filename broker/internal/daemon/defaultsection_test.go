@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -117,4 +119,34 @@ func TestUnpinnedDisplayIsNotCachedMissing(t *testing.T) {
 	if missing {
 		t.Fatal("a ref to an existing field was cached as missing")
 	}
+}
+
+// A sensitive vault whose name has the shape of an ID is still a name: the
+// section-name exception in ref-id needs the vault found by its ID.
+func TestRefIDSensitiveVaultNameShapedLikeID(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	idShapedName := strings.Repeat("n", 26)
+	script := strings.Replace(readFile(t, f.b.cfg.OpBin), `"name":"Example sensitive"`, `"name":"`+idShapedName+`"`, 1)
+	putFile(t, f.b.cfg.OpBin, script, 0700)
+	f.b.mu.Lock()
+	err := f.b.seal.Unlock(nil, "")
+	f.b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.discover(context.Background(), f.b.cfg, f.b.items); err != nil {
+		t.Fatal(err)
+	}
+	f.arm()
+	wantWord(t, f.refID("op://"+idShapedName+"/"+testItem+"/add more/"+dsZone), "name_ref")
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }

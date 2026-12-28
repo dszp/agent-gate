@@ -112,6 +112,9 @@ func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, re
 	v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
 	vaultID := ref.Vault
 	key, ok := v.ByID(vaultID)
+	// A vault name can have the shape of an ID; the section-name exception
+	// below needs the vault found by its ID.
+	sectionOnly = sectionOnly && ok
 	var err error
 	if !ok {
 		vaultID, key, err = v.ByName(ref.Vault, req.Account)

@@ -427,8 +427,10 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 		}
 		return target.String(), nil
 	}
-	// A section given as a generated ID matches by ID only, as resolve does.
-	match, err := d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), false)
+	// A section given as a generated ID, and a field given as a generated or
+	// built-in field ID, match by ID only, as resolve does: a stale ID is not
+	// rewritten to a field labeled with it.
+	match, err := d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
 	if err != nil {
 		return "", err
 	}

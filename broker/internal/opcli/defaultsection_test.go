@@ -211,3 +211,17 @@ func TestFieldWithoutIDIsUnusable(t *testing.T) {
 		}
 	}
 }
+
+// A ref naming a field ID that no longer exists is not rewritten to a
+// field whose label is that ID.
+func TestToIDRefMatchesFieldIDsExactly(t *testing.T) {
+	f := newFixture(t)
+	v, i, stale, other := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("s", 26), strings.Repeat("o", 26)
+	doc := `{"id":"` + i + `","title":"Example item","vault":{"id":"` + v + `","name":"Example vault"},"fields":[` +
+		`{"id":"` + other + `","label":"` + stale + `","section":{"id":"add more"},"value":"x"}]}`
+	f.put("item-get."+i+".json", doc)
+	ctx, token := context.Background(), []byte("example-token")
+	if got, err := f.r.ToIDRef(ctx, token, "op://"+v+"/"+i+"/add more/"+stale); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ToIDRef of a stale field ID = %q, %v; want not found", got, err)
+	}
+}
