@@ -99,12 +99,9 @@ func (s *session) rewriteRefs(req rpc.Req, o opts, path string, keepField bool) 
 		if err := s.simple(r, o, false, func(resp rpc.Resp) error { out = resp.Out; return nil }); err != nil {
 			return err
 		}
-		if keepField {
-			kept, err := keepFields(part, out)
-			if err != nil {
-				return err
-			}
-			out = kept
+		out, err := finalRefs(part, out, keepField)
+		if err != nil {
+			return err
 		}
 		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 		if len(lines) != len(part) {
@@ -154,6 +151,26 @@ func (s *session) rewriteRefs(req rpc.Req, o opts, path string, keepField bool) 
 	}
 	fmt.Fprintf(s.Stderr, "opgate: rewrote %d references (%d distinct) in %s\n", len(hits), len(unique), path)
 	return nil
+}
+
+// finalRefs is the output of ref-id for refs in: the broker's ID forms, with
+// the original field names back when keep is set. Each must fit the bytes a
+// request may carry, or it could not be used once printed; the check comes
+// after --keep-field, which can shorten a long field ID to its name.
+func finalRefs(in []string, out []byte, keep bool) ([]byte, error) {
+	if keep {
+		kept, err := keepFields(in, out)
+		if err != nil {
+			return nil, err
+		}
+		out = kept
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+		if len(line) > manifest.MaxRefBytes {
+			return nil, fail("unsupported", "reference %d: its ID form is longer than %d bytes; give the field a shorter ID, or use --keep-field", i+1, manifest.MaxRefBytes)
+		}
+	}
+	return out, nil
 }
 
 // keepFields puts each input ref's own field segment back on its ID form:

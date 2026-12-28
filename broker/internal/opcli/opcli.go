@@ -503,12 +503,9 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	if err != nil {
 		return "", err
 	}
-	// A printed ref must fit what the socket accepts. Serving has no such
-	// limit on the canonical form: a short ref to a field with a long
-	// template ID resolves and is approved by that identity.
-	if len(target.String()) > manifest.MaxRefBytes {
-		return "", fmt.Errorf("%w: the ID form is longer than %d bytes; give the field a shorter ID", ErrUnusableID, manifest.MaxRefBytes)
-	}
+	// The client checks the ref it finally prints against the socket's
+	// byte limit, after --keep-field may have shortened it; serving has no
+	// such limit on the canonical form.
 	return target.String(), nil
 }
 

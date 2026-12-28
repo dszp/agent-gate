@@ -149,3 +149,28 @@ func TestRefIDRewriteDefaultSectionRefs(t *testing.T) {
 		t.Fatalf("--keep-field with a dropped section = %d %q %q", r.code, r.stdout, r.err)
 	}
 }
+
+// A printed ref must fit 256 bytes after --keep-field: a long template
+// field ID is refused in ID form and kept by its short name.
+func TestRefIDCapsPrintedRefs(t *testing.T) {
+	v, i := strings.Repeat("v", 26), strings.Repeat("i", 26)
+	long := "op://" + v + "/" + i + "/" + strings.Repeat("é", 100)
+	in := "op://Example vault/Example item/long"
+	sock := serve(t, &idHandler{ids: map[string]string{in: long}})
+	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", in); r.code == 0 || !strings.Contains(r.err, "longer than 256 bytes") {
+		t.Fatalf("plain = %d %q %q", r.code, r.stdout, r.err)
+	}
+	want := "op://" + v + "/" + i + "/long\n"
+	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", in); r.code != 0 || r.stdout != want {
+		t.Fatalf("--keep-field = %d %q %q", r.code, r.stdout, r.err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	os.WriteFile(path, []byte("A="+in+"\n"), 0o600)
+	if r := do(t, sock, dir, nil, "", "ref-id", "--rewrite", ".env"); r.code == 0 {
+		t.Fatal("rewrite to an over-long ref succeeded")
+	}
+	if got, _ := os.ReadFile(path); string(got) != "A="+in+"\n" {
+		t.Fatalf("file changed: %q", got)
+	}
+}

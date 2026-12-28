@@ -250,10 +250,11 @@ func TestCanonicalEdgeShapes(t *testing.T) {
 	f.put("item-get."+i+".json", doc)
 	f.put("item-get.Example item.json", doc)
 	ctx, token := context.Background(), []byte("example-token")
-	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/long"); !errors.Is(err, ErrUnusableID) {
-		t.Errorf("ToIDRef of an over-long ref = %q, %v; want ErrUnusableID", got, err)
+	// The broker returns the long ID form; the client decides whether what
+	// it prints fits (TestRefIDCapsPrintedRefs). Serving is not capped: a short ref by label still resolves and reads.
+	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/long"); err != nil || !strings.HasSuffix(got, "/"+long) {
+		t.Errorf("ToIDRef of a long-ID field = %q, %v", got, err)
 	}
-	// Serving is not capped: a short ref by label still resolves and reads.
 	got, err := f.r.Resolve(ctx, token, manifest.Ref{Vault: v, Item: i, Field: "long"})
 	if err != nil || got.Field != long {
 		t.Fatalf("Resolve by label of a long-ID field = %v, %v", got, err)
