@@ -234,8 +234,8 @@ func TestToIDRefChecksRequestedIDs(t *testing.T) {
 	f.put("item-get."+i+".json", `{"id":"`+other+`","title":"`+i+`","vault":{"id":"`+v+`","name":"Example vault"},"fields":[{"id":"`+fid+`","label":"x","section":{"id":"add more"},"value":"x"}]}`)
 	ctx, token := context.Background(), []byte("example-token")
 	for _, in := range []string{"op://" + v + "/" + i + "/add more/" + fid, "op://" + v + "/" + i + "/x", "op://" + v + "/" + i} {
-		if got, err := f.r.ToIDRef(ctx, token, in); !errors.Is(err, ErrNotFound) {
-			t.Errorf("ToIDRef(%q) = %q, %v; want not found", in, got, err)
+		if got, err := f.r.ToIDRef(ctx, token, in); !errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), "vault") {
+			t.Errorf("ToIDRef(%q) = %q, %v; want an item not found", in, got, err)
 		}
 	}
 }

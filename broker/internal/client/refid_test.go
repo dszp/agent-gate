@@ -140,6 +140,10 @@ func TestRefIDRewriteDefaultSectionRefs(t *testing.T) {
 	if got, _ := os.ReadFile(path); string(got) != "A="+want+"\nB=\""+want+"\"\n" {
 		t.Fatalf("rewritten: %q", got)
 	}
+	// A field already given by its ID converts with --keep-field.
+	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", old); r.code != 0 || r.stdout != want+"\n" {
+		t.Fatalf("--keep-field of an ID ref = %d %q %q", r.code, r.stdout, r.err)
+	}
 	r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", "op://Example vault/Example item/add more/Zone")
 	if r.code == 0 || !strings.Contains(r.err, "cannot be kept") {
 		t.Fatalf("--keep-field with a dropped section = %d %q %q", r.code, r.stdout, r.err)

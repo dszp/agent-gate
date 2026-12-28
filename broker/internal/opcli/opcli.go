@@ -290,6 +290,13 @@ func (e *fieldAmbiguousError) Is(target error) bool { return target == ErrAmbigu
 
 func fieldAmbiguous(msg string) error { return &fieldAmbiguousError{msg} }
 
+// refNotFound is ErrNotFound for something other than a vault: it matches
+// ErrNotFound with errors.Is, without ErrNotFound's "vault not found" text.
+type refNotFoundError struct{ msg string }
+
+func (e *refNotFoundError) Error() string        { return e.msg }
+func (e *refNotFoundError) Is(target error) bool { return target == ErrNotFound }
+
 // canonSection is the section segment of a field's canonical ref: the
 // section's ID when 1Password generated it (26 characters), and nothing
 // otherwise. The 1Password app files custom fields added without a named
@@ -477,7 +484,7 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	// name another item titled with it; as in resolve, a supplied ID must be
 	// the ID 1Password returns.
 	if (manifest.IsID(ref.Vault) && d.Vault.ID != ref.Vault) || (manifest.IsID(ref.Item) && d.ID != ref.Item) {
-		return "", ErrNotFound
+		return "", &refNotFoundError{"item not found: the item ID names no item"}
 	}
 	if ref.Field == "" {
 		target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID}

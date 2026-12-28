@@ -173,8 +173,9 @@ func keepFields(in []string, out []byte) ([]byte, error) {
 			return nil, fail("internal", "ref-id returned an invalid reference")
 		}
 		// A section with no generated ID is left out of the ID form, so the
-		// section the field name was looked up in cannot be kept with it.
-		if orig.Section != "" && id.Section == "" {
+		// section a field name was looked up in cannot be kept with it. A
+		// field already given by its ID needs no section.
+		if orig.Section != "" && id.Section == "" && orig.Field != id.Field {
 			return nil, fail("unsupported", "reference %d: its section has no 1Password ID, so the field name cannot be kept; run without --keep-field", i+1)
 		}
 		if orig.Field != "" {
