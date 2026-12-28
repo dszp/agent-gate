@@ -459,3 +459,20 @@ func TestSamePendingOrigin(t *testing.T) {
 		t.Error("rows from different origins merged")
 	}
 }
+
+// RefreshDisplays keeps a cached label when a lookup found none, unless
+// the key is in drop.
+func TestRefreshDisplaysDrop(t *testing.T) {
+	s := open(t, t.TempDir())
+	targets := map[string]Approval{"a": {Ref: "op://a/b/c"}, "b": {Ref: "op://a/b/d"}}
+	if err := s.RefreshDisplays(targets, map[string]string{"a": "A", "b": "B"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshDisplays(targets, map[string]string{}, map[string]bool{"a": true}); err != nil {
+		t.Fatal(err)
+	}
+	got := s.DisplayNames()
+	if got["a"] != "" || got["b"] != "B" {
+		t.Fatalf("after drop: %v", got)
+	}
+}

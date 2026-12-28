@@ -182,36 +182,20 @@ func TestApprovalTimeAmbiguityIsCachedAsAmbiguous(t *testing.T) {
 	wantWord(t, <-f.request(dup, 0), "ambiguous")
 }
 
-// A label cached for a ref that no longer names its field (the field moved
-// into a generated-ID section) is dropped on refresh, not kept.
-func TestUnpinnedRefDropsCachedLabel(t *testing.T) {
+// A ref that no longer names its field (the field moved into a
+// generated-ID section) is reported stale, so the display worker drops its
+// cached label (TestRefreshDisplaysDrop covers the store side).
+func TestUnpinnedRefIsStale(t *testing.T) {
 	f := newFixture(t)
 	f.defaultSectionOp()
-	bare := "op://" + testVault + "/" + testItem + "/" + dsRegionB
-	targets := map[string]store.Approval{"k": {Project: "/example", Ref: bare, Account: "example"}}
-	if err := f.b.store.RefreshDisplays(targets, map[string]string{"k": "Example item / Region"}, nil); err != nil {
-		t.Fatal(err)
-	}
 	f.arm()
-	label, stale := f.b.lookupDisplay(targets["k"])
-	if label != "" || !stale {
+	bare := "op://" + testVault + "/" + testItem + "/" + dsRegionB
+	if label, stale := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: bare, Account: "example"}); label != "" || !stale {
 		t.Fatalf("lookupDisplay = %q, %v; want stale", label, stale)
 	}
-	if err := f.b.store.RefreshDisplays(targets, map[string]string{}, map[string]bool{"k": true}); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.b.store.DisplayNames()["k"]; got != "" {
-		t.Fatalf("stale label kept: %q", got)
-	}
-	// Without drop, a failed lookup keeps the cached label.
-	if err := f.b.store.RefreshDisplays(targets, map[string]string{"k": "kept"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.b.store.RefreshDisplays(targets, map[string]string{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.b.store.DisplayNames()["k"]; got != "kept" {
-		t.Fatalf("label without drop = %q", got)
+	pinned := "op://" + testVault + "/" + testItem + "/" + dsSection + "/" + dsRegionB
+	if _, stale := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: pinned, Account: "example"}); stale {
+		t.Fatal("pinned ref reported stale")
 	}
 }
 

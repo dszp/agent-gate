@@ -196,6 +196,10 @@ func keepFields(in []string, out []byte) ([]byte, error) {
 			return nil, fail("unsupported", "reference %d: its section has no 1Password ID, so the field name cannot be kept; run without --keep-field", i+1)
 		}
 		if orig.Field != "" {
+			// A request refuses these, so a ref holding one could not be used.
+			if strings.ContainsAny(orig.Field, "\x00\r\n") {
+				return nil, fail("unsupported", "reference %d: the field name has a line break or NUL", i+1)
+			}
 			id.Field = orig.Field
 		}
 		b.WriteString(id.String() + "\n")

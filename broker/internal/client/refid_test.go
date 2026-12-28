@@ -164,6 +164,12 @@ func TestRefIDCapsPrintedRefs(t *testing.T) {
 	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", in); r.code != 0 || r.stdout != want {
 		t.Fatalf("--keep-field = %d %q %q", r.code, r.stdout, r.err)
 	}
+	// A kept name with a line break would print an unusable ref.
+	nl := "op://Example vault/Example item/a\nb"
+	sock2 := serve(t, &idHandler{ids: map[string]string{nl: "op://" + v + "/" + i + "/" + strings.Repeat("f", 26)}})
+	if r := do(t, sock2, t.TempDir(), nil, "", "ref-id", "--keep-field", nl); r.code == 0 || !strings.Contains(r.err, "line break") {
+		t.Fatalf("--keep-field with a newline = %d %q %q", r.code, r.stdout, r.err)
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".env")
 	os.WriteFile(path, []byte("A="+in+"\n"), 0o600)
