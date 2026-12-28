@@ -348,6 +348,7 @@ func (b *broker) displayWorker() {
 			b.mu.Unlock()
 			targets := b.store.DisplayTargets()
 			labels := make(map[string]string, len(targets))
+			drop := map[string]bool{}
 			cached := b.store.DisplayNames()
 			for key, target := range targets {
 				if b.ctx.Err() != nil {
@@ -356,14 +357,18 @@ func (b *broker) displayWorker() {
 				if !refresh && cached[key] != "" {
 					continue
 				}
-				if label := b.lookupDisplay(target); label != "" {
+				label, stale := b.lookupDisplay(target)
+				if label != "" {
 					labels[key] = label
+				}
+				if stale {
+					drop[key] = true
 				}
 			}
 			if b.ctx.Err() != nil {
 				return
 			}
-			if err := b.store.RefreshDisplays(targets, labels); err != nil && b.ctx.Err() == nil {
+			if err := b.store.RefreshDisplays(targets, labels, drop); err != nil && b.ctx.Err() == nil {
 				b.mu.Lock()
 				b.log(audit.Event{Type: "display-refresh", Result: "failed"})
 				b.mu.Unlock()
@@ -372,10 +377,14 @@ func (b *broker) displayWorker() {
 	}
 }
 
-func (b *broker) lookupDisplay(target store.Approval) string {
+// lookupDisplay returns the label for an approval's ref. stale reports that
+// the ref no longer names the field it was labeled for (the field moved into
+// a section the ref does not name), so a cached label must be dropped; any
+// other failure keeps it.
+func (b *broker) lookupDisplay(target store.Approval) (label string, stale bool) {
 	ref, err := manifest.ParseRef(target.Ref)
 	if err != nil || !ref.IsCanonical() {
-		return ""
+		return "", false
 	}
 	b.mu.Lock()
 	v := accountVaults{vaults{b.names}, target.Account, b.writeRoutes}
@@ -388,24 +397,27 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	}
 	b.mu.Unlock()
 	if len(token) == 0 {
-		return ""
+		return "", false
 	}
 	defer clear(token)
 	ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
 	defer cancel()
 	_, item, field, err := b.runner(cfg).Describe(ctx, token, ref)
 	if err != nil {
+		if errors.Is(err, opcli.ErrNotPinned) {
+			return "", true
+		}
 		if absentErr(err) {
 			b.mu.Lock()
 			b.rememberMissing(target.Account, target.Ref, gen, err)
 			b.mu.Unlock()
 		}
-		return ""
+		return "", false
 	}
 	if field != "" {
 		item += " / " + field
 	}
-	return item
+	return item, false
 }
 
 // mayResolveName reports whether a ref with a name segment may be looked up

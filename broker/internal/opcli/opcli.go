@@ -313,8 +313,8 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 	if !target.IsCanonical() || len(target.String()) > manifest.MaxRefBytes {
 		return manifest.Ref{}, ErrUnusableID
 	}
-	back, err := d.findField(target.Section, target.Field, true, true)
-	if err != nil || back.index != m.index || !pinned(target, back) {
+	back, err := d.findCanonical(target)
+	if err != nil || back.index != m.index {
 		if canonSection(m.sec) != "" {
 			return manifest.Ref{}, fmt.Errorf("%w: the field ID is not unique in its section", ErrAmbiguous)
 		}
@@ -328,6 +328,39 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 // generated ID.
 func pinned(target manifest.Ref, m fieldMatch) bool {
 	return canonSection(m.sec) == target.Section
+}
+
+// findCanonical finds the field a canonical ref names: the one field whose
+// ID is target.Field and whose section canonicalizes to target.Section. A
+// field with that ID in another section is a different canonical ref and
+// is not counted. Several matches are ambiguous; none, with a field of
+// that ID elsewhere, is ErrNotPinned.
+func (d *itemDoc) findCanonical(target manifest.Ref) (fieldMatch, error) {
+	var hits []fieldMatch
+	elsewhere := false
+	for i, f := range d.Fields {
+		if f.ID != target.Field {
+			continue
+		}
+		m := fieldMatch{id: f.ID, label: f.Label, index: i}
+		if f.Section != nil {
+			m.sec = f.Section.ID
+		}
+		if !pinned(target, m) {
+			elsewhere = true
+			continue
+		}
+		hits = append(hits, m)
+	}
+	switch {
+	case len(hits) == 1:
+		return hits[0], nil
+	case len(hits) > 1:
+		return fieldMatch{}, fmt.Errorf("%w: field ID matches %d fields", ErrAmbiguous, len(hits))
+	case elsewhere:
+		return fieldMatch{}, ErrNotPinned
+	}
+	return fieldMatch{}, fmt.Errorf("%w: field", ErrNotFound)
 }
 
 func (d *itemDoc) findField(section, name string, exactSection, exactField bool) (fieldMatch, error) {
@@ -380,19 +413,18 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 	}
 	if ref.Field != "" {
 		var match fieldMatch
-		// A canonical ref's field is an ID from 1Password even when it is
-		// not 26 characters; matching it by label could describe another field.
-		exact := manifest.IsFieldID(ref.Field) || ref.IsCanonical()
-		match, err = d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), exact)
+		if ref.IsCanonical() {
+			// A canonical ref's field is an ID from 1Password even when it
+			// is not 26 characters, and it names the field only in its
+			// canonical section, as serving matches it; anything else could
+			// describe another field than the one served.
+			match, err = d.findCanonical(ref)
+		} else {
+			match, err = d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+		}
 		field = match.label
 		if err != nil {
 			return "", "", "", err
-		}
-		// A canonical ref without a section does not name a field in a
-		// section with a generated ID; describing one would label another
-		// field than the one served.
-		if ref.IsCanonical() && !pinned(ref, match) {
-			return "", "", "", ErrNotPinned
 		}
 	}
 	if (manifest.IsID(ref.Vault) && d.Vault.ID != ref.Vault) || (manifest.IsID(ref.Item) && d.ID != ref.Item) {
@@ -492,7 +524,19 @@ func (doc *itemDoc) resolve(ref manifest.Ref) (manifest.Ref, error) {
 		}
 		return target, nil
 	}
-	match, err := doc.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+	// A ref that is already a canonical identity names its field the way
+	// serving does, so a field with the same ID in a section the ref does
+	// not name (another canonical ref) does not make it ambiguous. Without a
+	// field in its canonical section it is looked up as requested, which
+	// finds a field in a generated-ID section by its ID alone.
+	var match fieldMatch
+	err := ErrNotFound
+	if ref.IsCanonical() {
+		match, err = doc.findCanonical(ref)
+	}
+	if err != nil {
+		match, err = doc.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+	}
 	if err != nil {
 		return manifest.Ref{}, err
 	}
@@ -558,8 +602,8 @@ func (r Runner) ReadVerifiedItem(ctx context.Context, token []byte, targets []ma
 		return fail(errors.New("op item get: invalid field values"))
 	}
 	for i, target := range targets {
-		match, err := doc.findField(target.Section, target.Field, true, true)
-		if err == nil && !pinned(target, match) {
+		match, err := doc.findCanonical(target)
+		if errors.Is(err, ErrNotPinned) {
 			err = ErrNotFound
 		}
 		if err != nil {

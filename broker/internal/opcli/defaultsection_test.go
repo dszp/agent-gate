@@ -265,3 +265,43 @@ func TestCanonicalEdgeShapes(t *testing.T) {
 		t.Errorf("ReadVerified = %q, %v", v, err)
 	}
 }
+
+// A template ID shared by a default-section field and a field in a
+// generated-ID section names two distinct canonical refs; each resolves,
+// is served and is described as its own field.
+func TestSharedIDAcrossCanonicalSections(t *testing.T) {
+	f := newFixture(t)
+	v, i, sec := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("s", 26)
+	doc := `{"id":"` + i + `","title":"Example item","vault":{"id":"` + v + `","name":"Example vault"},"fields":[` +
+		`{"id":"client-id","label":"default one","section":{"id":"add more"},"value":"in-default"},` +
+		`{"id":"client-id","label":"prod one","section":{"id":"` + sec + `","label":"Prod"},"value":"in-prod"}]}`
+	f.put("item-get."+i+".json", doc)
+	f.put("item-get.Example item.json", doc)
+	ctx, token := context.Background(), []byte("example-token")
+	bare := manifest.Ref{Vault: v, Item: i, Field: "client-id"}
+	inSec := manifest.Ref{Vault: v, Item: i, Section: sec, Field: "client-id"}
+	for _, c := range []struct {
+		in, want    manifest.Ref
+		value, desc string
+	}{
+		{manifest.Ref{Vault: v, Item: i, Section: "add more", Field: "client-id"}, bare, "in-default", "default one"},
+		{bare, bare, "in-default", "default one"},
+		{inSec, inSec, "in-prod", "prod one"},
+		{manifest.Ref{Vault: v, Item: i, Section: "Prod", Field: "prod one"}, inSec, "in-prod", "prod one"},
+	} {
+		got, err := f.r.Resolve(ctx, token, c.in)
+		if err != nil || got != c.want {
+			t.Errorf("Resolve(%v) = %v, %v; want %v", c.in, got, err, c.want)
+			continue
+		}
+		if val, err := f.r.ReadVerified(ctx, token, got); err != nil || string(val) != c.value {
+			t.Errorf("ReadVerified(%v) = %q, %v; want %q", got, val, err, c.value)
+		}
+		if _, _, label, err := f.r.Describe(ctx, token, got); err != nil || label != c.desc {
+			t.Errorf("Describe(%v) = %q, %v; want %q", got, label, err, c.desc)
+		}
+	}
+	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/default one"); err != nil || got != bare.String() {
+		t.Errorf("ToIDRef(default one) = %q, %v", got, err)
+	}
+}

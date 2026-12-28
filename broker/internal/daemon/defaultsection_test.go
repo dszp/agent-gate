@@ -114,7 +114,7 @@ func TestUnpinnedDisplayIsNotCachedMissing(t *testing.T) {
 	f.defaultSectionOp()
 	f.arm()
 	bare := "op://" + testVault + "/" + testItem + "/" + dsRegionB
-	if label := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: bare, Account: "example"}); label != "" {
+	if label, _ := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: bare, Account: "example"}); label != "" {
 		t.Fatalf("labeled %q for a ref without its section", label)
 	}
 	f.b.mu.Lock()
@@ -179,4 +179,37 @@ func TestApprovalTimeAmbiguityIsCachedAsAmbiguous(t *testing.T) {
 		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
 	}
 	wantWord(t, <-f.request(dup, 0), "ambiguous")
+}
+
+// A label cached for a ref that no longer names its field (the field moved
+// into a generated-ID section) is dropped on refresh, not kept.
+func TestUnpinnedRefDropsCachedLabel(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	bare := "op://" + testVault + "/" + testItem + "/" + dsRegionB
+	targets := map[string]store.Approval{"k": {Project: "/example", Ref: bare, Account: "example"}}
+	if err := f.b.store.RefreshDisplays(targets, map[string]string{"k": "Example item / Region"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.arm()
+	label, stale := f.b.lookupDisplay(targets["k"])
+	if label != "" || !stale {
+		t.Fatalf("lookupDisplay = %q, %v; want stale", label, stale)
+	}
+	if err := f.b.store.RefreshDisplays(targets, map[string]string{}, map[string]bool{"k": true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.b.store.DisplayNames()["k"]; got != "" {
+		t.Fatalf("stale label kept: %q", got)
+	}
+	// Without drop, a failed lookup keeps the cached label.
+	if err := f.b.store.RefreshDisplays(targets, map[string]string{"k": "kept"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.store.RefreshDisplays(targets, map[string]string{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.b.store.DisplayNames()["k"]; got != "kept" {
+		t.Fatalf("label without drop = %q", got)
+	}
 }

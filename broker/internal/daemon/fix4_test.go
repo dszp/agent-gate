@@ -396,7 +396,7 @@ func TestAbsentRefIsCachedForIntakeAndDisplay(t *testing.T) {
 	for range 3 {
 		wantWord(t, <-f.request(absentRef, 0), "not_found")
 	}
-	if label := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: absentRef, Account: "example"}); label != "" {
+	if label, _ := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: absentRef, Account: "example"}); label != "" {
 		t.Fatalf("absent ref has a label %q", label)
 	}
 	if n := lookups(t, log, absentItem); n != 1 {
