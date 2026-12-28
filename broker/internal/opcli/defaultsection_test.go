@@ -225,3 +225,17 @@ func TestToIDRefMatchesFieldIDsExactly(t *testing.T) {
 		t.Fatalf("ToIDRef of a stale field ID = %q, %v; want not found", got, err)
 	}
 }
+
+// op item get resolves an item argument by ID or title. ToIDRef must not
+// print a ref to another item whose title is the requested item ID.
+func TestToIDRefChecksRequestedIDs(t *testing.T) {
+	f := newFixture(t)
+	v, i, other, fid := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("o", 26), strings.Repeat("f", 26)
+	f.put("item-get."+i+".json", `{"id":"`+other+`","title":"`+i+`","vault":{"id":"`+v+`","name":"Example vault"},"fields":[{"id":"`+fid+`","label":"x","section":{"id":"add more"},"value":"x"}]}`)
+	ctx, token := context.Background(), []byte("example-token")
+	for _, in := range []string{"op://" + v + "/" + i + "/add more/" + fid, "op://" + v + "/" + i + "/x", "op://" + v + "/" + i} {
+		if got, err := f.r.ToIDRef(ctx, token, in); !errors.Is(err, ErrNotFound) {
+			t.Errorf("ToIDRef(%q) = %q, %v; want not found", in, got, err)
+		}
+	}
+}

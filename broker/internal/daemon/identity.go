@@ -174,9 +174,9 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		}
 		target := r.ref
 		target.Vault = id
-		if b.isMissing(key.Account, target.String()) {
+		if err := b.missingErr(key.Account, target.String()); err != nil {
 			b.mu.Unlock()
-			return refFailure(opcli.ErrNotFound)
+			return refFailure(err)
 		}
 		group := r.tokenName + "\x00" + target.Vault + "\x00" + target.Item
 		j := jobs[group]
@@ -215,7 +215,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		for k, i := range j.idx {
 			if err := j.errs[k]; err != nil {
 				if absentErr(err) {
-					b.rememberMissing(j.account, j.targets[k].String(), j.gen)
+					b.rememberMissing(j.account, j.targets[k].String(), j.gen, err)
 				}
 				if failed < 0 || i < failed {
 					failed, failErr = i, err
@@ -240,17 +240,25 @@ const (
 	missingMax = 4096
 )
 
-// rememberMissing, forgetMissing and isMissing need b.mu. gen is the
+// miss is a cached lookup failure: until when, and the error to answer
+// with, so a cached ambiguity still answers ambiguous.
+type miss struct {
+	until time.Time
+	err   error
+}
+
+// rememberMissing, forgetMissing and missingErr need b.mu. gen is the
 // routeGen read before the lookup started: a result from before a token
-// was replaced or routes were rediscovered is not cached.
-func (b *broker) rememberMissing(account, ref string, gen uint64) {
+// was replaced or routes were rediscovered is not cached. err is the
+// failure to answer with; anything but an ambiguity is cached as absent.
+func (b *broker) rememberMissing(account, ref string, gen uint64, err error) {
 	if gen != b.routeGen {
 		return
 	}
 	now := time.Now()
 	if len(b.missing) >= missingMax {
-		for k, until := range b.missing {
-			if !now.Before(until) {
+		for k, m := range b.missing {
+			if !now.Before(m.until) {
 				delete(b.missing, k)
 			}
 		}
@@ -258,7 +266,10 @@ func (b *broker) rememberMissing(account, ref string, gen uint64) {
 			return
 		}
 	}
-	b.missing[refIdentity(account, ref)] = now.Add(missingTTL)
+	if !errors.Is(err, opcli.ErrAmbiguous) {
+		err = opcli.ErrNotFound
+	}
+	b.missing[refIdentity(account, ref)] = miss{now.Add(missingTTL), err}
 }
 
 func (b *broker) forgetMissing(account, ref string) { delete(b.missing, refIdentity(account, ref)) }
@@ -271,13 +282,19 @@ func (b *broker) routesChanged() {
 	clear(b.missing)
 }
 
-func (b *broker) isMissing(account, ref string) bool {
-	until, ok := b.missing[refIdentity(account, ref)]
-	if ok && !time.Now().Before(until) {
-		delete(b.missing, refIdentity(account, ref))
-		return false
+func (b *broker) isMissing(account, ref string) bool { return b.missingErr(account, ref) != nil }
+
+// missingErr returns the cached failure for a ref, or nil.
+func (b *broker) missingErr(account, ref string) error {
+	m, ok := b.missing[refIdentity(account, ref)]
+	if !ok {
+		return nil
 	}
-	return ok
+	if !time.Now().Before(m.until) {
+		delete(b.missing, refIdentity(account, ref))
+		return nil
+	}
+	return m.err
 }
 
 func absentErr(err error) bool {
@@ -380,7 +397,7 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	if err != nil {
 		if absentErr(err) {
 			b.mu.Lock()
-			b.rememberMissing(target.Account, target.Ref, gen)
+			b.rememberMissing(target.Account, target.Ref, gen, err)
 			b.mu.Unlock()
 		}
 		return ""

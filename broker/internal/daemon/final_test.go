@@ -231,7 +231,7 @@ func TestMissCacheFollowsRouteGeneration(t *testing.T) {
 	f.b.mu.Lock()
 	defer f.b.mu.Unlock()
 	gen := f.b.routeGen
-	f.b.rememberMissing("example", testRef, gen)
+	f.b.rememberMissing("example", testRef, gen, nil)
 	if !f.b.isMissing("example", testRef) {
 		t.Fatal("miss not cached")
 	}
@@ -239,7 +239,7 @@ func TestMissCacheFollowsRouteGeneration(t *testing.T) {
 	if f.b.isMissing("example", testRef) {
 		t.Fatal("miss survived a route change")
 	}
-	f.b.rememberMissing("example", testRef, gen)
+	f.b.rememberMissing("example", testRef, gen, nil)
 	if f.b.isMissing("example", testRef) {
 		t.Fatal("a lookup from before the change cached a miss")
 	}

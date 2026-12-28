@@ -420,6 +420,12 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	if d.Vault.ID == "" || d.ID == "" {
 		return "", errors.New("op item get: response lacks vault or item ID")
 	}
+	// op item get takes an item ID or a title, so an ID-shaped segment can
+	// name another item titled with it; as in resolve, a supplied ID must be
+	// the ID 1Password returns.
+	if (manifest.IsID(ref.Vault) && d.Vault.ID != ref.Vault) || (manifest.IsID(ref.Item) && d.ID != ref.Item) {
+		return "", ErrNotFound
+	}
 	if ref.Field == "" {
 		target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID}
 		if !target.IsCanonical() {

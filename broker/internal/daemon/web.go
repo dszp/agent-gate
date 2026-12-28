@@ -567,7 +567,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			b.forgetMissing(row.Account, row.Ref)
 		case refAbsent:
 			absent = append(absent, id)
-			b.rememberMissing(row.Account, row.Ref, b.routeGen)
+			b.rememberMissing(row.Account, row.Ref, b.routeGen, opcli.ErrNotFound)
 		case refNonCanonical:
 			noncanonical = append(noncanonical, id)
 		default:

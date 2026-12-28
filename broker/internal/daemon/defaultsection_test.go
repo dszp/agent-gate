@@ -150,3 +150,14 @@ func readFile(t *testing.T, path string) string {
 	}
 	return string(data)
 }
+
+// An ambiguous ref is answered from the negative cache as ambiguous, not as
+// not_found.
+func TestCachedAmbiguityStaysAmbiguous(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	for range 3 {
+		wantWord(t, <-f.request("op://Example project/Example item/Region", 0), "ambiguous")
+	}
+}
