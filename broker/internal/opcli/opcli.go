@@ -465,14 +465,13 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 		}
 		return target.String(), nil
 	}
-	// A section given as a generated ID, and a field given as a generated or
-	// built-in field ID, match by ID only, as resolve does: a stale ID is not
-	// rewritten to a field labeled with it.
-	match, err := d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
-	if err != nil {
-		return "", err
-	}
-	target, err := d.canonical(match)
+	// The field is matched exactly as resolve matches it (a generated
+	// section or field ID by ID only, a ref already in canonical form within
+	// its canonical section), so ToIDRef accepts its own output and a stale
+	// ID is not rewritten to a field labeled with it.
+	cand := ref
+	cand.Vault, cand.Item = d.Vault.ID, d.ID
+	target, err := d.resolve(cand)
 	if err != nil {
 		return "", err
 	}

@@ -301,7 +301,15 @@ func TestSharedIDAcrossCanonicalSections(t *testing.T) {
 			t.Errorf("Describe(%v) = %q, %v; want %q", got, label, err, c.desc)
 		}
 	}
-	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/default one"); err != nil || got != bare.String() {
-		t.Errorf("ToIDRef(default one) = %q, %v", got, err)
+	// ToIDRef accepts its own output, so a second --rewrite is a no-op.
+	for in, want := range map[string]string{
+		"op://Example vault/Example item/default one": bare.String(),
+		bare.String():  bare.String(),
+		inSec.String(): inSec.String(),
+		"op://Example vault/Example item/Prod/prod one": inSec.String(),
+	} {
+		if got, err := f.r.ToIDRef(ctx, token, in); err != nil || got != want {
+			t.Errorf("ToIDRef(%q) = %q, %v; want %q", in, got, err, want)
+		}
 	}
 }
