@@ -3,6 +3,8 @@ package daemon
 import (
 	"strings"
 	"testing"
+
+	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
 // Fields in the 1Password app's default "add more" section: the section ID
@@ -97,4 +99,22 @@ func TestRefIDPrintsAcceptedFormForDefaultSection(t *testing.T) {
 	// item by ID; a vault name is still refused.
 	wantWord(t, f.refID("op://Example sensitive/"+testItem+"/add more/"+dsZone), "name_ref")
 	wantWord(t, f.refID("op://Example sensitive/Example item/add more/"+dsZone), "name_ref")
+}
+
+// A ref without its generated section ID is not labeled, and is not cached
+// as missing: at intake it resolves to the ref with its section.
+func TestUnpinnedDisplayIsNotCachedMissing(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	f.arm()
+	bare := "op://" + testVault + "/" + testItem + "/" + dsRegionB
+	if label := f.b.lookupDisplay(store.Approval{Project: "/example", Ref: bare, Account: "example"}); label != "" {
+		t.Fatalf("labeled %q for a ref without its section", label)
+	}
+	f.b.mu.Lock()
+	missing := f.b.isMissing("example", bare)
+	f.b.mu.Unlock()
+	if missing {
+		t.Fatal("a ref to an existing field was cached as missing")
+	}
 }

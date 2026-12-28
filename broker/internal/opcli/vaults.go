@@ -22,6 +22,10 @@ var (
 	// ErrUnusableID means 1Password returned a vault, item or field ID that
 	// cannot be written into an op:// reference.
 	ErrUnusableID = errors.New("1Password returned an ID that cannot be used in a reference")
+	// ErrNotPinned means a field with the ref's ID exists but in a section
+	// the ref does not name. It is not an absence: the ref's requested form
+	// can still resolve to the field's canonical ref.
+	ErrNotPinned = errors.New("the field is in a section the reference does not name")
 )
 
 type vaultEntry struct {

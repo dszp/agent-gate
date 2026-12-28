@@ -304,13 +304,21 @@ func canonSection(sec string) string {
 // out a section with no generated ID can make that collision reachable.
 // Such a ref is ambiguous, so nothing is approved for it.
 func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
+	// A field without an ID would leave a ref with no field: an item-level
+	// ref, which covers the whole item.
+	if m.id == "" {
+		return manifest.Ref{}, ErrUnusableID
+	}
 	target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID, Section: canonSection(m.sec), Field: m.id}
 	if !target.IsCanonical() {
 		return manifest.Ref{}, ErrUnusableID
 	}
 	back, err := d.findField(target.Section, target.Field, true, true)
 	if err != nil || back.index != m.index || !pinned(target, back) {
-		return manifest.Ref{}, fmt.Errorf("%w: the field ID is not unique in this item; name its section by ID", ErrAmbiguous)
+		if canonSection(m.sec) != "" {
+			return manifest.Ref{}, fmt.Errorf("%w: the field ID is not unique in its section", ErrAmbiguous)
+		}
+		return manifest.Ref{}, fmt.Errorf("%w: the field ID is shared by fields with no section ID to tell them apart; give the field a unique ID", ErrAmbiguous)
 	}
 	return target, nil
 }
@@ -384,7 +392,7 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 		// section with a generated ID; describing one would label another
 		// field than the one served.
 		if ref.IsCanonical() && !pinned(ref, match) {
-			return "", "", "", ErrNotFound
+			return "", "", "", ErrNotPinned
 		}
 	}
 	if (manifest.IsID(ref.Vault) && d.Vault.ID != ref.Vault) || (manifest.IsID(ref.Item) && d.ID != ref.Item) {

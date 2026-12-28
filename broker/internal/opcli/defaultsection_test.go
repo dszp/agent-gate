@@ -124,8 +124,11 @@ func TestCanonicalWithoutSectionDoesNotReachGeneratedSection(t *testing.T) {
 	if v, err := f.r.ReadVerified(ctx, token, bare); err == nil {
 		t.Fatalf("ReadVerified served %q for a field in a generated section without its section", v)
 	}
-	if _, _, label, err := f.r.Describe(ctx, token, bare); err == nil {
-		t.Fatalf("Describe described %q for a field in a generated section without its section", label)
+	// Describe refuses to label it, but the field exists: the error must
+	// not read as absent, or the display worker would cache the ref as
+	// missing and refuse it at intake, where it resolves to its section.
+	if _, _, label, err := f.r.Describe(ctx, token, bare); !errors.Is(err, ErrNotPinned) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrAmbiguous) {
+		t.Fatalf("Describe = %q, %v; want ErrNotPinned only", label, err)
 	}
 	// Naming a non-ID section in a canonical target is never accepted.
 	if (manifest.Ref{Vault: ids.v, Item: ids.i, Section: "add more", Field: ids.a}).IsCanonical() {
@@ -184,5 +187,27 @@ func TestUnusableFieldIDIsAShapeError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "value-z") {
 		t.Fatal("error leaks a value")
+	}
+}
+
+// A field 1Password returns without an ID must not become an item-level
+// ref, which would cover the whole item in a manifest.
+func TestFieldWithoutIDIsUnusable(t *testing.T) {
+	f := newFixture(t)
+	v, i := strings.Repeat("v", 26), strings.Repeat("i", 26)
+	for _, field := range []string{
+		`{"label": "no id", "section": {"id": "add more"}, "value": "x"}`,
+		`{"id": "", "label": "no id", "value": "x"}`,
+	} {
+		doc := `{"id":"` + i + `","title":"Example item","vault":{"id":"` + v + `","name":"Example vault"},"fields":[` + field + `]}`
+		f.put("item-get.Example item.json", doc)
+		f.put("item-get."+i+".json", doc)
+		ctx, token := context.Background(), []byte("example-token")
+		if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/no id"); !errors.Is(err, ErrUnusableID) {
+			t.Errorf("%s: ToIDRef = %q, %v; want ErrUnusableID", field, got, err)
+		}
+		if got, err := f.r.Resolve(ctx, token, manifest.Ref{Vault: v, Item: i, Field: "no id"}); !errors.Is(err, ErrUnusableID) {
+			t.Errorf("%s: Resolve = %v, %v; want ErrUnusableID", field, got, err)
+		}
 	}
 }
