@@ -336,6 +336,14 @@ func TestAddedDefaultSectionFieldDoesNotCaptureRequest(t *testing.T) {
 		if got, err := f.r.Resolve(ctx, token, req); !errors.Is(err, ErrAmbiguous) {
 			t.Errorf("after adding %s: Resolve = %v, %v; want ambiguous", added, got, err)
 		}
+		// A section-less target is refused by serving and display alike,
+		// not only by resolution.
+		if val, err := f.r.ReadVerified(ctx, token, req); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("after adding %s: ReadVerified(section-less) = %q, %v; want ambiguous", added, val, err)
+		}
+		if _, _, label, err := f.r.Describe(ctx, token, req); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("after adding %s: Describe(section-less) = %q, %v; want ambiguous", added, label, err)
+		}
 		// The approval for the generated-section field still serves it.
 		if val, err := f.r.ReadVerified(ctx, token, manifest.Ref{Vault: v, Item: i, Section: sec, Field: "client-id"}); err != nil || string(val) != "legit" {
 			t.Errorf("after adding %s: ReadVerified = %q, %v", added, val, err)
