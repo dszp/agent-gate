@@ -97,6 +97,18 @@ func TestDefaultSectionAmbiguityFailsClosed(t *testing.T) {
 			t.Errorf("%s: Resolve = %v, %v; want ambiguous", name, got, err)
 		}
 	}
+	// Refs that pick one field by a section name or a label, but whose
+	// canonical form would also name another field with the same ID: no
+	// approval may be recorded for them.
+	for name, r := range map[string]manifest.Ref{
+		"default section by name, shared field ID": {Vault: ids.v, Item: ids.i, Section: "add more", Field: "client-id"},
+		"label of a field with a shared ID":        {Vault: ids.v, Item: ids.i, Field: "client two"},
+		"odd section by name, shared field ID":     {Vault: ids.v, Item: ids.i, Section: "x/y", Field: "client-id"},
+	} {
+		if got, err := f.r.Resolve(ctx, token, r); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("%s: Resolve = %v, %v; want ambiguous", name, got, err)
+		}
+	}
 	if _, err := f.r.ReadVerified(ctx, token, manifest.Ref{Vault: ids.v, Item: ids.i, Field: "client-id"}); err == nil {
 		t.Error("ReadVerified served a field ID found in two sections")
 	}
@@ -149,6 +161,7 @@ func TestToIDRefDropsSectionWithoutID(t *testing.T) {
 		}
 	}
 	for _, in := range []string{
+		"op://Example vault/Example item/" + ids.s + "/region", // region is not in section s
 		"op://Example vault/Example item/api key",
 		"op://Example vault/Example item/add more/api key",
 		"op://Example vault/Example item/client one",

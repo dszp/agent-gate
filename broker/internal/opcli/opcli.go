@@ -298,11 +298,19 @@ func canonSection(sec string) string {
 
 // canonical builds the canonical ref for a matched field, or fails with
 // ErrUnusableID when 1Password returned an ID that cannot be written into
-// a reference.
+// a reference. The ref must name exactly the matched field the way serving
+// matches it (by ID only, section pinned): a field picked by its label or
+// by a section name can share its ID with a field elsewhere, and leaving
+// out a section with no generated ID can make that collision reachable.
+// Such a ref is ambiguous, so nothing is approved for it.
 func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 	target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID, Section: canonSection(m.sec), Field: m.id}
 	if !target.IsCanonical() {
 		return manifest.Ref{}, ErrUnusableID
+	}
+	back, err := d.findField(target.Section, target.Field, true, true)
+	if err != nil || back.index != m.index || !pinned(target, back) {
+		return manifest.Ref{}, fmt.Errorf("%w: the field ID is not unique in this item; name its section by ID", ErrAmbiguous)
 	}
 	return target, nil
 }
@@ -411,21 +419,13 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 		}
 		return target.String(), nil
 	}
-	match, err := d.findField(ref.Section, ref.Field, false, false)
+	// A section given as a generated ID matches by ID only, as resolve does.
+	match, err := d.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), false)
 	if err != nil {
 		return "", err
 	}
 	target, err := d.canonical(match)
 	if err != nil {
-		return "", err
-	}
-	// The printed ref must resolve to itself from the same response:
-	// leaving out a section can make a field ID that is unique in its
-	// section match a field elsewhere too.
-	if back, err := d.resolve(target); err != nil || back != target {
-		if err == nil {
-			err = ErrNotFound
-		}
 		return "", err
 	}
 	return target.String(), nil
