@@ -155,7 +155,7 @@ func requestedRefs(req rpc.Req, p *manifest.Project, vaultPassword string) ([]re
 	sort.Strings(raw)
 	out := make([]refRequest, 0, len(raw))
 	for _, s := range slices.Compact(raw) {
-		if len(s) > 256 {
+		if len(s) > manifest.MaxRefBytes {
 			return nil, failure(rpc.WordBadRequest, "reference exceeds 256 bytes")
 		}
 		r, err := manifest.ParseRef(s)

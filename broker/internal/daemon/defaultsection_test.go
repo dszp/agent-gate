@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ var (
 	dsRegionA = strings.Repeat("g", 26) // "Region", default section
 	dsRegionB = strings.Repeat("h", 26) // "Region", section labeled "add more"
 	dsSection = strings.Repeat("k", 26)
+	dsDup     = strings.Repeat("m", 26) // in the default section and in section "x"
 	dsZoneRef = "op://" + testVault + "/" + testItem + "/" + dsZone
 )
 
@@ -26,7 +28,9 @@ func (f *fixture) defaultSectionOp() {
 		`{"id":"password","label":"Password","value":"example-value"},` +
 		`{"id":"` + dsZone + `","label":"Zone","section":{"id":"add more"},"value":"example-value"},` +
 		`{"id":"` + dsRegionA + `","label":"Region","section":{"id":"add more"},"value":"decoy-1"},` +
-		`{"id":"` + dsRegionB + `","label":"Region","section":{"id":"` + dsSection + `","label":"add more"},"value":"decoy-2"}]}`
+		`{"id":"` + dsRegionB + `","label":"Region","section":{"id":"` + dsSection + `","label":"add more"},"value":"decoy-2"},` +
+		`{"id":"` + dsDup + `","label":"Dup one","section":{"id":"add more"},"value":"decoy-3"},` +
+		`{"id":"` + dsDup + `","label":"Dup two","section":{"id":"x"},"value":"decoy-4"}]}`
 	putFile(f.t, f.b.cfg.OpBin, `#!/bin/sh
 case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
 vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"}]';;
@@ -160,4 +164,19 @@ func TestCachedAmbiguityStaysAmbiguous(t *testing.T) {
 	for range 3 {
 		wantWord(t, <-f.request("op://Example project/Example item/Region", 0), "ambiguous")
 	}
+}
+
+// A sealed broker queues an ID-only ref unverified; approval looks it up.
+// An ambiguity found then is refused, and cached so it answers ambiguous.
+func TestApprovalTimeAmbiguityIsCachedAsAmbiguous(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	dup := "op://" + testVault + "/" + testItem + "/" + dsDup
+	putFile(t, f.manifest, `{"secrets":["`+dup+`"]}`, 0600)
+	ids := f.pendingIDs(dup)
+	w := f.finish(f.key(), f.page("/api/begin", map[string]any{"approve": ids, "arm": "1h"}), nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("finish: %d %s", w.Code, w.Body.String())
+	}
+	wantWord(t, <-f.request(dup, 0), "ambiguous")
 }

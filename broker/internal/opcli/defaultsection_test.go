@@ -239,3 +239,29 @@ func TestToIDRefChecksRequestedIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalEdgeShapes(t *testing.T) {
+	f := newFixture(t)
+	v, i, fid := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("f", 26)
+	long := strings.Repeat("é", 100) // 100 runes, 200 bytes: the ref passes 256 bytes
+	doc := `{"id":"` + i + `","title":"Example item","vault":{"id":"` + v + `","name":"Example vault"},"fields":[` +
+		`{"id":"` + long + `","label":"long","section":{"id":"add more"},"value":"x"},` +
+		`{"id":"` + fid + `","label":"labeled","section":{"label":"Prod"},"value":"y"}]}`
+	f.put("item-get."+i+".json", doc)
+	f.put("item-get.Example item.json", doc)
+	ctx, token := context.Background(), []byte("example-token")
+	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/long"); !errors.Is(err, ErrUnusableID) {
+		t.Errorf("ToIDRef of an over-long ref = %q, %v; want ErrUnusableID", got, err)
+	}
+	// A section with a label and no ID is picked by its label, and left out.
+	want := manifest.Ref{Vault: v, Item: i, Field: fid}
+	if got, err := f.r.Resolve(ctx, token, manifest.Ref{Vault: v, Item: i, Section: "Prod", Field: "labeled"}); err != nil || got != want {
+		t.Errorf("Resolve of a labeled section without an ID = %v, %v; want %v", got, err, want)
+	}
+	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/Prod/labeled"); err != nil || got != want.String() {
+		t.Errorf("ToIDRef of a labeled section without an ID = %q, %v", got, err)
+	}
+	if v, err := f.r.ReadVerified(ctx, token, want); err != nil || string(v) != "y" {
+		t.Errorf("ReadVerified = %q, %v", v, err)
+	}
+}

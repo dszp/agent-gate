@@ -54,6 +54,9 @@ func ParseRef(s string) (Ref, error) {
 	return Ref{}, unsupported("reference %q must have 2 to 4 segments after op://", s)
 }
 
+// MaxRefBytes is the longest ref the broker accepts from a client.
+const MaxRefBytes = 256
+
 var idRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
 
 // builtinFields are the fixed field IDs of 1Password's built-in fields. The

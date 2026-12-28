@@ -310,7 +310,7 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 		return manifest.Ref{}, ErrUnusableID
 	}
 	target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID, Section: canonSection(m.sec), Field: m.id}
-	if !target.IsCanonical() {
+	if !target.IsCanonical() || len(target.String()) > manifest.MaxRefBytes {
 		return manifest.Ref{}, ErrUnusableID
 	}
 	back, err := d.findField(target.Section, target.Field, true, true)
@@ -495,9 +495,6 @@ func (doc *itemDoc) resolve(ref manifest.Ref) (manifest.Ref, error) {
 	match, err := doc.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
 	if err != nil {
 		return manifest.Ref{}, err
-	}
-	if ref.Section != "" && match.sec == "" {
-		return manifest.Ref{}, ErrNotFound
 	}
 	// The field ID is the one 1Password returned, so a template-chosen ID
 	// such as client-id is trusted; vault, item and a generated section ID
