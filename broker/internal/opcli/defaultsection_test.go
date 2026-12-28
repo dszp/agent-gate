@@ -253,6 +253,14 @@ func TestCanonicalEdgeShapes(t *testing.T) {
 	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/long"); !errors.Is(err, ErrUnusableID) {
 		t.Errorf("ToIDRef of an over-long ref = %q, %v; want ErrUnusableID", got, err)
 	}
+	// Serving is not capped: a short ref by label still resolves and reads.
+	got, err := f.r.Resolve(ctx, token, manifest.Ref{Vault: v, Item: i, Field: "long"})
+	if err != nil || got.Field != long {
+		t.Fatalf("Resolve by label of a long-ID field = %v, %v", got, err)
+	}
+	if val, err := f.r.ReadVerified(ctx, token, got); err != nil || string(val) != "x" {
+		t.Errorf("ReadVerified of a long-ID field = %q, %v", val, err)
+	}
 	// A section with a label and no ID is picked by its label, and left out.
 	want := manifest.Ref{Vault: v, Item: i, Field: fid}
 	if got, err := f.r.Resolve(ctx, token, manifest.Ref{Vault: v, Item: i, Section: "Prod", Field: "labeled"}); err != nil || got != want {

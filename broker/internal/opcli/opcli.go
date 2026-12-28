@@ -327,7 +327,7 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 		return manifest.Ref{}, ErrUnusableID
 	}
 	target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID, Section: canonSection(m.sec), Field: m.id}
-	if !target.IsCanonical() || len(target.String()) > manifest.MaxRefBytes {
+	if !target.IsCanonical() {
 		return manifest.Ref{}, ErrUnusableID
 	}
 	back, err := d.findCanonical(target)
@@ -502,6 +502,12 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	target, err := d.resolve(cand)
 	if err != nil {
 		return "", err
+	}
+	// A printed ref must fit what the socket accepts. Serving has no such
+	// limit on the canonical form: a short ref to a field with a long
+	// template ID resolves and is approved by that identity.
+	if len(target.String()) > manifest.MaxRefBytes {
+		return "", fmt.Errorf("%w: the ID form is longer than %d bytes; give the field a shorter ID", ErrUnusableID, manifest.MaxRefBytes)
 	}
 	return target.String(), nil
 }
