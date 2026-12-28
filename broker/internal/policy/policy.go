@@ -196,7 +196,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 			return refuse(WordUnsupported, "projects may only read, inject or run")
 		}
 		if cfg.RequireIDRefs && !req.Ref.HasIDPath() {
-			return refuse(WordNameRef, "use IDs, not names")
+			return refuse(WordNameRef, req.Ref.NameRefDetail())
 		}
 	}
 
@@ -214,7 +214,7 @@ func Decide(req Request, d Deps, items config.Items, cfg *config.Config, now tim
 	// accepted at all. A field name is fine: items are matched by vault and
 	// item ID, and approvals bind to the resolved field ID.
 	if !req.Ref.HasIDPath() && (res.tok.Set == setSensitive || idx.hasVault(res.vaultID)) {
-		return res.refuse(WordNameRef, "use IDs, not names")
+		return res.refuse(WordNameRef, req.Ref.NameRefDetail())
 	}
 
 	item := idx.lookup(res.vaultID, target.Item)

@@ -19,6 +19,9 @@ var (
 	ErrAmbiguous = errors.New("vault name matches more than one token")
 	// ErrNotFound means no token can see a vault by that name.
 	ErrNotFound = errors.New("vault not found")
+	// ErrUnusableID means 1Password returned a vault, item or field ID that
+	// cannot be written into an op:// reference.
+	ErrUnusableID = errors.New("1Password returned an ID that cannot be used in a reference")
 )
 
 type vaultEntry struct {

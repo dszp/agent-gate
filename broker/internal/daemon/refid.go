@@ -106,7 +106,8 @@ func (b *broker) takeRefIDBudget(caller audit.Caller, n int) bool {
 }
 
 func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, ref manifest.Ref, project *manifest.Project) (string, rpc.Resp) {
-	idPath := ref.HasIDPath()
+	// Both are read before ref.Vault is replaced by the vault's ID.
+	idPath, sectionOnly := ref.HasIDPath(), ref.OnlySectionIsName()
 	b.mu.Lock()
 	v := accountVaults{vaults{b.names}, req.Account, b.writeRoutes}
 	vaultID := ref.Vault
@@ -130,9 +131,13 @@ func (b *broker) refID(ctx context.Context, caller audit.Caller, req rpc.Req, re
 	ref.Vault = vaultID
 	sensitive := key.Set == "sensitive" || b.names.SensitiveVaults[vaultID]
 	switch {
-	case sensitive && !idPath:
+	// A section name, like a field name, only picks a field within the one
+	// item the IDs fix, so ref-id takes it: that is how a ref in the form
+	// earlier releases printed for the default "add more" section is
+	// converted. Serving still requires the section by ID (HasIDPath).
+	case sensitive && !idPath && !sectionOnly:
 		b.mu.Unlock()
-		return "", failure("name_ref", "a sensitive vault takes IDs for the vault and item; only the field may be a name")
+		return "", failure("name_ref", "a sensitive vault takes IDs for the vault and item; only the section and field may be names")
 	case sensitive && !b.mayResolveName(caller.Remote, key, vaultID, ref.Item, project, project != nil):
 		b.mu.Unlock()
 		return "", failure("locked", "the item must be configured for this project and unlocked")

@@ -126,7 +126,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		if inProject {
 			if cfg.RequireIDRefs && !r.ref.HasIDPath() {
 				b.mu.Unlock()
-				return failure("name_ref", "use IDs, not names")
+				return failure("name_ref", r.ref.NameRefDetail())
 			}
 			if req.Op != "check" && !idOnly && (strings.TrimSpace(req.Reason) == "" || utf8.RuneCountInString(req.Reason) > cfg.ReasonMax) {
 				b.mu.Unlock()
@@ -154,7 +154,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		if !idOnly {
 			if !r.ref.HasIDPath() && (b.names.SensitiveVaults[id] || key.Set == "sensitive") {
 				b.mu.Unlock()
-				return failure("name_ref", "use IDs, not names")
+				return failure("name_ref", r.ref.NameRefDetail())
 			}
 			if !b.mayResolveName(origin, key, id, r.ref.Item, project, inProject) {
 				b.mu.Unlock()
@@ -290,6 +290,8 @@ func opFailureWord(err error) string {
 		return "not_found"
 	case errors.Is(err, opcli.ErrAmbiguous):
 		return "ambiguous"
+	case errors.Is(err, opcli.ErrUnusableID):
+		return "unsupported"
 	default:
 		return "unavailable"
 	}
@@ -300,6 +302,9 @@ func opFailure(err error) rpc.Resp {
 }
 
 func refFailure(err error) rpc.Resp {
+	if errors.Is(err, opcli.ErrUnusableID) {
+		return failure("unsupported", err.Error())
+	}
 	return failure(opFailureWord(err), "could not verify the 1Password reference")
 }
 

@@ -280,6 +280,40 @@ type fieldMatch struct {
 	index          int
 }
 
+// canonSection is the section segment of a field's canonical ref: the
+// section's ID when 1Password generated it (26 characters), and nothing
+// otherwise. The 1Password app files custom fields added without a named
+// section under a section whose ID is "add more", with no label; other
+// section IDs that are not generated IDs can hold any text, a slash
+// included, so they never go into a ref. A canonical ref without a section
+// therefore names a field by its ID among the fields that have no section
+// or a section with no generated ID, and findField's ambiguity check keeps
+// that unique.
+func canonSection(sec string) string {
+	if manifest.IsID(sec) {
+		return sec
+	}
+	return ""
+}
+
+// canonical builds the canonical ref for a matched field, or fails with
+// ErrUnusableID when 1Password returned an ID that cannot be written into
+// a reference.
+func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
+	target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID, Section: canonSection(m.sec), Field: m.id}
+	if !target.IsCanonical() {
+		return manifest.Ref{}, ErrUnusableID
+	}
+	return target, nil
+}
+
+// pinned reports whether a matched field is the one a canonical ref names:
+// a canonical ref carries a section exactly when the field's section has a
+// generated ID.
+func pinned(target manifest.Ref, m fieldMatch) bool {
+	return canonSection(m.sec) == target.Section
+}
+
 func (d *itemDoc) findField(section, name string, exactSection, exactField bool) (fieldMatch, error) {
 	var hits []fieldMatch
 	for i, f := range d.Fields {
@@ -338,6 +372,12 @@ func (r Runner) Describe(ctx context.Context, token []byte, ref manifest.Ref) (v
 		if err != nil {
 			return "", "", "", err
 		}
+		// A canonical ref without a section does not name a field in a
+		// section with a generated ID; describing one would label another
+		// field than the one served.
+		if ref.IsCanonical() && !pinned(ref, match) {
+			return "", "", "", ErrNotFound
+		}
 	}
 	if (manifest.IsID(ref.Vault) && d.Vault.ID != ref.Vault) || (manifest.IsID(ref.Item) && d.ID != ref.Item) {
 		return "", "", "", ErrNotFound
@@ -364,18 +404,31 @@ func (r Runner) ToIDRef(ctx context.Context, token []byte, nameRef string) (stri
 	if d.Vault.ID == "" || d.ID == "" {
 		return "", errors.New("op item get: response lacks vault or item ID")
 	}
-	out := "op://" + d.Vault.ID + "/" + d.ID
 	if ref.Field == "" {
-		return out, nil
+		target := manifest.Ref{Vault: d.Vault.ID, Item: d.ID}
+		if !target.IsCanonical() {
+			return "", ErrUnusableID
+		}
+		return target.String(), nil
 	}
 	match, err := d.findField(ref.Section, ref.Field, false, false)
 	if err != nil {
 		return "", err
 	}
-	if match.sec != "" {
-		out += "/" + match.sec
+	target, err := d.canonical(match)
+	if err != nil {
+		return "", err
 	}
-	return out + "/" + match.id, nil
+	// The printed ref must resolve to itself from the same response:
+	// leaving out a section can make a field ID that is unique in its
+	// section match a field elsewhere too.
+	if back, err := d.resolve(target); err != nil || back != target {
+		if err == nil {
+			err = ErrNotFound
+		}
+		return "", err
+	}
+	return target.String(), nil
 }
 
 // Resolve verifies the returned vault and every supplied ID. It retains the
@@ -416,20 +469,24 @@ func (doc *itemDoc) resolve(ref manifest.Ref) (manifest.Ref, error) {
 	if doc.Vault.ID != ref.Vault || (manifest.IsID(ref.Item) && doc.ID != ref.Item) {
 		return manifest.Ref{}, ErrNotFound
 	}
-	target := manifest.Ref{Vault: doc.Vault.ID, Item: doc.ID}
-	if ref.Field != "" {
-		match, err := doc.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
-		if err != nil {
-			return manifest.Ref{}, err
+	if ref.Field == "" {
+		target := manifest.Ref{Vault: doc.Vault.ID, Item: doc.ID}
+		if ref.Section != "" || !target.IsCanonical() {
+			return manifest.Ref{}, ErrUnusableID
 		}
-		target.Section, target.Field = match.sec, match.id
+		return target, nil
+	}
+	match, err := doc.findField(ref.Section, ref.Field, manifest.IsID(ref.Section), manifest.IsFieldID(ref.Field))
+	if err != nil {
+		return manifest.Ref{}, err
+	}
+	if ref.Section != "" && match.sec == "" {
+		return manifest.Ref{}, ErrNotFound
 	}
 	// The field ID is the one 1Password returned, so a template-chosen ID
-	// such as client-id is trusted; vault, item and section stay 26-char IDs.
-	if !target.IsCanonical() || (ref.Section != "" && target.Section == "") {
-		return manifest.Ref{}, errors.New("op item get: invalid canonical reference")
-	}
-	return target, nil
+	// such as client-id is trusted; vault, item and a generated section ID
+	// are 26-char IDs, and any other section is left out (canonSection).
+	return doc.canonical(match)
 }
 
 // ReadVerified extracts the value from the same item response that proves
@@ -489,7 +546,7 @@ func (r Runner) ReadVerifiedItem(ctx context.Context, token []byte, targets []ma
 	}
 	for i, target := range targets {
 		match, err := doc.findField(target.Section, target.Field, true, true)
-		if err == nil && match.sec != target.Section {
+		if err == nil && !pinned(target, match) {
 			err = ErrNotFound
 		}
 		if err != nil {

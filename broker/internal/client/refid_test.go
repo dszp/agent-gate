@@ -117,3 +117,31 @@ func TestRefIDKeepFieldKeepsTheFieldName(t *testing.T) {
 		t.Fatalf("rewritten: %q", got)
 	}
 }
+
+// A field in a section with no generated ID, such as the 1Password app's
+// default "add more" section, has an ID form without its section. A file
+// holding that section by name, including the form earlier releases
+// printed, is rewritten to the form opgate serves.
+func TestRefIDRewriteDefaultSectionRefs(t *testing.T) {
+	v, i, fid := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("f", 26)
+	want := "op://" + v + "/" + i + "/" + fid
+	old := "op://" + v + "/" + i + "/add more/" + fid
+	h := &idHandler{ids: map[string]string{
+		"op://Example vault/Example item/add more/Zone": want,
+		old: want,
+	}}
+	sock := serve(t, h)
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	os.WriteFile(path, []byte("A=op://Example vault/Example item/add more/Zone\nB=\""+old+"\"\n"), 0o600)
+	if r := do(t, sock, dir, nil, "", "ref-id", "--rewrite", ".env"); r.code != 0 {
+		t.Fatalf("rewrite exit %d: %s", r.code, r.err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "A="+want+"\nB=\""+want+"\"\n" {
+		t.Fatalf("rewritten: %q", got)
+	}
+	r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", "op://Example vault/Example item/add more/Zone")
+	if r.code == 0 || !strings.Contains(r.err, "cannot be kept") {
+		t.Fatalf("--keep-field with a dropped section = %d %q %q", r.code, r.stdout, r.err)
+	}
+}

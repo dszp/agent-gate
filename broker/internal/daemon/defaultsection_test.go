@@ -1,0 +1,100 @@
+package daemon
+
+import (
+	"strings"
+	"testing"
+)
+
+// Fields in the 1Password app's default "add more" section: the section ID
+// is "add more", not a generated ID, so a canonical ref leaves it out. A
+// second section, with a generated ID, is labeled "add more".
+var (
+	dsZone    = strings.Repeat("f", 26) // "Zone", default section
+	dsRegionA = strings.Repeat("g", 26) // "Region", default section
+	dsRegionB = strings.Repeat("h", 26) // "Region", section labeled "add more"
+	dsSection = strings.Repeat("k", 26)
+	dsZoneRef = "op://" + testVault + "/" + testItem + "/" + dsZone
+)
+
+func (f *fixture) defaultSectionOp() {
+	f.t.Helper()
+	item := `{"id":"` + testItem + `","vault":{"id":"%s"},"title":"Example item","fields":[` +
+		`{"id":"password","label":"Password","value":"example-value"},` +
+		`{"id":"` + dsZone + `","label":"Zone","section":{"id":"add more"},"value":"example-value"},` +
+		`{"id":"` + dsRegionA + `","label":"Region","section":{"id":"add more"},"value":"decoy-1"},` +
+		`{"id":"` + dsRegionB + `","label":"Region","section":{"id":"` + dsSection + `","label":"add more"},"value":"decoy-2"}]}`
+	putFile(f.t, f.b.cfg.OpBin, `#!/bin/sh
+case "$1:$OP_SERVICE_ACCOUNT_TOKEN" in
+vault:project-token) printf '[{"id":"`+testVault+`","name":"Example project"}]';;
+vault:sensitive-token) printf '[{"id":"`+testSensitive+`","name":"Example sensitive"}]';;
+item:*) if [ "$2" != "get" ]; then exit 1; fi
+        printf '`+item+`' "${4#--vault=}";;
+*) exit 1;;
+esac
+`, 0700)
+}
+
+func TestDefaultSectionFieldInProjectManifest(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	putFile(t, f.manifest, `{"secrets":["`+dsZoneRef+`"]}`, 0600)
+	f.arm()
+	r := <-f.request(dsZoneRef, 0)
+	wantWord(t, r, "not_approved")
+	rows := f.b.store.Pending()
+	if len(rows) != 1 || rows[0].Ref != dsZoneRef || !rows[0].VerifiedRef {
+		t.Fatalf("pending rows %+v; want one verified row for %s", rows, dsZoneRef)
+	}
+	f.approve(f.key(), map[string]any{"approve": []string{r.RequestID}}, nil)
+	wantValue(t, <-f.request(dsZoneRef, 0))
+
+	// The section in a ref is a name unless it is a generated ID, and the
+	// refusal says which form to use.
+	withSection := "op://" + testVault + "/" + testItem + "/add more/" + dsZone
+	putFile(t, f.manifest, `{"secrets":["`+withSection+`"]}`, 0600)
+	r = <-f.request(withSection, 0)
+	wantWord(t, r, "name_ref")
+	if !strings.Contains(r.Detail, "op://<vault id>/<item id>/<field id>") {
+		t.Fatalf("name_ref detail %q gives no usable form", r.Detail)
+	}
+}
+
+func TestDefaultSectionFieldUnderOpenAccess(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
+	wantValue(t, <-f.request("op://Example project/Example item/Zone", 0))
+	wantValue(t, <-f.request("op://Example project/Example item/add more/Zone", 0))
+	wantValue(t, <-f.request(dsZoneRef, 0))
+	// "add more" names the default section and the section labeled so.
+	wantWord(t, <-f.request("op://Example project/Example item/add more/Region", 0), "ambiguous")
+	wantWord(t, <-f.request("op://Example project/Example item/Region", 0), "ambiguous")
+	// A field in the generated-ID section is reached with its section only.
+	if r := <-f.request("op://Example project/Example item/"+dsSection+"/Region", 0); !r.OK || string(r.Out) != "decoy-2" {
+		t.Fatalf("generated section field = %+v", r)
+	}
+}
+
+func TestRefIDPrintsAcceptedFormForDefaultSection(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	f.arm()
+	for _, in := range []string{
+		"op://Example project/Example item/Zone",
+		"op://Example project/Example item/add more/Zone",
+		// The form earlier releases printed.
+		"op://" + testVault + "/" + testItem + "/add more/" + dsZone,
+	} {
+		if r := f.refID(in); !r.OK || string(r.Out) != dsZoneRef+"\n" {
+			t.Fatalf("ref-id %q = %+v %q; want %s", in, r, r.Out, dsZoneRef)
+		}
+	}
+	wantWord(t, f.refID("op://Example project/Example item/add more/Region"), "ambiguous")
+	if r := f.refID("op://Example project/Example item/" + dsSection + "/Region"); !r.OK || string(r.Out) != "op://"+testVault+"/"+testItem+"/"+dsSection+"/"+dsRegionB+"\n" {
+		t.Fatalf("ref-id generated section = %+v %q", r, r.Out)
+	}
+	// In a sensitive vault a section name is taken only with the vault and
+	// item by ID; a vault name is still refused.
+	wantWord(t, f.refID("op://Example sensitive/"+testItem+"/add more/"+dsZone), "name_ref")
+	wantWord(t, f.refID("op://Example sensitive/Example item/add more/"+dsZone), "name_ref")
+}

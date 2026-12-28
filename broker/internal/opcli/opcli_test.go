@@ -289,15 +289,20 @@ const itemJSON = `{
 
 func TestToIDRef(t *testing.T) {
 	f := newFixture(t)
-	f.put("item-get.Example Service.json", itemJSON)
+	// ToIDRef prints only refs opgate accepts, so this fixture uses
+	// generated-shape IDs where itemJSON uses short placeholders.
+	v, i := strings.Repeat("v", 26), strings.Repeat("i", 26)
+	sa, sb := strings.Repeat("a", 26), strings.Repeat("b", 26)
+	f.put("item-get.Example Service.json", strings.NewReplacer(`"v-1"`, `"`+v+`"`, `"item-id-1"`, `"`+i+`"`, `"sec-a"`, `"`+sa+`"`, `"sec-b"`, `"`+sb+`"`).Replace(itemJSON))
 	tok := []byte("ops_abcdefgh1234")
+	base := "op://" + v + "/" + i
 	cases := map[string]string{
-		"op://Example Vault/Example Service":                 "op://v-1/item-id-1",
-		"op://Example Vault/Example Service/password":        "op://v-1/item-id-1/password",
-		"op://Example Vault/Example Service/username":        "op://v-1/item-id-1/username",
-		"op://Example Vault/Example Service/Prod/token":      "op://v-1/item-id-1/sec-a/f-token-a",
-		"op://Example Vault/Example Service/Staging/token":   "op://v-1/item-id-1/sec-b/f-token-b",
-		"op://Example Vault/Example Service/sec-a/f-token-a": "op://v-1/item-id-1/sec-a/f-token-a",
+		"op://Example Vault/Example Service":                      base,
+		"op://Example Vault/Example Service/password":             base + "/password",
+		"op://Example Vault/Example Service/username":             base + "/username",
+		"op://Example Vault/Example Service/Prod/token":           base + "/" + sa + "/f-token-a",
+		"op://Example Vault/Example Service/Staging/token":        base + "/" + sb + "/f-token-b",
+		"op://Example Vault/Example Service/" + sa + "/f-token-a": base + "/" + sa + "/f-token-a",
 	}
 	for in, want := range cases {
 		got, err := f.r.ToIDRef(context.Background(), tok, in)

@@ -4,6 +4,17 @@ This file records notable changes to agent-gate and opgate. Versions follow [Sem
 
 Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag signing. To check a tag, run `git tag -v vX.Y.Z`. To install a release, pass the commit the tag points to: `git rev-parse vX.Y.Z^{commit}`.
 
+## Unreleased
+
+### Fixes
+
+- **Fields in the 1Password app's default section can be served.** The app puts a custom field added without a named section in a section whose ID is `add more`. opgate refused every form of such a ref: `op://<vault>/<item>/<field>` answered `unavailable`, and the `op://<vault>/<item>/add more/<field>` form that `opgate ref-id` printed answered `name_ref`. A section now appears in a reference only by its generated 26-character ID. A field in any other section is named by its ID alone, which `ref-id` prints and `ref-id --rewrite` converts to. A field ID found in more than one such place is refused as `ambiguous`.
+- A ref refused as `name_ref` only because of its section says which form to use. A field ID that 1Password returns in a form a reference can't hold answers `unsupported` with that reason, not `unavailable`.
+
+**Before upgrading:**
+- Approvals and manifests need no change: no approval could be recorded for such a field before. An approved ref without a section now also serves a field with that ID in a section without a generated ID, if no other field has the ID there. Refs naming a section by its 26-character ID mean what they did.
+- Files that hold the `add more` form from `ref-id` need `opgate ref-id --rewrite <file>` once.
+
 ## 0.2.0 — 2026-12-26
 
 This release adds minted Cloudflare tokens and fixes the findings of two security reviews. Read each section's **Before upgrading** list.

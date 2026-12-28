@@ -104,6 +104,22 @@ func (r Ref) HasIDPath() bool {
 	return r.Section == "" || idRe.MatchString(r.Section)
 }
 
+// OnlySectionIsName reports whether r names its vault and item by ID and
+// its section by something that is not a generated ID.
+func (r Ref) OnlySectionIsName() bool {
+	return idRe.MatchString(r.Vault) && idRe.MatchString(r.Item) && r.Section != "" && !idRe.MatchString(r.Section)
+}
+
+// NameRefDetail is the detail of a name_ref refusal for r. A ref whose only
+// name is its section gets the form that works: a section with no generated
+// ID, such as the 1Password app's default "add more" section, is left out.
+func (r Ref) NameRefDetail() string {
+	if r.OnlySectionIsName() {
+		return "use IDs, not names; name a field in a section with no ID (such as \"add more\") as op://<vault id>/<item id>/<field id>, or run opgate ref-id"
+	}
+	return "use IDs, not names"
+}
+
 // IsCanonical reports whether r has the shape of an identity the broker
 // verified against 1Password: vault, item and any section by generated ID,
 // and the field by the ID 1Password returned, whatever its shape. Consumers
