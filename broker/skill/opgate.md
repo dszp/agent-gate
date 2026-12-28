@@ -125,6 +125,8 @@ To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name
 
 A field created from an item JSON template keeps the ID the template chose, such as `client-id`, and `ref-id` prints that ID.
 
+A ref names a section only by its 26-character ID. Custom fields added in the 1Password app without a named section sit in a section whose ID is `add more`; name those fields without a section: `op://<vaultid>/<itemid>/<fieldid>`. `ref-id` prints that form, and `ref-id --rewrite` converts an `op://<vaultid>/<itemid>/add more/<fieldid>` ref to it. `--keep-field` can't keep a field name looked up in such a section and fails instead.
+
 Before saving a field name into a project file with `--keep-field`, ask the user whether that name is fine to commit. A field name rarely says more than the setting it fills (`API_KEY=op://…/API key`), but a name such as `Acme prod root token` can identify a customer or system. Without `--keep-field`, `ref-id` writes the field ID, which says nothing.
 
 ## Projects

@@ -99,12 +99,9 @@ func (s *session) rewriteRefs(req rpc.Req, o opts, path string, keepField bool) 
 		if err := s.simple(r, o, false, func(resp rpc.Resp) error { out = resp.Out; return nil }); err != nil {
 			return err
 		}
-		if keepField {
-			kept, err := keepFields(part, out)
-			if err != nil {
-				return err
-			}
-			out = kept
+		out, err := finalRefs(part, out, keepField)
+		if err != nil {
+			return err
 		}
 		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 		if len(lines) != len(part) {
@@ -156,6 +153,26 @@ func (s *session) rewriteRefs(req rpc.Req, o opts, path string, keepField bool) 
 	return nil
 }
 
+// finalRefs is the output of ref-id for refs in: the broker's ID forms, with
+// the original field names back when keep is set. Each must fit the bytes a
+// request may carry, or it could not be used once printed; the check comes
+// after --keep-field, which can shorten a long field ID to its name.
+func finalRefs(in []string, out []byte, keep bool) ([]byte, error) {
+	if keep {
+		kept, err := keepFields(in, out)
+		if err != nil {
+			return nil, err
+		}
+		out = kept
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+		if len(line) > manifest.MaxRefBytes {
+			return nil, fail("unsupported", "reference %d: its ID form is longer than %d bytes; give the field a shorter ID, or use --keep-field", i+1, manifest.MaxRefBytes)
+		}
+	}
+	return out, nil
+}
+
 // keepFields puts each input ref's own field segment back on its ID form:
 // vault, item and section stay IDs, and the field keeps the name the caller
 // wrote (op://<vaultid>/<itemid>[/<sectionid>]/<field name>). The broker
@@ -172,7 +189,17 @@ func keepFields(in []string, out []byte) ([]byte, error) {
 		if err1 != nil || err2 != nil {
 			return nil, fail("internal", "ref-id returned an invalid reference")
 		}
+		// A section with no generated ID is left out of the ID form, so the
+		// section a field name was looked up in cannot be kept with it. A
+		// field already given by its ID needs no section.
+		if orig.Section != "" && id.Section == "" && orig.Field != id.Field {
+			return nil, fail("unsupported", "reference %d: its section has no 1Password ID, so the field name cannot be kept; run without --keep-field", i+1)
+		}
 		if orig.Field != "" {
+			// A request refuses these, so a ref holding one could not be used.
+			if strings.ContainsAny(orig.Field, "\x00\r\n") {
+				return nil, fail("unsupported", "reference %d: the field name has a line break or NUL", i+1)
+			}
 			id.Field = orig.Field
 		}
 		b.WriteString(id.String() + "\n")

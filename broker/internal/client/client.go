@@ -215,11 +215,8 @@ func (s *session) dispatch(args []string) error {
 			return fail("unsupported", "usage: opgate ref-id [--keep-field] [flags] <ref>... | --rewrite <file>")
 		}
 		req.Args = pos
-		if !*keepField {
-			return s.simple(req, o, false, s.printOut)
-		}
 		return s.simple(req, o, false, func(r rpc.Resp) error {
-			out, err := keepFields(pos, r.Out)
+			out, err := finalRefs(pos, r.Out, *keepField)
 			if err != nil {
 				return err
 			}

@@ -117,3 +117,66 @@ func TestRefIDKeepFieldKeepsTheFieldName(t *testing.T) {
 		t.Fatalf("rewritten: %q", got)
 	}
 }
+
+// A field in a section with no generated ID, such as the 1Password app's
+// default "add more" section, has an ID form without its section. A file
+// holding that section by name, including the form earlier releases
+// printed, is rewritten to the form opgate serves.
+func TestRefIDRewriteDefaultSectionRefs(t *testing.T) {
+	v, i, fid := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("f", 26)
+	want := "op://" + v + "/" + i + "/" + fid
+	old := "op://" + v + "/" + i + "/add more/" + fid
+	h := &idHandler{ids: map[string]string{
+		"op://Example vault/Example item/add more/Zone": want,
+		old: want,
+	}}
+	sock := serve(t, h)
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	os.WriteFile(path, []byte("A=op://Example vault/Example item/add more/Zone\nB=\""+old+"\"\n"), 0o600)
+	if r := do(t, sock, dir, nil, "", "ref-id", "--rewrite", ".env"); r.code != 0 {
+		t.Fatalf("rewrite exit %d: %s", r.code, r.err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "A="+want+"\nB=\""+want+"\"\n" {
+		t.Fatalf("rewritten: %q", got)
+	}
+	// A field already given by its ID converts with --keep-field.
+	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", old); r.code != 0 || r.stdout != want+"\n" {
+		t.Fatalf("--keep-field of an ID ref = %d %q %q", r.code, r.stdout, r.err)
+	}
+	r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", "op://Example vault/Example item/add more/Zone")
+	if r.code == 0 || !strings.Contains(r.err, "cannot be kept") {
+		t.Fatalf("--keep-field with a dropped section = %d %q %q", r.code, r.stdout, r.err)
+	}
+}
+
+// A printed ref must fit 256 bytes after --keep-field: a long template
+// field ID is refused in ID form and kept by its short name.
+func TestRefIDCapsPrintedRefs(t *testing.T) {
+	v, i := strings.Repeat("v", 26), strings.Repeat("i", 26)
+	long := "op://" + v + "/" + i + "/" + strings.Repeat("é", 100)
+	in := "op://Example vault/Example item/long"
+	sock := serve(t, &idHandler{ids: map[string]string{in: long}})
+	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", in); r.code == 0 || !strings.Contains(r.err, "longer than 256 bytes") {
+		t.Fatalf("plain = %d %q %q", r.code, r.stdout, r.err)
+	}
+	want := "op://" + v + "/" + i + "/long\n"
+	if r := do(t, sock, t.TempDir(), nil, "", "ref-id", "--keep-field", in); r.code != 0 || r.stdout != want {
+		t.Fatalf("--keep-field = %d %q %q", r.code, r.stdout, r.err)
+	}
+	// A kept name with a line break would print an unusable ref.
+	nl := "op://Example vault/Example item/a\nb"
+	sock2 := serve(t, &idHandler{ids: map[string]string{nl: "op://" + v + "/" + i + "/" + strings.Repeat("f", 26)}})
+	if r := do(t, sock2, t.TempDir(), nil, "", "ref-id", "--keep-field", nl); r.code == 0 || !strings.Contains(r.err, "line break") {
+		t.Fatalf("--keep-field with a newline = %d %q %q", r.code, r.stdout, r.err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	os.WriteFile(path, []byte("A="+in+"\n"), 0o600)
+	if r := do(t, sock, dir, nil, "", "ref-id", "--rewrite", ".env"); r.code == 0 {
+		t.Fatal("rewrite to an over-long ref succeeded")
+	}
+	if got, _ := os.ReadFile(path); string(got) != "A="+in+"\n" {
+		t.Fatalf("file changed: %q", got)
+	}
+}

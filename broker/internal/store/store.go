@@ -915,11 +915,11 @@ func (s *Store) SetNames(n NameCache) error {
 
 // RefreshDisplays replaces labels for the active backlog, retaining previous
 // names when a refresh cannot reach the backend.
-func (s *Store) RefreshDisplays(targets map[string]Approval, labels map[string]string) error {
+func (s *Store) RefreshDisplays(targets map[string]Approval, labels map[string]string, drop map[string]bool) error {
 	s.displayMu.Lock()
 	defer s.displayMu.Unlock()
 	for key := range targets {
-		if labels[key] == "" && s.displays[key] != "" {
+		if labels[key] == "" && s.displays[key] != "" && !drop[key] {
 			labels[key] = s.displays[key]
 		}
 	}

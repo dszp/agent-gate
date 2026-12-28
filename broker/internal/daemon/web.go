@@ -150,6 +150,7 @@ const (
 	refUnchecked refOutcome = iota
 	refVerified
 	refAbsent
+	refAmbiguous // absent too, but cached so it still answers ambiguous
 	refNonCanonical
 )
 
@@ -507,7 +508,9 @@ func (b *broker) runLookups(ctx context.Context, plan *applyPlan) {
 				// canonical identity (a sectioned field named without its
 				// section). Not a miss: never cached.
 				outcomes[i][j] = refNonCanonical
-			case errors.Is(err, opcli.ErrNotFound), errors.Is(err, opcli.ErrAmbiguous):
+			case errors.Is(err, opcli.ErrAmbiguous):
+				outcomes[i][j] = refAmbiguous
+			case errors.Is(err, opcli.ErrNotFound):
 				outcomes[i][j] = refAbsent
 			}
 		}
@@ -565,9 +568,13 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		case refVerified:
 			verified = append(verified, id)
 			b.forgetMissing(row.Account, row.Ref)
-		case refAbsent:
+		case refAbsent, refAmbiguous:
 			absent = append(absent, id)
-			b.rememberMissing(row.Account, row.Ref, b.routeGen)
+			err := opcli.ErrNotFound
+			if plan.outcomes[id] == refAmbiguous {
+				err = opcli.ErrAmbiguous
+			}
+			b.rememberMissing(row.Account, row.Ref, b.routeGen, err)
 		case refNonCanonical:
 			noncanonical = append(noncanonical, id)
 		default:

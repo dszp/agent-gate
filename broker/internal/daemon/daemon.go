@@ -113,7 +113,7 @@ type broker struct {
 	manifestSlots      chan struct{}
 	notifySlots        chan struct{}
 	// missing caches refs 1Password reported absent, by account and ref.
-	missing map[string]time.Time
+	missing map[string]miss
 	// routeGen counts token and route changes; see routesChanged.
 	routeGen uint64
 	// refusals rate-limits refused-request events per caller UID.
@@ -186,7 +186,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if err := b.dropSignatureRows(); err != nil {
 		return nil, err
 	}
-	b.missing = map[string]time.Time{}
+	b.missing = map[string]miss{}
 	b.events = web.NewEvents()
 	st.SetOnChange(b.events.Notify)
 	if sweepDeferred {

@@ -126,7 +126,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		if inProject {
 			if cfg.RequireIDRefs && !r.ref.HasIDPath() {
 				b.mu.Unlock()
-				return failure("name_ref", "use IDs, not names")
+				return failure("name_ref", r.ref.NameRefDetail())
 			}
 			if req.Op != "check" && !idOnly && (strings.TrimSpace(req.Reason) == "" || utf8.RuneCountInString(req.Reason) > cfg.ReasonMax) {
 				b.mu.Unlock()
@@ -154,7 +154,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		if !idOnly {
 			if !r.ref.HasIDPath() && (b.names.SensitiveVaults[id] || key.Set == "sensitive") {
 				b.mu.Unlock()
-				return failure("name_ref", "use IDs, not names")
+				return failure("name_ref", r.ref.NameRefDetail())
 			}
 			if !b.mayResolveName(origin, key, id, r.ref.Item, project, inProject) {
 				b.mu.Unlock()
@@ -174,9 +174,9 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		}
 		target := r.ref
 		target.Vault = id
-		if b.isMissing(key.Account, target.String()) {
+		if err := b.missingErr(key.Account, target.String()); err != nil {
 			b.mu.Unlock()
-			return refFailure(opcli.ErrNotFound)
+			return refFailure(err)
 		}
 		group := r.tokenName + "\x00" + target.Vault + "\x00" + target.Item
 		j := jobs[group]
@@ -215,7 +215,7 @@ func (b *broker) resolveRefs(ctx context.Context, req rpc.Req, origin string, pr
 		for k, i := range j.idx {
 			if err := j.errs[k]; err != nil {
 				if absentErr(err) {
-					b.rememberMissing(j.account, j.targets[k].String(), j.gen)
+					b.rememberMissing(j.account, j.targets[k].String(), j.gen, err)
 				}
 				if failed < 0 || i < failed {
 					failed, failErr = i, err
@@ -240,17 +240,25 @@ const (
 	missingMax = 4096
 )
 
-// rememberMissing, forgetMissing and isMissing need b.mu. gen is the
+// miss is a cached lookup failure: until when, and the error to answer
+// with, so a cached ambiguity still answers ambiguous.
+type miss struct {
+	until time.Time
+	err   error
+}
+
+// rememberMissing, forgetMissing and missingErr need b.mu. gen is the
 // routeGen read before the lookup started: a result from before a token
-// was replaced or routes were rediscovered is not cached.
-func (b *broker) rememberMissing(account, ref string, gen uint64) {
+// was replaced or routes were rediscovered is not cached. err is the
+// failure to answer with; anything but an ambiguity is cached as absent.
+func (b *broker) rememberMissing(account, ref string, gen uint64, err error) {
 	if gen != b.routeGen {
 		return
 	}
 	now := time.Now()
 	if len(b.missing) >= missingMax {
-		for k, until := range b.missing {
-			if !now.Before(until) {
+		for k, m := range b.missing {
+			if !now.Before(m.until) {
 				delete(b.missing, k)
 			}
 		}
@@ -258,7 +266,10 @@ func (b *broker) rememberMissing(account, ref string, gen uint64) {
 			return
 		}
 	}
-	b.missing[refIdentity(account, ref)] = now.Add(missingTTL)
+	if !errors.Is(err, opcli.ErrAmbiguous) {
+		err = opcli.ErrNotFound
+	}
+	b.missing[refIdentity(account, ref)] = miss{now.Add(missingTTL), err}
 }
 
 func (b *broker) forgetMissing(account, ref string) { delete(b.missing, refIdentity(account, ref)) }
@@ -271,13 +282,19 @@ func (b *broker) routesChanged() {
 	clear(b.missing)
 }
 
-func (b *broker) isMissing(account, ref string) bool {
-	until, ok := b.missing[refIdentity(account, ref)]
-	if ok && !time.Now().Before(until) {
-		delete(b.missing, refIdentity(account, ref))
-		return false
+func (b *broker) isMissing(account, ref string) bool { return b.missingErr(account, ref) != nil }
+
+// missingErr returns the cached failure for a ref, or nil.
+func (b *broker) missingErr(account, ref string) error {
+	m, ok := b.missing[refIdentity(account, ref)]
+	if !ok {
+		return nil
 	}
-	return ok
+	if !time.Now().Before(m.until) {
+		delete(b.missing, refIdentity(account, ref))
+		return nil
+	}
+	return m.err
 }
 
 func absentErr(err error) bool {
@@ -290,6 +307,8 @@ func opFailureWord(err error) string {
 		return "not_found"
 	case errors.Is(err, opcli.ErrAmbiguous):
 		return "ambiguous"
+	case errors.Is(err, opcli.ErrUnusableID):
+		return "unsupported"
 	default:
 		return "unavailable"
 	}
@@ -300,6 +319,9 @@ func opFailure(err error) rpc.Resp {
 }
 
 func refFailure(err error) rpc.Resp {
+	if errors.Is(err, opcli.ErrUnusableID) {
+		return failure("unsupported", err.Error())
+	}
 	return failure(opFailureWord(err), "could not verify the 1Password reference")
 }
 
@@ -315,6 +337,11 @@ func (b *broker) scheduleDisplay(refresh bool) {
 
 func (b *broker) displayWorker() {
 	defer close(b.displayDone)
+	// staleUntil spaces out lookups of a ref that no longer names its field,
+	// which has no label to stop the next sweep from looking it up again.
+	// It is the worker's own, apart from the intake cache, so the ref still
+	// resolves normally at intake.
+	staleUntil := map[string]time.Time{}
 	for {
 		select {
 		case <-b.ctx.Done():
@@ -326,22 +353,34 @@ func (b *broker) displayWorker() {
 			b.mu.Unlock()
 			targets := b.store.DisplayTargets()
 			labels := make(map[string]string, len(targets))
+			drop := map[string]bool{}
 			cached := b.store.DisplayNames()
+			for k := range staleUntil {
+				if _, ok := targets[k]; !ok {
+					delete(staleUntil, k)
+				}
+			}
 			for key, target := range targets {
 				if b.ctx.Err() != nil {
 					return
 				}
-				if !refresh && cached[key] != "" {
+				if !refresh && (cached[key] != "" || time.Now().Before(staleUntil[key])) {
 					continue
 				}
-				if label := b.lookupDisplay(target); label != "" {
+				label, stale := b.lookupDisplay(target)
+				if label != "" {
 					labels[key] = label
+				}
+				delete(staleUntil, key)
+				if stale {
+					drop[key] = true
+					staleUntil[key] = time.Now().Add(missingTTL)
 				}
 			}
 			if b.ctx.Err() != nil {
 				return
 			}
-			if err := b.store.RefreshDisplays(targets, labels); err != nil && b.ctx.Err() == nil {
+			if err := b.store.RefreshDisplays(targets, labels, drop); err != nil && b.ctx.Err() == nil {
 				b.mu.Lock()
 				b.log(audit.Event{Type: "display-refresh", Result: "failed"})
 				b.mu.Unlock()
@@ -350,10 +389,14 @@ func (b *broker) displayWorker() {
 	}
 }
 
-func (b *broker) lookupDisplay(target store.Approval) string {
+// lookupDisplay returns the label for an approval's ref. stale reports that
+// the ref no longer names the field it was labeled for (the field moved into
+// a section the ref does not name), so a cached label must be dropped; any
+// other failure keeps it.
+func (b *broker) lookupDisplay(target store.Approval) (label string, stale bool) {
 	ref, err := manifest.ParseRef(target.Ref)
 	if err != nil || !ref.IsCanonical() {
-		return ""
+		return "", false
 	}
 	b.mu.Lock()
 	v := accountVaults{vaults{b.names}, target.Account, b.writeRoutes}
@@ -366,24 +409,27 @@ func (b *broker) lookupDisplay(target store.Approval) string {
 	}
 	b.mu.Unlock()
 	if len(token) == 0 {
-		return ""
+		return "", false
 	}
 	defer clear(token)
 	ctx, cancel := context.WithTimeout(b.ctx, 2*time.Second)
 	defer cancel()
 	_, item, field, err := b.runner(cfg).Describe(ctx, token, ref)
 	if err != nil {
+		if errors.Is(err, opcli.ErrNotPinned) {
+			return "", true
+		}
 		if absentErr(err) {
 			b.mu.Lock()
-			b.rememberMissing(target.Account, target.Ref, gen)
+			b.rememberMissing(target.Account, target.Ref, gen, err)
 			b.mu.Unlock()
 		}
-		return ""
+		return "", false
 	}
 	if field != "" {
 		item += " / " + field
 	}
-	return item
+	return item, false
 }
 
 // mayResolveName reports whether a ref with a name segment may be looked up

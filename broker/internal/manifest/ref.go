@@ -54,6 +54,9 @@ func ParseRef(s string) (Ref, error) {
 	return Ref{}, unsupported("reference %q must have 2 to 4 segments after op://", s)
 }
 
+// MaxRefBytes is the longest ref the broker accepts from a client.
+const MaxRefBytes = 256
+
 var idRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
 
 // builtinFields are the fixed field IDs of 1Password's built-in fields. The
@@ -102,6 +105,22 @@ func (r Ref) HasIDPath() bool {
 		return false
 	}
 	return r.Section == "" || idRe.MatchString(r.Section)
+}
+
+// OnlySectionIsName reports whether r names its vault and item by ID and
+// its section by something that is not a generated ID.
+func (r Ref) OnlySectionIsName() bool {
+	return idRe.MatchString(r.Vault) && idRe.MatchString(r.Item) && r.Section != "" && !idRe.MatchString(r.Section)
+}
+
+// NameRefDetail is the detail of a name_ref refusal for r. A ref whose only
+// name is its section gets the form that works: a section with no generated
+// ID, such as the 1Password app's default "add more" section, is left out.
+func (r Ref) NameRefDetail() string {
+	if r.OnlySectionIsName() {
+		return "use IDs, not names; name a field in a section with no ID (such as \"add more\") as op://<vault id>/<item id>/<field id>, or run opgate ref-id"
+	}
+	return "use IDs, not names"
 }
 
 // IsCanonical reports whether r has the shape of an identity the broker
