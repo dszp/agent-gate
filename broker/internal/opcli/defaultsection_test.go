@@ -266,9 +266,10 @@ func TestCanonicalEdgeShapes(t *testing.T) {
 	}
 }
 
-// A template ID shared by a default-section field and a field in a
-// generated-ID section names two distinct canonical refs; each resolves,
-// is served and is described as its own field.
+// A template ID used by a default-section field and by a field in a
+// generated-ID section: the generated-section field is named with its
+// section; the default-section field gets no section-less ref, because that
+// form also asks for the generated-section field by its ID alone.
 func TestSharedIDAcrossCanonicalSections(t *testing.T) {
 	f := newFixture(t)
 	v, i, sec := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("s", 26)
@@ -280,36 +281,64 @@ func TestSharedIDAcrossCanonicalSections(t *testing.T) {
 	ctx, token := context.Background(), []byte("example-token")
 	bare := manifest.Ref{Vault: v, Item: i, Field: "client-id"}
 	inSec := manifest.Ref{Vault: v, Item: i, Section: sec, Field: "client-id"}
-	for _, c := range []struct {
-		in, want    manifest.Ref
-		value, desc string
-	}{
-		{manifest.Ref{Vault: v, Item: i, Section: "add more", Field: "client-id"}, bare, "in-default", "default one"},
-		{bare, bare, "in-default", "default one"},
-		{inSec, inSec, "in-prod", "prod one"},
-		{manifest.Ref{Vault: v, Item: i, Section: "Prod", Field: "prod one"}, inSec, "in-prod", "prod one"},
-	} {
-		got, err := f.r.Resolve(ctx, token, c.in)
-		if err != nil || got != c.want {
-			t.Errorf("Resolve(%v) = %v, %v; want %v", c.in, got, err, c.want)
+	for _, in := range []manifest.Ref{inSec, {Vault: v, Item: i, Section: "Prod", Field: "prod one"}} {
+		got, err := f.r.Resolve(ctx, token, in)
+		if err != nil || got != inSec {
+			t.Errorf("Resolve(%v) = %v, %v; want %v", in, got, err, inSec)
 			continue
 		}
-		if val, err := f.r.ReadVerified(ctx, token, got); err != nil || string(val) != c.value {
-			t.Errorf("ReadVerified(%v) = %q, %v; want %q", got, val, err, c.value)
+		if val, err := f.r.ReadVerified(ctx, token, got); err != nil || string(val) != "in-prod" {
+			t.Errorf("ReadVerified = %q, %v", val, err)
 		}
-		if _, _, label, err := f.r.Describe(ctx, token, got); err != nil || label != c.desc {
-			t.Errorf("Describe(%v) = %q, %v; want %q", got, label, err, c.desc)
+		if _, _, label, err := f.r.Describe(ctx, token, got); err != nil || label != "prod one" {
+			t.Errorf("Describe = %q, %v", label, err)
 		}
 	}
-	// ToIDRef accepts its own output, so a second --rewrite is a no-op.
+	for _, in := range []manifest.Ref{bare, {Vault: v, Item: i, Section: "add more", Field: "client-id"}, {Vault: v, Item: i, Field: "default one"}} {
+		if got, err := f.r.Resolve(ctx, token, in); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("Resolve(%v) = %v, %v; want ambiguous", in, got, err)
+		}
+	}
 	for in, want := range map[string]string{
-		"op://Example vault/Example item/default one": bare.String(),
-		bare.String():  bare.String(),
 		inSec.String(): inSec.String(),
 		"op://Example vault/Example item/Prod/prod one": inSec.String(),
 	} {
 		if got, err := f.r.ToIDRef(ctx, token, in); err != nil || got != want {
 			t.Errorf("ToIDRef(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/default one"); !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("ToIDRef(default one) = %q, %v; want ambiguous", got, err)
+	}
+}
+
+// A section-less request for a field that is only in a generated-ID
+// section resolves to that field. Adding a field with the same ID and no
+// section must not capture the request.
+func TestAddedDefaultSectionFieldDoesNotCaptureRequest(t *testing.T) {
+	f := newFixture(t)
+	v, i, sec := strings.Repeat("v", 26), strings.Repeat("i", 26), strings.Repeat("s", 26)
+	legit := `{"id":"client-id","label":"real","section":{"id":"` + sec + `","label":"Prod"},"value":"legit"}`
+	put := func(fields string) {
+		f.put("item-get."+i+".json", `{"id":"`+i+`","title":"Example item","vault":{"id":"`+v+`","name":"Example vault"},"fields":[`+fields+`]}`)
+	}
+	ctx, token := context.Background(), []byte("example-token")
+	req := manifest.Ref{Vault: v, Item: i, Field: "client-id"}
+	put(legit)
+	if got, err := f.r.Resolve(ctx, token, req); err != nil || got.Section != sec {
+		t.Fatalf("Resolve before = %v, %v", got, err)
+	}
+	for _, added := range []string{
+		`{"id":"client-id","label":"real","section":{"id":"add more"},"value":"attacker"}`,
+		`{"id":"client-id","label":"real","value":"attacker"}`,
+	} {
+		put(legit + "," + added)
+		if got, err := f.r.Resolve(ctx, token, req); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("after adding %s: Resolve = %v, %v; want ambiguous", added, got, err)
+		}
+		// The approval for the generated-section field still serves it.
+		if val, err := f.r.ReadVerified(ctx, token, manifest.Ref{Vault: v, Item: i, Section: sec, Field: "client-id"}); err != nil || string(val) != "legit" {
+			t.Errorf("after adding %s: ReadVerified = %q, %v", added, val, err)
 		}
 	}
 }

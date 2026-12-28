@@ -8,7 +8,7 @@ Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag
 
 ### Fixes
 
-- **Fields in the 1Password app's default section can be served.** The app puts a custom field added without a named section in a section whose ID is `add more`. opgate refused every form of such a ref: `op://<vault>/<item>/<field>` answered `unavailable`, and the `op://<vault>/<item>/add more/<field>` form that `opgate ref-id` printed answered `name_ref`. A section now appears in a reference only by its generated 26-character ID. A field in any other section is named by its ID alone, which `ref-id` prints and `ref-id --rewrite` converts to. A field ID found in more than one such place is refused as `ambiguous`.
+- **Fields in the 1Password app's default section can be served.** The app puts a custom field added without a named section in a section whose ID is `add more`. opgate refused every form of such a ref: `op://<vault>/<item>/<field>` answered `unavailable`, and the `op://<vault>/<item>/add more/<field>` form that `opgate ref-id` printed answered `name_ref`. A section now appears in a reference only by its generated 26-character ID. A field in any other section is named by its ID alone, which `ref-id` prints and `ref-id --rewrite` converts to. A field ID found in more than one such place, or also used in a section with a generated ID, is refused as `ambiguous`, so adding a field can never take over a ref.
 - A ref refused as `name_ref` only because of its section says which form to use. A field ID that 1Password returns in a form a reference can't hold answers `unsupported` with that reason, not `unavailable`.
 
 **Before upgrading:**

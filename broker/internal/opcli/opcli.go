@@ -314,6 +314,13 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 		return manifest.Ref{}, ErrUnusableID
 	}
 	back, err := d.findCanonical(target)
+	if err == nil && target.Section == "" && d.inGeneratedSection(target.Field) {
+		// A section-less ref is also how a field in a generated-ID section
+		// is asked for by its ID alone. If the ID is in both places, adding a
+		// field without a section could capture such a request, so neither
+		// is given a section-less ref; the other is named with its section.
+		return manifest.Ref{}, fmt.Errorf("%w: the field ID is also used in a section with an ID; name that field with its section, or give this one a unique ID", ErrAmbiguous)
+	}
 	if err != nil || back.index != m.index {
 		if canonSection(m.sec) != "" {
 			return manifest.Ref{}, fmt.Errorf("%w: the field ID is not unique in its section", ErrAmbiguous)
@@ -328,6 +335,17 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 // generated ID.
 func pinned(target manifest.Ref, m fieldMatch) bool {
 	return canonSection(m.sec) == target.Section
+}
+
+// inGeneratedSection reports whether a field with this ID is in a section
+// with a generated ID.
+func (d *itemDoc) inGeneratedSection(id string) bool {
+	for _, f := range d.Fields {
+		if f.ID == id && f.Section != nil && manifest.IsID(f.Section.ID) {
+			return true
+		}
+	}
+	return false
 }
 
 // findCanonical finds the field a canonical ref names: the one field whose
