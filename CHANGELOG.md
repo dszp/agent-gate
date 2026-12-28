@@ -4,7 +4,9 @@ This file records notable changes to agent-gate and opgate. Versions follow [Sem
 
 Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag signing. To check a tag, run `git tag -v vX.Y.Z`. To install a release, pass the commit the tag points to: `git rev-parse vX.Y.Z^{commit}`.
 
-## Unreleased
+## 0.2.1 — 2026-12-28
+
+This release lets opgate serve fields in the 1Password app's default "add more" section. Read **Before upgrading**.
 
 ### Fixes
 
