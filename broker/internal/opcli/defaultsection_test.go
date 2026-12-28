@@ -307,8 +307,8 @@ func TestSharedIDAcrossCanonicalSections(t *testing.T) {
 			t.Errorf("ToIDRef(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/default one"); !errors.Is(err, ErrAmbiguous) {
-		t.Errorf("ToIDRef(default one) = %q, %v; want ambiguous", got, err)
+	if got, err := f.r.ToIDRef(ctx, token, "op://Example vault/Example item/default one"); !errors.Is(err, ErrAmbiguous) || strings.Contains(err.Error(), "vault") {
+		t.Errorf("ToIDRef(default one) = %q, %v; want a field-level ambiguity", got, err)
 	}
 }
 

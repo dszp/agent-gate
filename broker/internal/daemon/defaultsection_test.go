@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -212,4 +213,49 @@ func TestUnpinnedRefDropsCachedLabel(t *testing.T) {
 	if got := f.b.store.DisplayNames()["k"]; got != "kept" {
 		t.Fatalf("label without drop = %q", got)
 	}
+}
+
+// A standing approval whose field moved into a generated-ID section is
+// looked up for display once per missingTTL, not on every sweep.
+func TestUnpinnedDisplayIsNotLookedUpEverySweep(t *testing.T) {
+	f := newFixture(t)
+	f.defaultSectionOp()
+	putFile(t, f.manifest, `{"secrets":["`+dsZoneRef+`"]}`, 0600)
+	f.arm()
+	r := <-f.request(dsZoneRef, 0)
+	f.approve(f.key(), map[string]any{"approve": []string{r.RequestID}}, nil)
+	wantValue(t, <-f.request(dsZoneRef, 0))
+	// Move Zone into the generated-ID section and log every lookup.
+	log := f.dir + "/display.log"
+	script := strings.Replace(readFile(t, f.b.cfg.OpBin), `"label":"Zone","section":{"id":"add more"}`, `"label":"Zone","section":{"id":"`+dsSection+`","label":"Main"}`, 1)
+	script = strings.Replace(script, "item:*) ", "item:*) echo x >>"+log+"; ", 1)
+	putFile(t, f.b.cfg.OpBin, script, 0700)
+	count := func() int { return strings.Count(readFileOrEmpty(log), "x") }
+	sweep := func(refresh bool) {
+		f.b.mu.Lock()
+		f.b.scheduleDisplay(refresh)
+		f.b.mu.Unlock()
+	}
+	sweep(true)
+	deadline := time.Now().Add(5 * time.Second)
+	for count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if count() == 0 {
+		t.Fatal("no display lookup")
+	}
+	time.Sleep(200 * time.Millisecond)
+	base := count()
+	for range 3 {
+		sweep(false)
+		time.Sleep(150 * time.Millisecond)
+	}
+	if n := count(); n != base {
+		t.Fatalf("stale ref looked up %d more times", n-base)
+	}
+}
+
+func readFileOrEmpty(path string) string {
+	data, _ := os.ReadFile(path)
+	return string(data)
 }

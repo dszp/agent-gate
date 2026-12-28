@@ -280,6 +280,16 @@ type fieldMatch struct {
 	index          int
 }
 
+// fieldAmbiguous is a field-level ambiguity. It matches ErrAmbiguous with
+// errors.Is, but its text does not carry ErrAmbiguous's, which is about
+// vault names.
+type fieldAmbiguousError struct{ msg string }
+
+func (e *fieldAmbiguousError) Error() string        { return "ambiguous field: " + e.msg }
+func (e *fieldAmbiguousError) Is(target error) bool { return target == ErrAmbiguous }
+
+func fieldAmbiguous(msg string) error { return &fieldAmbiguousError{msg} }
+
 // canonSection is the section segment of a field's canonical ref: the
 // section's ID when 1Password generated it (26 characters), and nothing
 // otherwise. The 1Password app files custom fields added without a named
@@ -319,9 +329,9 @@ func (d *itemDoc) canonical(m fieldMatch) (manifest.Ref, error) {
 	}
 	if err != nil || back.index != m.index {
 		if canonSection(m.sec) != "" {
-			return manifest.Ref{}, fmt.Errorf("%w: the field ID is not unique in its section", ErrAmbiguous)
+			return manifest.Ref{}, fieldAmbiguous("the field ID is not unique in its section")
 		}
-		return manifest.Ref{}, fmt.Errorf("%w: the field ID is shared by fields with no section ID to tell them apart; give the field a unique ID", ErrAmbiguous)
+		return manifest.Ref{}, fieldAmbiguous("the field ID is shared by fields with no section ID to tell them apart; give the field a unique ID")
 	}
 	return target, nil
 }
@@ -363,11 +373,11 @@ func (d *itemDoc) findCanonical(target manifest.Ref) (fieldMatch, error) {
 		// field could capture such a request, so the section-less ref names
 		// neither; the other field is named with its section. Resolving,
 		// describing and serving all refuse it alike.
-		return fieldMatch{}, fmt.Errorf("%w: the field ID is also used in a section with an ID; name that field with its section, or give this one a unique ID", ErrAmbiguous)
+		return fieldMatch{}, fieldAmbiguous("the field ID is also used in a section with an ID; name that field with its section, or give this one a unique ID")
 	case len(hits) == 1:
 		return hits[0], nil
 	case len(hits) > 1:
-		return fieldMatch{}, fmt.Errorf("%w: field ID matches %d fields", ErrAmbiguous, len(hits))
+		return fieldMatch{}, fieldAmbiguous(fmt.Sprintf("field ID matches %d fields", len(hits)))
 	case elsewhere:
 		return fieldMatch{}, ErrNotPinned
 	}
@@ -409,7 +419,7 @@ func (d *itemDoc) findField(section, name string, exactSection, exactField bool)
 	case 1:
 		return hits[0], nil
 	}
-	return fieldMatch{}, fmt.Errorf("%w: field %q (%d matches); use a section or the field ID", ErrAmbiguous, name, len(hits))
+	return fieldMatch{}, fieldAmbiguous(fmt.Sprintf("field %q (%d matches); use a section or the field ID", name, len(hits)))
 }
 
 // Describe returns display names for an approval page: the vault name, the

@@ -337,6 +337,11 @@ func (b *broker) scheduleDisplay(refresh bool) {
 
 func (b *broker) displayWorker() {
 	defer close(b.displayDone)
+	// staleUntil spaces out lookups of a ref that no longer names its field,
+	// which has no label to stop the next sweep from looking it up again.
+	// It is the worker's own, apart from the intake cache, so the ref still
+	// resolves normally at intake.
+	staleUntil := map[string]time.Time{}
 	for {
 		select {
 		case <-b.ctx.Done():
@@ -350,19 +355,26 @@ func (b *broker) displayWorker() {
 			labels := make(map[string]string, len(targets))
 			drop := map[string]bool{}
 			cached := b.store.DisplayNames()
+			for k := range staleUntil {
+				if _, ok := targets[k]; !ok {
+					delete(staleUntil, k)
+				}
+			}
 			for key, target := range targets {
 				if b.ctx.Err() != nil {
 					return
 				}
-				if !refresh && cached[key] != "" {
+				if !refresh && (cached[key] != "" || time.Now().Before(staleUntil[key])) {
 					continue
 				}
 				label, stale := b.lookupDisplay(target)
 				if label != "" {
 					labels[key] = label
 				}
+				delete(staleUntil, key)
 				if stale {
 					drop[key] = true
+					staleUntil[key] = time.Now().Add(missingTTL)
 				}
 			}
 			if b.ctx.Err() != nil {
