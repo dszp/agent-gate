@@ -346,7 +346,7 @@ function renderStatus() {
   const ghGroup = ghTokens.length || ghChanges.length || ghWaiting;
   // Shown even with everything locked: that is when the fallback is used.
   if (gh && gh.askpass && !activeOrigin) {
-    b.append(el('div', { class: 'card sensitive' }, 'When opgate refuses a GitHub request, git asks its askpass program instead; to stop that, set helper_fallback = "quit" in items.toml.'));
+    b.append(el('div', { class: 'card sensitive' }, 'When opgate refuses a GitHub request, git uses an askpass credential that bypasses opgate\'s scope and revocation. To stop that, set helper_fallback = "quit" in items.toml.'));
   }
   if (!rows.length && !cfTokens.length && !cfChanges.length && !cfWaiting && !ghGroup) {
     b.append(el('p', { class: 'empty' }, activeOrigin ? 'Open access is locked.' : 'Everything is locked.'));
