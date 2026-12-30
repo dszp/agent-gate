@@ -220,7 +220,8 @@ test_ssh_refuses() {
              'ssh-new example' 'enroll-pushover' "install ${C1^^}" 'Status' '--ssh' 'restart now' \
              'enroll-token acct' 'enroll-token acct project extra' 'enroll-token acct other' \
              'enroll-token -acct project' 'enroll-token Acct project' 'enroll-token acct.x project' \
-             'enroll-cf-minter -x' 'enroll-cf-minter' 'enroll-cf-minter main extra' 'enroll-cf-minter Main' 'enroll-cf-minter ma.in'; do
+             'enroll-cf-minter -x' 'enroll-cf-minter' 'enroll-cf-minter main extra' 'enroll-cf-minter Main' 'enroll-cf-minter ma.in' \
+             'enroll-gh-minter -x' 'enroll-gh-minter' 'enroll-gh-minter main extra' 'enroll-gh-minter Main'; do
         rc=0; out="$(ssh_run "$c")" || rc=$?
         assert_exit "ssh refuses [$c]" "$rc" "2"
         assert_contains "ssh refuses msg [$c]" "$out" "refused"
@@ -232,6 +233,14 @@ test_ssh_refuses() {
     rc=0; out="$(SSH_ORIGINAL_COMMAND=status bash "$ADMIN" --ssh extra </dev/null 2>&1)" || rc=$?
     assert_exit "ssh refuses extra argv" "$rc" "2"
     teardown
+}
+
+# fake_pem prints a PEM-shaped stand-in for a GitHub App key, several
+# lines long. It holds no key; the header is assembled so the repository's
+# secret scanner does not take the fixture for one.
+fake_pem() { # "RSA " or ""
+    local k='PRIVATE KEY'
+    printf -- '-----BEGIN %s%s-----\nAAAA\nBBBB\n-----END %s%s-----\n' "$1" "$k" "$1" "$k"
 }
 
 test_ssh_allows() {
@@ -257,6 +266,12 @@ test_ssh_allows() {
     assert_exit "ssh enroll-cf-minter allowed" "$rc" "0"
     assert_contains "ssh enroll-cf-minter re-execs sudo" "$(stub_log)" "sudo -n /usr/local/sbin/opgate-admin enroll-cf-minter main"
     assert_eq "ssh enroll-cf-minter stdin reaches sudo" "$(cat "$TMP/sudo_stdin")" "tok-cf"
+    # A GitHub App key is several lines: every one reaches sudo.
+    fake_pem 'RSA ' > "$TMP/gh.pem"
+    rc=0; out="$(SSH_ORIGINAL_COMMAND='enroll-gh-minter main' bash "$ADMIN" --ssh < "$TMP/gh.pem" 2>&1)" || rc=$?
+    assert_exit "ssh enroll-gh-minter allowed" "$rc" "0"
+    assert_contains "ssh enroll-gh-minter re-execs sudo" "$(stub_log)" "sudo -n /usr/local/sbin/opgate-admin enroll-gh-minter main"
+    assert_eq "ssh enroll-gh-minter PEM reaches sudo intact" "$(cat "$TMP/sudo_stdin")" "$(cat "$TMP/gh.pem")"
     teardown
 }
 
@@ -323,6 +338,44 @@ test_deploy_enroll_cf_minter() {
     assert_contains "deploy minter enrol ran" "$(stub_log)" "opgate admin enroll-cf-minter main --request req-42 --token-file"
     assert_not_contains "deploy minter token never in argv" "$(stub_log)" "tok-cf"
     assert_eq "deploy minter token on stdin" "$(cat "$TMP/admin_stdin.enroll-cf-minter" 2>/dev/null)" "tok-cf"
+    teardown
+}
+
+# enroll-gh-minter through deploy: the PEM key, several lines, is read from
+# stdin before the approval wait and reaches the daemon intact, never argv.
+test_deploy_enroll_gh_minter() {
+    dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
+    local out rc
+    fake_pem 'RSA ' > "$TMP/gh.pem"
+    rc=0; out="$(SUDO_USER=deploy bash "$ADMIN" enroll-gh-minter main </dev/null 2>&1)" || rc=$?
+    assert_exit "deploy enroll-gh-minter needs a key" "$rc" "2"
+    rc=0; out="$(printf 'tok-not-a-pem\n' | SUDO_USER=deploy bash "$ADMIN" enroll-gh-minter main 2>&1)" || rc=$?
+    assert_exit "deploy enroll-gh-minter refuses a non-PEM" "$rc" "2"
+    rc=0; out="$(SUDO_USER=deploy bash "$ADMIN" enroll-gh-minter -x < "$TMP/gh.pem" 2>&1)" || rc=$?
+    assert_exit "deploy enroll-gh-minter refuses a bad name" "$rc" "2"
+    assert_not_contains "no request without a valid key and name" "$(stub_log)" "admin request"
+    rc=0; out="$(SUDO_USER=deploy bash "$ADMIN" enroll-gh-minter main < "$TMP/gh.pem" 2>&1)" || rc=$?
+    assert_exit "deploy enroll-gh-minter ok" "$rc" "0"
+    assert_contains "deploy gh enrol requests approval, labelled" "$(stub_log)" "admin request admin --via deploy-ssh --op enroll-gh-minter main"
+    assert_contains "deploy gh enrol ran" "$(stub_log)" "opgate admin enroll-gh-minter main --request req-42 --token-file"
+    assert_not_contains "deploy gh key never in argv" "$(stub_log)" "AAAA"
+    assert_eq "deploy gh key on stdin, every line" "$(cat "$TMP/admin_stdin.enroll-gh-minter" 2>/dev/null)" "$(cat "$TMP/gh.pem")"
+    teardown
+}
+
+# enroll-gh-minter as root on a terminal: the key is piped, never typed.
+test_enroll_gh_minter_local() {
+    dsetup; admin_tree; touch "$TMP/active"; echo 0 > "$TMP/consume_rc"
+    local out rc
+    fake_pem '' > "$TMP/gh.pem"
+    rc=0; out="$(setsid -w bash "$ADMIN" enroll-gh-minter main < "$TMP/gh.pem" 2>&1)" || rc=$?
+    assert_exit "enroll-gh-minter without terminal refused" "$rc" "2"
+    rc=0; out="$(script -qec "bash '$ADMIN' enroll-gh-minter main < '$TMP/gh.pem'" /dev/null </dev/null 2>&1)" || rc=$?
+    assert_exit "enroll-gh-minter ok" "$rc" "0"
+    assert_contains "gh enrol grant requested" "$(stub_log)" "admin request admin --op enroll-gh-minter main"
+    assert_contains "gh enrol ran" "$(stub_log)" "opgate admin enroll-gh-minter main --request req-42 --token-file"
+    assert_not_contains "gh key never in argv" "$(stub_log)" "AAAA"
+    assert_eq "gh key on stdin, every line" "$(cat "$TMP/admin_stdin.enroll-gh-minter" 2>/dev/null)" "$(cat "$TMP/gh.pem")"
     teardown
 }
 
@@ -1247,6 +1300,8 @@ test_test_mode_guards
 test_deploy_sudo_allowlist
 test_deploy_enroll_token
 test_deploy_enroll_cf_minter
+test_deploy_enroll_gh_minter
+test_enroll_gh_minter_local
 test_install_bad_commit
 test_build_source_rejected
 test_install_consume_refuses

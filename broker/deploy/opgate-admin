@@ -9,6 +9,7 @@
 #   opgate-admin restart | reload
 #   opgate-admin enroll-code | enroll-token <account> <set> | enroll-cf-minter <name> | enroll-pushover
 #                                         (enroll-token and enroll-cf-minter also over --ssh, token on stdin)
+#   opgate-admin enroll-gh-minter <name>  GitHub App private key (.pem) on stdin; also over --ssh
 #   opgate-admin ssh-new|ssh-import <SSH group or git-sign item>   (owner as root on a terminal only)
 #
 # Once opgate runs, every verb except status needs a one-time approval on the
@@ -55,7 +56,7 @@ CONFIG_RELOAD_STARTED=0 CONFIG_RELOAD_RC=71 CONFIG_SHA=""
 ENROL_CREDENTIAL=()
 RESPONSE_FORMAT='^([A-Za-z0-9_-]{1,64}) ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$'
 
-[[ $# -ge 1 ]] || deny "usage: opgate-admin status|install|config|restart|reload|enroll-code|enroll-token|enroll-cf-minter|enroll-pushover|ssh-import|ssh-new|--ssh"
+[[ $# -ge 1 ]] || deny "usage: opgate-admin status|install|config|restart|reload|enroll-code|enroll-token|enroll-cf-minter|enroll-gh-minter|enroll-pushover|ssh-import|ssh-new|--ssh"
 if [[ "$1" == --ssh ]]; then
     [[ $EUID -ne 0 && "${SUDO_USER:-}" == "" ]] || deny "--ssh requires an unprivileged deploy login"
     if [[ $TEST -eq 0 ]]; then
@@ -103,6 +104,9 @@ ssh_allowed() { # words...
         # A Cloudflare minting token, on stdin; the daemon refuses a name
         # that is not a configured minter before it writes anything.
         2:enroll-cf-minter) valid_name "$2";;
+        # A GitHub App private key (a multi-line PEM), on stdin; as for a
+        # Cloudflare minter, the daemon refuses an unconfigured name.
+        2:enroll-gh-minter) valid_name "$2";;
         *) return 1;;
     esac
 }
@@ -123,9 +127,9 @@ ssh_mode() {
     else
         trusted_path "$SUDO_PATH" file
     fi
-    # Arguments go to sudo as separate argv. Only config, enroll-token and
-    # enroll-cf-minter read stdin.
-    if [[ "${words[0]}" == config || "${words[0]}" == enroll-token || "${words[0]}" == enroll-cf-minter ]]; then
+    # Arguments go to sudo as separate argv. Only config, enroll-token,
+    # enroll-cf-minter and enroll-gh-minter read stdin.
+    if [[ "${words[0]}" == config || "${words[0]}" == enroll-token || "${words[0]}" == enroll-cf-minter || "${words[0]}" == enroll-gh-minter ]]; then
         exec "$sudo_bin" -n "$SUDO_PATH" "${words[@]}"
     fi
     exec "$sudo_bin" -n "$SUDO_PATH" "${words[@]}" </dev/null
@@ -818,6 +822,34 @@ cmd_enroll_cf_minter() {
     printf '%s\n' "$tok" | admin enroll-cf-minter "$1" "${ENROL_CREDENTIAL[@]}"
 }
 
+# A GitHub App key is a multi-line PEM: it is always piped (never typed,
+# since a terminal read takes one line), read whole into memory before the
+# approval wait, and passed on intact. Over deploy SSH the read is bounded
+# in time, as for a token.
+cmd_enroll_gh_minter() {
+    if [[ $# -ne 1 ]] || ! valid_name "$1"; then
+        deny "usage: enroll-gh-minter <name> (GitHub App private key .pem on stdin)"
+    fi
+    [[ ! -t 0 ]] || deny "pipe the GitHub App private key (.pem) on stdin"
+    local pem
+    if [[ "${SUDO_USER:-}" == deploy ]]; then
+        pem="$("$TIMEOUT" --foreground --signal=KILL "$UPLOAD_SECONDS" /usr/bin/head -c "$((MAX_STDIN + 1))")" \
+            || deny "key upload stalled or failed"
+    else
+        need_terminal_owner
+        pem="$(/usr/bin/head -c "$((MAX_STDIN + 1))")"
+    fi
+    (( ${#pem} <= MAX_STDIN )) || deny "key larger than $MAX_STDIN bytes"
+    [[ "$pem" == -----BEGIN* ]] || deny "stdin is not a PEM private key"
+    daemon_active || die "opgate is not running"
+    if [[ "${SUDO_USER:-}" == deploy ]]; then
+        request_grant 0 approval-status admin --op enroll-gh-minter "$1"
+    else
+        enrol_prepare enroll-gh-minter "$1"
+    fi
+    printf '%s\n' "$pem" | admin enroll-gh-minter "$1" "${ENROL_CREDENTIAL[@]}"
+}
+
 cmd_enroll_pushover() {
     [[ $# -eq 0 ]] || deny "usage: enroll-pushover (token on stdin)"
     enrol_prepare enroll-pushover
@@ -871,6 +903,7 @@ case "$verb" in
     enroll-code)     cmd_enroll_code "$@";;
     enroll-token)    cmd_enroll_token "$@";;
     enroll-cf-minter) cmd_enroll_cf_minter "$@";;
+    enroll-gh-minter) cmd_enroll_gh_minter "$@";;
     enroll-pushover) cmd_enroll_pushover "$@";;
     ssh-import)      cmd_ssh_import "$@";;
     ssh-new)         cmd_ssh_new "$@";;
