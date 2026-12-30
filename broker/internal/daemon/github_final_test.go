@@ -151,7 +151,7 @@ func TestGHPendingChangeDistinctPerBinding(t *testing.T) {
 	for _, row := range ghRows(f, store.KindGHChange) {
 		binds[row.ID] = row.OriginBind
 	}
-	if len(binds) != 2 || binds[first.RequestID] == "" || binds[first.RequestID] == binds[second.RequestID] {
+	if len(binds) != 2 || binds[first.RequestID] == "" || binds[second.RequestID] == "" || binds[first.RequestID] == binds[second.RequestID] {
 		t.Fatalf("request bindings: %v", binds)
 	}
 }

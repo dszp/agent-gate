@@ -155,7 +155,10 @@ func (s *Server) serve(w http.ResponseWriter, req *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, req.Method+" "+req.URL.Path)
-	if st := s.failStatus; st != 0 {
+	// Only API paths take an injected failure: a probe of "/" from another
+	// process on the host (an editor's port detection, for one) must not
+	// use up the failure a test set for the client's next call.
+	if st := s.failStatus; st != 0 && req.URL.Path != "/" {
 		s.failStatus = 0
 		fail(w, st, "injected failure")
 		return
