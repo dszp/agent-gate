@@ -90,6 +90,10 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval) (Serve
 	return m.mint(mctx, req)
 }
 
+// afterValueStored runs in mint once the new token's value is in memory,
+// before its record is written. A test replaces it to pause a mint there.
+var afterValueStored = func() {}
+
 // approvalMatches checks that the stored approval of project is still the
 // one a token was minted, or is about to be, from. Serving, minting and the
 // passes all ask it, so the three cannot disagree.
@@ -211,8 +215,16 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	// token's value is in memory beside its record, or revoked.
 	m.gate.RLock()
 	defer m.gate.RUnlock()
+	// inflight counts this mint until its token is in memory, where
+	// Shutdown counts it instead: the hand-over happens under m.mu, so the
+	// token is counted exactly once.
 	m.inflight.Add(1)
-	defer m.inflight.Add(-1)
+	counted := true
+	defer func() {
+		if counted {
+			m.inflight.Add(-1)
+		}
+	}()
 	if m.isStopped() {
 		return fail(errStopped)
 	}
@@ -226,7 +238,10 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	rec.ID, rec.ExpiresAt, rec.Scope = newRecordID(), tok.ExpiresAt, summary
 	m.mu.Lock()
 	m.values[rec.ID] = tok.Value
+	m.inflight.Add(-1)
+	counted = false
 	m.mu.Unlock()
+	afterValueStored()
 	event.Result, event.Detail = "ok", label(rec)
 	m.d.Log(event)
 

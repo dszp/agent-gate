@@ -90,9 +90,11 @@ func (m *Manager) Shutdown(ctx context.Context) int {
 		defer m.gate.Unlock()
 		m.revokeInMemory(ctx, false)
 	}
+	// Under m.mu, where a mint hands its token from inflight to values: each
+	// token or mint counts once.
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	left := len(m.values) + len(m.revoking)
-	m.mu.Unlock()
 	if !drained {
 		left += int(m.inflight.Load())
 	}

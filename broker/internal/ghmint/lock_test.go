@@ -227,6 +227,32 @@ func TestShutdownTimeoutCountsInFlight(t *testing.T) {
 	}
 }
 
+// A mint whose token is in memory when Shutdown stops waiting counts once,
+// not as both a token and a mint in flight.
+func TestShutdownTimeoutAfterValueStored(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	paused, resume := make(chan struct{}), make(chan struct{})
+	ghmint.AfterValueStored(t, func() {
+		close(paused)
+		<-resume
+	})
+	done := make(chan error, 1)
+	go func() { _, err := r.m.Daily(t.Context(), a); done <- err }()
+	<-paused
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	n := r.m.Shutdown(ctx)
+	close(resume)
+	if n != 1 {
+		t.Fatalf("Shutdown reported %d, want 1", n)
+	}
+	wantWord(t, <-done, "unavailable")
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatal("the paused mint's token is live")
+	}
+}
+
 // A token whose revoke fails at shutdown counts once.
 func TestShutdownCountsDistinctTokens(t *testing.T) {
 	r := newRig(t)

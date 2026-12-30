@@ -42,3 +42,11 @@ func AfterChangeSnapshot(t *testing.T, f func()) {
 	afterChangeSnapshot = f
 	t.Cleanup(func() { afterChangeSnapshot = prev })
 }
+
+// AfterValueStored runs f inside mint, once the token's value is in memory
+// and before its record is written.
+func AfterValueStored(t *testing.T, f func()) {
+	prev := afterValueStored
+	afterValueStored = f
+	t.Cleanup(func() { afterValueStored = prev })
+}
