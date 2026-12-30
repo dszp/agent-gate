@@ -164,7 +164,11 @@ func findAbove(dir string) (string, error) {
 // main checkout: its common directory is not named ".git".
 func mainCheckout(dir string) (string, bool) {
 	for {
-		if fi, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+		fi, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", false // there may be a repository here that we cannot see
+		}
+		if err == nil {
 			if fi.IsDir() {
 				return "", false
 			}
@@ -184,10 +188,11 @@ func mainCheckout(dir string) (string, bool) {
 
 // GitCommonDir returns the canonical common git directory of the checkout or
 // linked worktree rooted at dir: dir/.git itself, or the one a worktree's .git
-// file leads to. It reads git's files and never runs git. A linked worktree's
-// git directory must sit in <common>/worktrees, as git lays it out, so a
-// directory cannot join another repository just by naming it in "commondir".
-// A submodule has no "commondir" and is not reported.
+// file leads to. It reads git's files and never runs git. So that a directory
+// cannot join a repository just by pointing at it, a linked worktree's git
+// directory must sit in <common>/worktrees and its "gitdir" file must name this
+// very .git file, which must not be a symlink. A submodule has no "commondir"
+// and is not reported.
 func GitCommonDir(dir string) (string, bool) {
 	dotGit := filepath.Join(dir, ".git")
 	fi, err := os.Stat(dotGit)
@@ -197,6 +202,9 @@ func GitCommonDir(dir string) (string, bool) {
 	if fi.IsDir() {
 		common, err := filepath.EvalSymlinks(dotGit)
 		return common, err == nil
+	}
+	if li, err := os.Lstat(dotGit); err != nil || !li.Mode().IsRegular() {
+		return "", false
 	}
 	line, ok := readGitLine(dotGit)
 	if !ok {
@@ -216,6 +224,17 @@ func GitCommonDir(dir string) (string, bool) {
 	}
 	common, ok := resolveFrom(gitDir, line)
 	if !ok || filepath.Dir(gitDir) != filepath.Join(common, "worktrees") {
+		return "", false
+	}
+	line, ok = readGitLine(filepath.Join(gitDir, "gitdir"))
+	if !ok {
+		return "", false
+	}
+	back, ok := resolveFrom(gitDir, line)
+	if !ok {
+		return "", false
+	}
+	if own, ok := resolveFrom(dir, ".git"); !ok || back != own {
 		return "", false
 	}
 	return common, true

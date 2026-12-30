@@ -71,6 +71,7 @@ func TestDraftLinkedWorktreeReadsOwnConfig(t *testing.T) {
 	admin := filepath.Join(main, ".git", "worktrees", "wt")
 	for path, body := range map[string]string{
 		filepath.Join(admin, "commondir"):            "../..\n",
+		filepath.Join(admin, "gitdir"):               filepath.Join(wt, ".git") + "\n",
 		filepath.Join(wt, ".git"):                    "gitdir: " + admin + "\n",
 		filepath.Join(main, ".agents", "vault.json"): `{"secrets":[]}`,
 		filepath.Join(main, "wrangler.toml"):         "name = \"main-checkout\"\n",

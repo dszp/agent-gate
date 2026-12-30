@@ -391,12 +391,30 @@ func writeFile(t *testing.T, path, body string) {
 // and a worktree elsewhere whose .git file names main/.git/worktrees/wt.
 func linkedWorktree(t *testing.T) (main, wt string) {
 	t.Helper()
-	main, _ = filepath.EvalSymlinks(t.TempDir())
-	wt, _ = filepath.EvalSymlinks(t.TempDir())
+	// main sits one level down so a test can put a manifest above it.
+	main = filepath.Join(canonical(t, t.TempDir()), "checkout")
+	wt = canonical(t, t.TempDir())
 	admin := filepath.Join(main, ".git", "worktrees", "wt")
 	writeFile(t, filepath.Join(admin, "commondir"), "../..\n")
+	writeFile(t, filepath.Join(admin, "gitdir"), filepath.Join(wt, ".git")+"\n")
 	writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
 	return main, wt
+}
+
+func canonical(t *testing.T, path string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
+func remove(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFindRootLinkedWorktree(t *testing.T) {
@@ -418,8 +436,52 @@ func TestFindRootLinkedWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+rel+"\n")
+	admin := filepath.Join(main, ".git", "worktrees", "wt")
+	back, err := filepath.Rel(admin, filepath.Join(wt, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(admin, "gitdir"), back+"\n")
 	if got, err := FindRoot(deep); err != nil || got != main {
-		t.Errorf("relative gitdir: %q, %v; want %q", got, err, main)
+		t.Errorf("relative paths: %q, %v; want %q", got, err, main)
+	}
+}
+
+func TestFindRootWorktreeManifestAboveMainCheckout(t *testing.T) {
+	main, wt := linkedWorktree(t)
+	above := filepath.Dir(main)
+	writeManifest(t, above, `{"secrets":[]}`, 0o600)
+	if got, err := FindRoot(wt); err != nil || got != above {
+		t.Errorf("FindRoot = %q, %v; want %q", got, err, above)
+	}
+}
+
+// A .git that borrows a real worktree's git directory is not that worktree:
+// the directory's "gitdir" file names the one .git it belongs to.
+func TestFindRootWorktreeMismatchedMembership(t *testing.T) {
+	cases := map[string]func(t *testing.T, wt, other, admin string){
+		"copied .git file": func(t *testing.T, _, other, admin string) {
+			writeFile(t, filepath.Join(other, ".git"), "gitdir: "+admin+"\n")
+		},
+		"symlinked .git file": func(t *testing.T, wt, other, _ string) {
+			if err := os.Symlink(filepath.Join(wt, ".git"), filepath.Join(other, ".git")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, borrow := range cases {
+		t.Run(name, func(t *testing.T) {
+			main, wt := linkedWorktree(t)
+			writeManifest(t, main, `{"secrets":[]}`, 0o600)
+			other := canonical(t, t.TempDir())
+			borrow(t, wt, other, filepath.Join(main, ".git", "worktrees", "wt"))
+			if got, err := FindRoot(other); err == nil || wordOf(t, err) != "no_manifest" {
+				t.Errorf("FindRoot = %q, %v; want not found", got, err)
+			}
+			if got, ok := GitCommonDir(other); ok {
+				t.Errorf("GitCommonDir = %q, want none", got)
+			}
+		})
 	}
 }
 
@@ -443,26 +505,34 @@ func TestFindRootWorktreeBadGitdir(t *testing.T) {
 		"NUL":        func(t *testing.T, _, wt string) { writeFile(t, filepath.Join(wt, ".git"), "gitdir: a\x00b\n") },
 		"fifo": func(t *testing.T, _, wt string) {
 			p := filepath.Join(wt, ".git")
-			os.Remove(p)
+			remove(t, p)
 			if err := syscall.Mkfifo(p, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		},
 		"no commondir": func(t *testing.T, main, _ string) {
-			os.Remove(filepath.Join(main, ".git", "worktrees", "wt", "commondir"))
+			remove(t, filepath.Join(main, ".git", "worktrees", "wt", "commondir"))
 		},
 		"empty commondir": func(t *testing.T, main, _ string) {
 			writeFile(t, filepath.Join(main, ".git", "worktrees", "wt", "commondir"), "\n")
 		},
+		"no backlink": func(t *testing.T, main, _ string) {
+			remove(t, filepath.Join(main, ".git", "worktrees", "wt", "gitdir"))
+		},
+		"backlink elsewhere": func(t *testing.T, main, _ string) {
+			writeFile(t, filepath.Join(main, ".git", "worktrees", "wt", "gitdir"), filepath.Join(main, ".git", "HEAD")+"\n")
+		},
 		"bare repository": func(t *testing.T, main, wt string) {
 			admin := filepath.Join(main, "repo.git", "worktrees", "wt")
 			writeFile(t, filepath.Join(admin, "commondir"), "../..\n")
+			writeFile(t, filepath.Join(admin, "gitdir"), filepath.Join(wt, ".git")+"\n")
 			writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
 		},
 		// A directory that only claims another checkout's .git as its common
 		// dir is not one of that checkout's worktrees.
 		"forged commondir": func(t *testing.T, main, wt string) {
 			writeFile(t, filepath.Join(wt, "fake", "commondir"), filepath.Join(main, ".git")+"\n")
+			writeFile(t, filepath.Join(wt, "fake", "gitdir"), filepath.Join(wt, ".git")+"\n")
 			writeFile(t, filepath.Join(wt, ".git"), "gitdir: fake\n")
 		},
 		// The nearest .git decides: a repository nested in a worktree is not it.
