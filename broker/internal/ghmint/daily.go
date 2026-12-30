@@ -291,7 +291,7 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	// GitHub's answer says what the token reaches. One that reaches more
 	// than was asked for is revoked, never served.
 	if why := beyondRequest(tok, spec); why != "" {
-		e := &Error{"mint_failed", "GitHub returned a token wider than requested (" + why + "); it was revoked"}
+		e := &Error{"mint_failed", "GitHub returned a token wider than requested (" + why + "); it is not served and is being revoked"}
 		m.setLastMintError(rec.Minter, e.Word+": "+e.Detail)
 		event.Result, event.Word, event.Detail, event.GH = "failed", e.Word, what+" ("+summary+"): "+e.Detail, auditGH(rec)
 		m.d.Log(event)
