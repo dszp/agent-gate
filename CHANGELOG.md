@@ -4,6 +4,35 @@ This file records notable changes to agent-gate and opgate. Versions follow [Sem
 
 Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag signing. To check a tag, run `git tag -v vX.Y.Z`. To install a release, pass the commit the tag points to: `git rev-parse vX.Y.Z^{commit}`.
 
+## Unreleased
+
+This release adds minted GitHub App tokens and a security fix for admin requests. Read each section's **Before upgrading** list.
+
+### Minted GitHub App tokens (new)
+
+- opgate can mint GitHub App installation tokens for agents, so the owner can run `gh auth logout` and remove stored GitHub credentials from the host. A minter, one installation of one app, is configured under `[github.minter.<name>]` in `items.toml` and enrolled with `opgate-admin enroll-gh-minter <name>`, which reads the app's private key on stdin. GitHub stays off until a minter is configured.
+- **Project tokens.** A project declares its repositories and permissions under a `github` key in `.agents/vault.json`. The owner approves the scope once, and opgate then serves tokens for it while the daily arm is on. `opgate gh draft` proposes an entry from the git remotes.
+- **Per-change tokens.** `opgate gh request --minter <name> --hours <n> -i scope.json` asks for a token of its own, for other repositories or for `workflows`, `environments` or `actions` write. It also works outside a project.
+- **git and gh.** `opgate gh git-credential` is a git credential helper for `https://github.com`. `opgate gh run -- <command>` and `opgate gh token` serve `gh` and other tools.
+- **Revocation.** `opgate lock gh`, `lock all`, the end of an arm or window, and a clean stop revoke tokens at GitHub. After a crash, opgate revokes them the next time its sealed store opens.
+- Administration, organization-level permissions, `secrets`, and any permission opgate doesn't list are refused with `scope_denied`.
+- `opgate status` and the page gain a GitHub section. Failure words are the Cloudflare ones.
+- **Linked worktrees.** A project command run in a git worktree with no manifest above it now uses the main checkout's manifest. `opgate cf draft` still reads the wrangler config of the tree you are in.
+- **Cloudflare and secret commands in linked worktrees.** `opgate cf` and the secret commands, such as `opgate read`, `opgate run` and `opgate inject`, now resolve a linked worktree to the main checkout's manifest and run as the main checkout's project. Cloudflare minting is unchanged.
+- See [`broker/deploy/README.md`](broker/deploy/README.md#12-add-github-minters-optional).
+
+**Before upgrading:**
+- `opgate-admin install <commit>` replaces only the Go binary. This release adds the admin verb `enroll-gh-minter`, so after you install it, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout.
+- The item name `gh` is now reserved. If `items.toml` has an item named `gh`, rename it, or opgate does not load the items.
+- A command in a linked worktree that answered `no_manifest` now runs as the main checkout's project, with that project's approvals.
+
+### Security fixes
+
+- **A queued admin request no longer goes to `decisions.jsonl`.** Anyone with the `deploy` key can queue admin requests, and each one was copied there, so an agent holding that key could rotate the owner's decisions off disk at up to 30 events a minute. Queued requests now stay in `audit.jsonl` only. Approving a request and the operation that runs are still decisions.
+
+**Before upgrading:**
+- The page's Activity section no longer lists queued admin requests; the Pending section still shows them while they wait. Scripts that read `admin-request` events from `decisions.jsonl` must read `audit.jsonl`.
+
 ## 0.2.1 — 2026-12-28
 
 This release lets opgate serve fields in the 1Password app's default "add more" section. Read **Before upgrading**.

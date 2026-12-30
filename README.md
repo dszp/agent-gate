@@ -4,9 +4,9 @@ New here? Start with [docs/how-it-works.md](docs/how-it-works.md).
 
 ## What it is
 
-agent-gate controls when an AI agent can use SSH keys, 1Password secrets and Cloudflare API tokens, and for how long. It has two parts:
+agent-gate controls when an AI agent can use SSH keys, 1Password secrets, Cloudflare API tokens and GitHub tokens, and for how long. It has two parts:
 
-- **opgate**, in [`broker/`](broker/), is a broker that runs as its own Unix user, so the agent never holds the keys and tokens that grant access. It holds the 1Password service-account tokens, SSH keys and Cloudflare minting tokens, and answers an agent's request with one secret value, one SSH or git tag signature, or one Cloudflare token minted for the job. The owner approves grants with a passkey on a web page that opgate serves on the tailnet, and chooses how long each lasts. opgate logs every decision and every serve. See [opgate](#opgate), and [Approval page examples](docs/client-approval-examples.md) for screenshots.
+- **opgate**, in [`broker/`](broker/), is a broker that runs as its own Unix user, so the agent never holds the keys and tokens that grant access. It holds the 1Password service-account tokens, SSH keys, Cloudflare minting tokens and GitHub App private keys, and answers an agent's request with one secret value, one SSH or git tag signature, or one Cloudflare or GitHub token minted for the job. The owner approves grants with a passkey on a web page that opgate serves on the tailnet, and chooses how long each lasts. opgate logs every decision and every serve. See [opgate](#opgate), and [Approval page examples](docs/client-approval-examples.md) for screenshots.
 - **The passphrase gates** are the original shell commands: `unlock`, `lock`, `gate-ssh` and `1p`. The owner types a passphrase to unlock a gate for a limited time, and the agent uses it through the wrapper commands until it expires or the owner locks it. The SSH gate keeps its key inside `ssh-agent`; a 1Password or `secret` gate decrypts its token into a file the owner's user, and so the agent, can read while it is unlocked. While opgate runs, `1p` sends its requests to opgate, and `gate-ssh` can too. `secret` gates and gates you add yourself always use passphrases.
 
 See [`docs/security-model.md`](docs/security-model.md) for what each part does and doesn't protect against.
@@ -54,7 +54,7 @@ git clone <this-repo> agent-gate && cd agent-gate
 
 ## Daily use
 
-With opgate, the owner unlocks on the opgate page: the daily arm, open access, sensitive items and SSH groups (see [Unlocks](#unlocks)). `opgate status` shows what is unlocked and prints the page address. `opgate lock` locks everything at once, without a passkey.
+With opgate, the owner unlocks on the opgate page: the daily arm, open access, sensitive items and SSH groups (see [Unlocks](#unlocks)). `opgate status` shows what is unlocked and prints the page address. `opgate lock` locks everything at once, without a passkey. `opgate lock gh` revokes only the GitHub tokens.
 
 For the passphrase gates, the owner runs these commands. `unlock ssh` and `unlock 1p` prompt for a passphrase; a `secret` gate prompts only when it can't read its value from 1Password.
 
@@ -75,7 +75,7 @@ The agent never runs `unlock`. It calls the gated wrappers, which work only whil
 - `gate-ssh user@host 'cmd'`: SSH through the gated key. This is what serves the built-in `ssh` gate — there's no other command for it. It runs `ssh -F /dev/null`, so `~/.ssh/config` is ignored: host aliases, `ProxyJump` and per-host options don't apply. Use the full hostname.
 - `1p read op://vault/item/field`: read a 1Password secret (also `inject`, `whoami`, and `item`/`document` get/list/create/edit/delete). `run`, `signin`, and the account-admin verbs stay blocked regardless of unlock state.
 
-If opgate runs on the host, `1p` passes these verbs to it instead, unless the owner set `GATE_1P_OPGATE=off` (see [opgate](#opgate)). Agents also call `opgate` directly, for example `opgate run` to start a command with secrets in its environment, `opgate cf run` for Cloudflare tools, and `opgate request-unlock` to ask the owner for a locked item.
+If opgate runs on the host, `1p` passes these verbs to it instead, unless the owner set `GATE_1P_OPGATE=off` (see [opgate](#opgate)). Agents also call `opgate` directly, for example `opgate run` to start a command with secrets in its environment, `opgate cf run` for Cloudflare tools, `git push` (through opgate's credential helper) and `opgate gh run` for GitHub, and `opgate request-unlock` to ask the owner for a locked item.
 
 With opgate, give every agent the opgate skill, [`broker/skill/opgate.md`](broker/skill/opgate.md). It lists the commands, tells the agent to give a reason with each request and to use ID-only refs and project manifests, and says what each refusal (`not_approved`, `locked`, `no_reason` and the rest) means and whether to wait, retry or ask you. Without it, an agent has no way to act on those refusals. For Claude Code, link it as `~/.claude/skills/opgate/SKILL.md`; for other agents, add its contents to their instructions.
 
@@ -87,7 +87,7 @@ LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
 
 ## opgate
 
-opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user, `opgate`. It holds the 1Password service-account tokens, SSH keys and Cloudflare minting tokens, so no file the agent's user can read contains the ones it manages. Agents ask it over a Unix socket for one secret value, one SSH or git tag signature, one minted Cloudflare token or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet name, and opgate logs every decision and serve. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
+opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user, `opgate`. It holds the 1Password service-account tokens, SSH keys, Cloudflare minting tokens and GitHub App private keys, so no file the agent's user can read contains the ones it manages. Agents ask it over a Unix socket for one secret value, one SSH or git tag signature, one minted Cloudflare or GitHub token or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet name, and opgate logs every decision and serve. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
 
 opgate was inspired by [sesam](https://github.com/inlet/sesam), which gives coding agents only the 1Password entries approved for their project, asks for a reason with every request and logs each one. opgate uses none of sesam's code.
 
@@ -176,6 +176,10 @@ A project's identity is the path the client sends. Every agent runs as the same 
 #### Cloudflare tokens
 
 opgate can replace `wrangler login` with Cloudflare tokens that it mints for one job at a time. It holds a minting token (a minter) in its sealed store and never serves it. A project declares the Cloudflare access it needs under a `cloudflare` key in `.agents/vault.json`; the owner approves the scope once, by name, on the page; and `opgate cf run -- wrangler deploy` then mints a token for that scope while the daily arm is on. For wider work, `opgate cf request` asks for a token of its own, with a lifetime in hours and a Lock button. `opgate cf draft` proposes a scope from `wrangler.jsonc`, `wrangler.json` or `wrangler.toml`. Stored mode, for jobs that need a longer-lived token, writes it to a project vault. A built-in deny list refuses permission groups such as API tokens, billing and account roles. Cloudflare stays off until you configure a minter under `[cloudflare]` in `items.toml`; see [`broker/examples/items.toml`](broker/examples/items.toml), [How opgate works](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).
+
+#### GitHub tokens
+
+opgate can replace `gh auth login`, stored git credentials and SSH keys for GitHub with GitHub App installation tokens that last at most one hour. It holds each app's private key in its sealed store and never serves it. A project declares its repositories and permissions under a `github` key in `.agents/vault.json`; the owner approves the scope once on the page; and git, through the `opgate gh git-credential` helper, and `opgate gh run -- gh ...` then get tokens for that scope while the daily arm is on. For other repositories, or for workflow changes, `opgate gh request` asks for a token of its own, with a lifetime in hours and a Lock button. `opgate gh draft` proposes a scope from the git remotes. Some permissions, such as `administration` and every organization permission, are never granted. GitHub stays off until you configure a minter under `[github]` in `items.toml`. See [the agent skill](broker/skill/opgate.md#github), [`broker/deploy/README.md`](broker/deploy/README.md#12-add-github-minters-optional), [How opgate works](docs/how-it-works.md#github-tokens) and [GitHub tokens in the security model](docs/security-model.md#github-tokens).
 
 #### The approval page
 

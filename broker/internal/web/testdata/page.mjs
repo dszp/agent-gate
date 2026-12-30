@@ -4,7 +4,9 @@
 //
 // It speaks line-delimited JSON on stdout. Commands arrive on stdin, one per
 // line: "wait <ms>" sleeps, "refresh" runs the page's refresh(), "bar" prints
-// what the sticky bar shows, "quit" exits. Errors thrown inside the page are
+// what the sticky bar shows, "section <id>" prints a section's text and whether
+// it is hidden, "click <id> <label>" clicks that section's first button with
+// that text, "quit" exits. Errors thrown inside the page are
 // collected and reported with every "bar" line.
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -50,7 +52,8 @@ class FakeElement extends FakeNode {
   removeAttribute(k) { delete this.attrs[k]; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   removeEventListener() {}
-  querySelector() { return new FakeElement('div'); }
+  // One stand-in per selector, so a section's .body keeps what was rendered.
+  querySelector(sel) { return ((this.found ||= {})[sel] ||= new FakeElement('div')); }
   querySelectorAll() { return []; }
   closest() { return null; }
   contains(n) { return n === this || this.children.some((c) => c === n || (c instanceof FakeElement && c.contains(n))); }
@@ -115,11 +118,26 @@ vm.runInContext(fs.readFileSync(appPath, 'utf8'), ctx, { filename: 'app.js' });
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const body = (id) => document.getElementById(id).querySelector('.body');
+function button(n, label) {
+  if (n.tagName === 'BUTTON' && n.textContent === label) return n;
+  for (const c of n.children || []) {
+    const found = button(c, label);
+    if (found) return found;
+  }
+  return null;
+}
 const rl = readline.createInterface({ input: process.stdin });
 for await (const line of rl) {
-  const [cmd, arg] = line.trim().split(/\s+/);
+  const [cmd, arg, ...rest] = line.trim().split(/\s+/);
   if (cmd === 'wait') await sleep(Number(arg));
   else if (cmd === 'refresh') await vm.runInContext('refresh()', ctx);
+  else if (cmd === 'section') out({ hidden: document.getElementById(arg).hidden, text: body(arg).textContent, errors: errors.splice(0) });
+  else if (cmd === 'click') {
+    const b = button(body(arg), rest.join(' '));
+    if (b) for (const fn of b.listeners.click) fn();
+    else errors.push(`no button ${rest.join(' ')} in ${arg}`);
+  }
   else if (cmd === 'bar') {
     const approve = document.getElementById('approve');
     out({

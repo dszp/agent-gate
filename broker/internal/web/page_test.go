@@ -166,3 +166,72 @@ func TestSummaryFollowsLateLabel(t *testing.T) {
 		t.Fatalf("an unchanged refresh asked for a new approval: %d begins", n)
 	}
 }
+
+// app.js renders the GitHub rows and sections and sends the owner's choice.
+func TestPageGitHub(t *testing.T) {
+	sent := make(chan string, 16)
+	l := newGHLive(t)
+	l.withPasskey()
+	l.seedState()
+	l.cfg.HelperFallback = "askpass"
+	row := l.ghRow("devhost:user", ghChangeScope, 3*time.Hour, true)
+	inner := l.h
+	l.h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/begin" {
+			body, _ := io.ReadAll(r.Body)
+			sent <- string(body)
+			r.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		inner.ServeHTTP(w, r)
+	})
+	p := l.page()
+	p.send("wait 1500")
+
+	section := func(id string, want ...string) {
+		t.Helper()
+		var v struct {
+			Hidden bool     `json:"hidden"`
+			Text   string   `json:"text"`
+			Errors []string `json:"errors"`
+		}
+		if err := json.Unmarshal(p.send("section "+id), &v); err != nil {
+			t.Fatal(err)
+		}
+		p.out.Scan() // the "done" line
+		if len(v.Errors) > 0 || v.Hidden {
+			t.Fatalf("%s: %+v", id, v)
+		}
+		for _, w := range want {
+			if !strings.Contains(v.Text, w) {
+				t.Errorf("%s lacks %q: %s", id, w, v.Text)
+			}
+		}
+	}
+	section("pending", "GitHub change token", "fix the workflow", "No project", "example-org", "per-change", "many-repos", "repository k", "3h")
+	section("status", "askpass", "GitHub", "Change chg-1", "Change chg-2", "awaiting revoke")
+	section("gh-scopes", "/work/site", "contents: write", "Revoke")
+	section("gh-minters", "GitHub: example", "verified", "Repositories: selected", "Permissions: contents: write", "Last mint failure")
+	if b := p.bar(); !strings.Contains(b.List, "Window 3h") {
+		t.Fatalf("summary = %q", b.List)
+	}
+
+	p.send("click pending 1h")
+	p.send("wait 1500")
+	if b := p.bar(); !strings.Contains(b.List, "Window 1h") {
+		t.Fatalf("summary after picking 1h = %q", b.List)
+	}
+	var last string
+	for len(sent) > 0 {
+		last = <-sent
+	}
+	var got struct {
+		GH map[string]ghSel `json:"gh"`
+	}
+	if err := json.Unmarshal([]byte(last), &got); err != nil || got.GH[row.ID] != (ghSel{Hours: 1, Digest: row.Digest}) {
+		t.Fatalf("begin body %q: %v", last, err)
+	}
+	b := l.begin(json.RawMessage(last))
+	if !strings.Contains(b.Payload, `"window_ns":3600000000000`) || !strings.Contains(b.Payload, `"id":"`+row.ID+`"`) {
+		t.Fatalf("payload = %s", b.Payload)
+	}
+}

@@ -11,6 +11,41 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
 
+// until says when an unlock or token ends, in local time, naming the day
+// when it is not today.
+func until(t, now time.Time) string {
+	t, now = t.Local(), now.Local()
+	if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+		return "until " + t.Format("15:04")
+	}
+	return "until " + t.Format("Mon 15:04")
+}
+
+// formatGitHub is status's GitHub lines: the live tokens and when their
+// windows end. With no minter configured there is no line at all.
+func formatGitHub(on bool, tokens []rpc.GHStatus, now time.Time) string {
+	if !on {
+		return ""
+	}
+	var b strings.Builder
+	switch len(tokens) {
+	case 0:
+		b.WriteString("GitHub: off\n")
+	case 1:
+		b.WriteString("GitHub: 1 token\n")
+	default:
+		fmt.Fprintf(&b, "GitHub: %d tokens\n", len(tokens))
+	}
+	for _, t := range tokens {
+		name := t.Project
+		if t.Kind == "change" {
+			name = t.Change
+		}
+		fmt.Fprintf(&b, "  %s %s\n", clean(name), until(t.Until, now))
+	}
+	return b.String()
+}
+
 // FormatStatus renders a status answer as plain lines in local time, one
 // per kind of unlock. Anything not unlocked prints "off"; zero times are
 // never shown. kinds maps item names to their config kind, so SSH groups
@@ -18,13 +53,7 @@ import (
 // maps every configured item to its mode: locked window and budget items
 // are listed as requestable, per-use items on a line of their own.
 func FormatStatus(st grants.Status, kinds, modes map[string]string, cfOn bool, cf []rpc.CFStatus, cfCleanup int, now time.Time) string {
-	at := func(t time.Time) string {
-		t, now := t.Local(), now.Local()
-		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
-			return "until " + t.Format("15:04")
-		}
-		return "until " + t.Format("Mon 15:04")
-	}
+	at := func(t time.Time) string { return until(t, now) }
 	var b strings.Builder
 	line := func(label string, parts []string) {
 		if len(parts) == 0 {

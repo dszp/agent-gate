@@ -169,7 +169,7 @@ func TestCompletedOpenWriteWithEndedGrantWithholdsOutput(t *testing.T) {
 			f.approve(f.key(), map[string]any{"open": map[string]any{"duration": "1h", "sets": []string{"project"}}}, nil)
 			putFile(t, f.b.cfg.OpBin, "#!/bin/sh\nprintf example-sensitive-output\n", 0700)
 			f.b.mu.Lock()
-			f.b.writeAudit = func(e audit.Event) error {
+			f.b.setWriteAudit(func(e audit.Event) error {
 				if e.Type == "write-outcome" && e.Result == "completed" {
 					switch end {
 					case "lock":
@@ -183,7 +183,7 @@ func TestCompletedOpenWriteWithEndedGrantWithholdsOutput(t *testing.T) {
 					}
 				}
 				return f.b.audit.Write(e)
-			}
+			})
 			f.b.mu.Unlock()
 			r := f.b.openOp(context.Background(), audit.Caller{}, rpc.Req{Op: "item.edit", Args: []string{testItem, "--vault", testVault, "--set", "project", "--reveal"}})
 			if !r.OK || len(r.Out) != 0 {

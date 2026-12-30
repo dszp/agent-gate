@@ -1,5 +1,5 @@
 # items.toml: sensitive items and presets. Reloaded on SIGHUP.
-# arm, open and all are reserved names.
+# arm, open, all, cf and gh are reserved names.
 
 [item.ssh-example]
 kind = "ssh-group"
@@ -60,3 +60,26 @@ storage = "sealed"
 # label = "Cloudflare: main account"
 # account_id = "<account-id>"        # kind = "account" only; your Cloudflare account ID
 # minted_ip = "none"              # "none", "egress", or CIDRs such as ["192.0.2.0/24", "2001:db8::/32"]
+
+# Minted GitHub App installation tokens. GitHub stays off until a minter is configured.
+# A minter is one installation of one GitHub App. Enrol its private key with:
+#   opgate-admin enroll-gh-minter <name> < <app>.private-key.pem
+# The item and minter name "gh" is reserved.
+# [github]
+# change_default = "2h"           # per-change tokens, whole hours
+# change_max = "12h"              # at most 12h
+# helper_fallback = "quit"        # or "askpass": let git ask GIT_ASKPASS when opgate refuses
+#
+# [github.minter.personal]
+# label = "GitHub: personal account"
+# client_id = "Iv23liEXAMPLE"     # the app's client ID
+# installation_id = 12345678
+# account = "<account-login>"     # the account the app is installed on
+# account_type = "User"
+#
+# [github.minter.example-org]
+# label = "GitHub: Example Org"
+# client_id = "Iv23liEXAMPLE2"
+# installation_id = 12345679
+# account = "example-org"
+# account_type = "Organization"

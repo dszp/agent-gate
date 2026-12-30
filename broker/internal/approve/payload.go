@@ -51,6 +51,11 @@ type Payload struct {
 	// projects whose approved Cloudflare scope a revoke removes.
 	CF       []CFDecision
 	CFRevoke []string
+	// GH approves GitHub requests, as CF does Cloudflare ones: every
+	// decision's ID is also in Pending. GHRevoke lists the projects whose
+	// approved GitHub scope a revoke removes.
+	GH       []GHDecision
+	GHRevoke []string
 	Exp      time.Time
 	Nonce    []byte // Challenges.Issue overwrites this with 32 random bytes
 }
@@ -66,6 +71,16 @@ type CFDecision struct {
 
 var cfKinds = map[string]bool{"scope": true, "change": true}
 
+// GHDecision approves one pending GitHub request. Kind is "scope" (a
+// project's standing scope) or "change" (a window of per-change tokens).
+// Digest is the ghscope digest of the exact request shown. Window is the
+// change window the owner chose, at most the one requested; a scope
+// decision has none.
+type GHDecision struct {
+	ID, Kind, Project, Minter, Digest string
+	Window                            time.Duration
+}
+
 // NewPasskey names the credential an add-passkey approval authorizes: its
 // base64url credential id and the hex SHA-256 of its SPKI public key.
 type NewPasskey struct{ ID, SPKISHA256 string }
@@ -77,11 +92,11 @@ type Install struct{ Commit, Subject, DiffStat, SHA256 string }
 type ConfigChange struct{ File, Diff, NewSHA256 string }
 
 // AdminNeedsSeal reports whether an admin operation writes sealed data (an
-// account token, a Cloudflare minter or an SSH key). Approving one requests PRF output so the
+// account token, a Cloudflare or GitHub minter or an SSH key). Approving one requests PRF output so the
 // broker can open the seal for that operation alone.
 func AdminNeedsSeal(target string) bool {
 	op, _, _ := strings.Cut(target, " ")
-	return op == "enroll-token" || op == "enroll-cf-minter" || op == "ssh-import" || op == "ssh-new"
+	return op == "enroll-token" || op == "enroll-cf-minter" || op == "enroll-gh-minter" || op == "ssh-import" || op == "ssh-new"
 }
 
 // ViaDeploySSH marks an admin request made through the deploy SSH forced
@@ -104,10 +119,13 @@ func (p Payload) Validate() error {
 	if len(p.Approvals) == 0 && p.Unlock == nil && len(p.Pending) == 0 &&
 		len(p.Once) == 0 && len(p.Deny) == 0 && p.Install == nil &&
 		p.Config == nil && p.NewPasskey == nil && p.Admin == "" &&
-		len(p.CF) == 0 && len(p.CFRevoke) == 0 {
+		len(p.CF) == 0 && len(p.CFRevoke) == 0 && len(p.GH) == 0 && len(p.GHRevoke) == 0 {
 		return ErrInvalidPayload
 	}
 	if err := p.validateCF(); err != nil {
+		return err
+	}
+	if err := p.validateGH(); err != nil {
 		return err
 	}
 	if (p.Action == "add-passkey") != (p.NewPasskey != nil) {
@@ -155,6 +173,10 @@ func (p Payload) Validate() error {
 		ident = append(ident, d.ID, d.Kind, d.Project, d.Minter, d.Digest, d.Mode, d.Vault)
 	}
 	ident = append(ident, p.CFRevoke...)
+	for _, d := range p.GH {
+		ident = append(ident, d.ID, d.Kind, d.Project, d.Minter, d.Digest)
+	}
+	ident = append(ident, p.GHRevoke...)
 	for _, s := range ident {
 		if !utf8.ValidString(s) || containsControl(s) {
 			return ErrInvalidPayload
@@ -186,6 +208,35 @@ func (p Payload) validateCF() error {
 		seen[d.ID] = true
 	}
 	for _, project := range p.CFRevoke {
+		if project == "" {
+			return ErrInvalidPayload
+		}
+	}
+	return nil
+}
+
+// validateGH checks the GitHub components' shape, as validateCF does
+// Cloudflare's. A row is decided once: as a GitHub decision or a Cloudflare
+// one, never both.
+func (p Payload) validateGH() error {
+	if len(p.GH) > 0 && p.Action == "revoke" {
+		return ErrInvalidPayload
+	}
+	if len(p.GHRevoke) > 0 && p.Action != "revoke" {
+		return ErrInvalidPayload
+	}
+	seen := map[string]bool{}
+	for _, d := range p.CF {
+		seen[d.ID] = true
+	}
+	for _, d := range p.GH {
+		if d.ID == "" || seen[d.ID] || !cfKinds[d.Kind] || d.Window < 0 || (d.Kind == "scope" && d.Window != 0) ||
+			!slices.Contains(p.Pending, d.ID) {
+			return ErrInvalidPayload
+		}
+		seen[d.ID] = true
+	}
+	for _, project := range p.GHRevoke {
 		if project == "" {
 			return ErrInvalidPayload
 		}
@@ -257,6 +308,15 @@ type canonCF struct {
 	LifetimeNS int64  `json:"lifetime_ns"`
 }
 
+type canonGH struct {
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Project  string `json:"project"`
+	Minter   string `json:"minter"`
+	Digest   string `json:"digest"`
+	WindowNS int64  `json:"window_ns"`
+}
+
 type canonPayload struct {
 	Action       string                   `json:"action"`
 	Approvals    []canonApproval          `json:"approvals"`
@@ -275,6 +335,10 @@ type canonPayload struct {
 	// to the form signed before Cloudflare tokens existed.
 	CF       []canonCF `json:"cf,omitempty"`
 	CFRevoke []string  `json:"cf_revoke,omitempty"`
+	// omitempty keeps a payload without GitHub content byte-identical to
+	// the form signed before GitHub tokens existed.
+	GH       []canonGH `json:"gh,omitempty"`
+	GHRevoke []string  `json:"gh_revoke,omitempty"`
 	Exp      string    `json:"exp"`
 	Nonce    string    `json:"nonce"`
 }
@@ -343,6 +407,13 @@ func Canonical(p Payload) []byte {
 	sort.Slice(c.CF, func(i, j int) bool { return c.CF[i].ID < c.CF[j].ID })
 	if len(p.CFRevoke) > 0 {
 		c.CFRevoke = sortedCopy(p.CFRevoke)
+	}
+	for _, d := range p.GH {
+		c.GH = append(c.GH, canonGH{d.ID, d.Kind, d.Project, d.Minter, d.Digest, int64(d.Window)})
+	}
+	sort.Slice(c.GH, func(i, j int) bool { return c.GH[i].ID < c.GH[j].ID })
+	if len(p.GHRevoke) > 0 {
+		c.GHRevoke = sortedCopy(p.GHRevoke)
 	}
 	if u := p.Unlock; u != nil {
 		cu := &canonUnlock{ArmNS: int64(u.Arm), OpenNS: int64(u.Open), OpenSets: sortedCopy(u.OpenSets), ItemsNS: map[string]int64{}}

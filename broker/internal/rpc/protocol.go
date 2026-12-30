@@ -66,6 +66,16 @@ type Resp struct {
 	// CFCleanup counts tokens opgate stopped serving but could not delete
 	// yet because their minter waits for the seal to open. Local callers only.
 	CFCleanup int
+	// GHConfigured is true when a [github.minter.*] is configured; GH lists
+	// the caller's origin's live GitHub tokens. GHFallback is the configured
+	// helper_fallback ("quit" or "askpass"): status carries it, and so does
+	// every gh-token refusal, so the credential helper knows what to do.
+	GHConfigured bool
+	GH           []GHStatus
+	GHFallback   string
+	// GHMinters maps every configured GitHub minter's name to its account;
+	// status only. opgate gh draft picks a minter by a remote's owner.
+	GHMinters map[string]string
 	PageURL   string // the opgate page address when configured: status gives the page, a queued request its row
 	RequestID string // set when a request was queued (only when Wait was 0)
 }
@@ -75,6 +85,15 @@ type Resp struct {
 type CFStatus struct {
 	Kind, Project, Change, Minter string
 	Expires                       time.Time
+}
+
+// GHStatus is one live GitHub token as status shows it: never its value.
+// Kind is "daily" or "change"; Project or Change names it. Expires is
+// GitHub's expiry, Until the end of the window it was minted for (the daily
+// arm's end, or the change's).
+type GHStatus struct {
+	Kind, Project, Change, Minter string
+	Expires, Until                time.Time
 }
 
 var exitCodes = map[string]int{
@@ -91,7 +110,7 @@ var exitCodes = map[string]int{
 	"expired":      75,
 	"not_approved": 77,
 	"denied":       78,
-	// Cloudflare token failures.
+	// Cloudflare and GitHub token failures.
 	"scope_changed":     79,
 	"scope_denied":      80,
 	"scope_unsupported": 81,

@@ -7,21 +7,25 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
 const (
 	manifestRel = ".agents/vault.json"
 	maxManifest = 64 << 10
+	maxGitLine  = 4 << 10
 )
 
 // Project is a loaded manifest. Root is the label supplied by the client.
-// Cloudflare is the manifest's "cloudflare" entry as written, nil when absent;
-// the broker parses it (cfscope), so this package never interprets it.
+// Cloudflare and GitHub are the manifest's "cloudflare" and "github" entries as
+// written, nil when absent; the broker parses them (cfscope, ghscope), so this
+// package never interprets them.
 type Project struct {
 	Root       string
 	Refs       []Ref
 	Cloudflare json.RawMessage
+	GitHub     json.RawMessage
 }
 
 // LoadFD validates and parses a manifest from a descriptor passed by the
@@ -57,12 +61,9 @@ func LoadFD(f *os.File, rootLabel string, callerUID int) (Project, error) {
 		return Project{}, unsupported("manifest is not valid JSON: %v", err)
 	}
 	raw, hasSecrets := top["secrets"]
-	cf, hasCF := top["cloudflare"]
-	if hasCF && string(cf) == "null" {
-		hasCF = false
-	}
-	if !hasSecrets && !hasCF {
-		return Project{}, unsupported(`manifest has neither a "secrets" array nor a "cloudflare" entry`)
+	cf, gh := entry(top, "cloudflare"), entry(top, "github")
+	if !hasSecrets && cf == nil && gh == nil {
+		return Project{}, unsupported(`manifest has no "secrets" array, "cloudflare" entry or "github" entry`)
 	}
 	var entries []string
 	if hasSecrets {
@@ -70,10 +71,7 @@ func LoadFD(f *os.File, rootLabel string, callerUID int) (Project, error) {
 			return Project{}, unsupported(`manifest "secrets" must be an array of strings`)
 		}
 	}
-	p := Project{Root: rootLabel, Refs: make([]Ref, 0, len(entries))}
-	if hasCF {
-		p.Cloudflare = append(json.RawMessage(nil), cf...)
-	}
+	p := Project{Root: rootLabel, Refs: make([]Ref, 0, len(entries)), Cloudflare: cf, GitHub: gh}
 	for _, e := range entries {
 		r, err := ParseRef(e)
 		if err != nil {
@@ -82,6 +80,14 @@ func LoadFD(f *os.File, rootLabel string, callerUID int) (Project, error) {
 		p.Refs = append(p.Refs, r)
 	}
 	return p, nil
+}
+
+// entry returns the manifest's value for key, or nil when it is absent or null.
+func entry(top map[string]json.RawMessage, key string) json.RawMessage {
+	if v := top[key]; string(v) != "null" {
+		return v
+	}
+	return nil
 }
 
 // Open canonicalises root and opens its manifest without following a
@@ -117,12 +123,28 @@ func Open(root string) (*os.File, string, error) {
 }
 
 // FindRoot returns the canonical nearest ancestor of cwd (inclusive) that
-// contains .agents/vault.json.
+// contains .agents/vault.json. When there is none and cwd is in a linked git
+// worktree, the search starts again at the main checkout (the manifest is often
+// gitignored, so a worktree lacks it), and the two share one project.
 func FindRoot(cwd string) (string, error) {
 	dir, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
 		return "", &Error{Word: "no_manifest", Detail: "cannot resolve " + cwd + ": " + err.Error()}
 	}
+	root, err := findAbove(dir)
+	if err == nil && root == "" {
+		if main, ok := mainCheckout(dir); ok {
+			root, err = findAbove(main)
+		}
+	}
+	if err == nil && root == "" {
+		err = &Error{Word: "no_manifest", Detail: "no " + manifestRel + " found above " + cwd}
+	}
+	return root, err
+}
+
+// findAbove returns dir or its nearest ancestor holding a manifest, "" if none.
+func findAbove(dir string) (string, error) {
 	for {
 		if _, err := os.Lstat(filepath.Join(dir, manifestRel)); err == nil {
 			return dir, nil
@@ -131,8 +153,122 @@ func FindRoot(cwd string) (string, error) {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", &Error{Word: "no_manifest", Detail: "no " + manifestRel + " found above " + cwd}
+			return "", nil
 		}
 		dir = parent
 	}
+}
+
+// mainCheckout returns the main checkout of the linked worktree containing dir.
+// The nearest .git decides which repository dir is in. A bare repository has no
+// main checkout: its common directory is not named ".git".
+func mainCheckout(dir string) (string, bool) {
+	for {
+		fi, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", false // there may be a repository here that we cannot see
+		}
+		if err == nil {
+			if fi.IsDir() {
+				return "", false
+			}
+			common, ok := GitCommonDir(dir)
+			if !ok || filepath.Base(common) != ".git" {
+				return "", false
+			}
+			return filepath.Dir(common), true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+// GitCommonDir returns the canonical common git directory of the checkout or
+// linked worktree rooted at dir: dir/.git itself, or the one a worktree's .git
+// file leads to. It reads git's files and never runs git. So that a directory
+// cannot join a repository just by pointing at it, a linked worktree's git
+// directory must sit in <common>/worktrees and its "gitdir" file must name this
+// very .git file. A .git that is a symlink, to a file or a directory, is refused:
+// it would claim another checkout's repository. A submodule has no "commondir"
+// and is not reported.
+func GitCommonDir(dir string) (string, bool) {
+	dotGit := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil {
+		return "", false
+	}
+	if fi.IsDir() {
+		common, err := filepath.EvalSymlinks(dotGit)
+		return common, err == nil
+	}
+	if !fi.Mode().IsRegular() {
+		return "", false
+	}
+	line, ok := readGitLine(dotGit)
+	if !ok {
+		return "", false
+	}
+	target, ok := strings.CutPrefix(line, "gitdir: ")
+	if !ok {
+		return "", false
+	}
+	gitDir, ok := resolveFrom(dir, target)
+	if !ok {
+		return "", false
+	}
+	line, ok = readGitLine(filepath.Join(gitDir, "commondir"))
+	if !ok {
+		return "", false
+	}
+	common, ok := resolveFrom(gitDir, line)
+	if !ok || filepath.Dir(gitDir) != filepath.Join(common, "worktrees") {
+		return "", false
+	}
+	line, ok = readGitLine(filepath.Join(gitDir, "gitdir"))
+	if !ok {
+		return "", false
+	}
+	back, ok := resolveFrom(gitDir, line)
+	if !ok {
+		return "", false
+	}
+	if own, ok := resolveFrom(dir, ".git"); !ok || back != own {
+		return "", false
+	}
+	return common, true
+}
+
+// readGitLine reads a one-line git pointer file. O_NONBLOCK keeps a FIFO from
+// blocking the open; only a small regular file is accepted.
+func readGitLine(path string) (string, bool) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxGitLine+1))
+	if err != nil || len(data) > maxGitLine {
+		return "", false
+	}
+	line := strings.TrimRight(string(data), "\r\n")
+	return line, line != "" && !strings.ContainsAny(line, "\x00\r\n")
+}
+
+// resolveFrom canonicalises path, taking a relative one from base. The two are
+// not joined with filepath.Join, which would apply ".." before following links.
+func resolveFrom(base, path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(path) {
+		path = base + string(filepath.Separator) + path
+	}
+	real, err := filepath.EvalSymlinks(path)
+	return real, err == nil
 }

@@ -34,12 +34,14 @@ const (
 // decisionTypes are the event types copied to decisions.jsonl when their
 // result is not "refused": what the owner, root or opgate itself decided.
 // No agent can write one at will: a lock that changes nothing is logged as
-// lock-noop instead.
+// lock-noop instead, and admin-request is left out because anyone with the
+// deploy key can queue an admin request. Its approval (approve) and what ran
+// (admin-consume, admin-operation) are decisions.
 var decisionTypes = map[string]bool{
 	"grant": true, "grant-expire": true,
 	"unlock": true, "approve": true, "revoke": true, "deny": true, "lock": true,
 	"web-approve": true, "web-deny": true, "web-lock": true,
-	"admin-request": true, "admin-consume": true, "admin-operation": true,
+	"admin-consume": true, "admin-operation": true,
 	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
 	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true, "seal": true,
 	"config-reload": true, "startup": true, "shutdown": true,
@@ -48,6 +50,8 @@ var decisionTypes = map[string]bool{
 	// the decisions out.
 	"cf-mint": true, "cf-extend": true, "cf-delete": true,
 	"cf-scope-approve": true, "cf-scope-revoke": true, "cf-minter-verify": true, "cf-minter-missing": true,
+	// gh-refused is left out for the same reason as cf-refused.
+	"gh-mint": true, "gh-revoke": true, "gh-scope-approve": true, "gh-scope-revoke": true, "gh-minter-verify": true,
 }
 
 // serveTypes are the event types copied to serves.jsonl when their result is
@@ -55,7 +59,7 @@ var decisionTypes = map[string]bool{
 // Failed daily and per-change mints go there too (failedAgentMint).
 var serveTypes = map[string]bool{
 	"served": true, "grant-use": true, "delivery-failed": true,
-	"ssh-sign": true, "git-sign": true, "cf-serve": true,
+	"ssh-sign": true, "git-sign": true, "cf-serve": true, "gh-serve": true,
 }
 
 // IsDecision reports whether e is copied to the decisions file.
@@ -72,7 +76,16 @@ func IsServe(e Event) bool {
 // cf run starts those mints and can repeat a failed one at will, so they go
 // with the serves. A mint that succeeds happens once per arm or approval.
 func failedAgentMint(e Event) bool {
-	return e.Type == "cf-mint" && e.Result == "failed" && e.CF != nil && (e.CF.Mode == "daily" || e.CF.Mode == "change")
+	if e.Result != "failed" {
+		return false
+	}
+	switch {
+	case e.Type == "cf-mint" && e.CF != nil:
+		return e.CF.Mode == "daily" || e.CF.Mode == "change"
+	case e.Type == "gh-mint" && e.GH != nil:
+		return e.GH.Mode == "daily" || e.GH.Mode == "change"
+	}
+	return false
 }
 
 // Caller identifies the process that made a request.
@@ -107,6 +120,28 @@ func (c CF) MarshalJSON() ([]byte, error) {
 	return json.Marshal(plain(c))
 }
 
+// GH describes the GitHub token an event is about. It has no field for a
+// token value or a key. Scope is a short summary (ghscope.Summary).
+type GH struct {
+	TokenID string `json:"token_id,omitempty"`
+	Minter  string `json:"minter,omitempty"`
+	Scope   string `json:"scope,omitempty"` // display summary; may be cut short
+	// Repositories and Permissions are the complete scope, never cut: the
+	// record of what a token could reach.
+	Repositories []string          `json:"repositories,omitempty"`
+	Permissions  map[string]string `json:"permissions,omitempty"`
+	Change       string            `json:"change,omitempty"`
+	Mode         string            `json:"mode,omitempty"`
+	Expires      time.Time         `json:"expires,omitzero"` // RFC 3339
+}
+
+// MarshalJSON writes Expires in UTC, whatever zone the caller's time carries.
+func (g GH) MarshalJSON() ([]byte, error) {
+	type plain GH // no methods: avoids recursion
+	g.Expires = g.Expires.UTC()
+	return json.Marshal(plain(g))
+}
+
 // Event is one audit record. Time is set to now (UTC) by Write when zero.
 type Event struct {
 	Time     time.Time
@@ -123,6 +158,7 @@ type Event struct {
 	Detail   string
 	Caller   *Caller
 	CF       *CF
+	GH       *GH
 	Duration time.Duration
 }
 
@@ -143,6 +179,7 @@ type wire struct {
 	Detail   string    `json:"detail,omitempty"`
 	Caller   *Caller   `json:"caller,omitempty"`
 	CF       *CF       `json:"cf,omitempty"`
+	GH       *GH       `json:"gh,omitempty"`
 	Duration string    `json:"duration,omitempty"`
 }
 
@@ -151,7 +188,7 @@ func (e Event) MarshalJSON() ([]byte, error) {
 	w := wire{
 		Time: e.Time, Type: e.Type, Tier: e.Tier, Item: e.Item, Project: e.Project,
 		Ref: e.Ref, Account: e.Account, Reason: e.Reason, Result: e.Result,
-		Word: e.Word, Passkey: e.Passkey, Detail: e.Detail, Caller: e.Caller, CF: e.CF,
+		Word: e.Word, Passkey: e.Passkey, Detail: e.Detail, Caller: e.Caller, CF: e.CF, GH: e.GH,
 	}
 	if e.Duration != 0 {
 		w.Duration = e.Duration.String()
@@ -175,7 +212,7 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	*e = Event{
 		Time: w.Time, Type: w.Type, Tier: w.Tier, Item: w.Item, Project: w.Project,
 		Ref: w.Ref, Account: w.Account, Reason: w.Reason, Result: w.Result,
-		Word: w.Word, Passkey: w.Passkey, Detail: w.Detail, Caller: w.Caller, CF: w.CF,
+		Word: w.Word, Passkey: w.Passkey, Detail: w.Detail, Caller: w.Caller, CF: w.CF, GH: w.GH,
 		Duration: d,
 	}
 	return nil

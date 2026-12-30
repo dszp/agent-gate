@@ -77,6 +77,19 @@ function cfLines(v) {
     el('div', { class: 'meta' }, (l.resources || []).join(' · ')))));
 }
 
+// ghScope renders a GitHub scope: the minter and account, then every
+// permission and repository (the server's order), marks as badges.
+function ghScope(v) {
+  if (!v) return null;
+  const minter = v.minterLabel ? `${v.minterLabel} (${v.minter})` : v.minter;
+  return el('div', { class: 'cf' },
+    el('div', {}, 'Minter ', field('code', 'minter', minter), v.account ? ' · Account ' : null, field('code', 'account', v.account)),
+    v.noProject && el('div', {}, 'No project: only the user and machine that asked can use this token.'),
+    v.window && el('div', {}, 'Window ', field('span', 'lifetime', v.window)),
+    el('ul', { class: 'cf-lines' }, ...(v.lines || []).map((l) => el('li', { class: l.mark ? 'broad' : '' },
+      l.mark && el('span', { class: 'badge' }, l.mark), field('span', 'title', l.text)))));
+}
+
 async function api(path, body, signal) {
   const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, { ...opts, cache: 'no-store', credentials: 'same-origin', signal });
@@ -150,6 +163,7 @@ const sel = {
   cfHours: {}, // Cloudflare change request ID -> chosen hours
   cfVault: {}, // Cloudflare pending ID -> chosen vault ID, stored mode
   cfDays: {},  // Cloudflare pending ID -> chosen lifetime in days, stored mode
+  ghHours: {}, // GitHub change request ID -> chosen window in hours
 };
 
 // --- origins: a tab per machine ---
@@ -169,7 +183,8 @@ const originLine = (p) => (configured(p.origin) ? `from ${originLabel(p.origin)}
 // The bar acts on what the active tab shows and nothing else: ticks on other
 // tabs are kept but inert until their tab is active.
 // A row that cannot be approved as shown is never part of the selection.
-const canApprove = (p) => !p.truncated && !(p.cf && p.cf.problem);
+const problemOf = (p) => (p.cf || p.gh || {}).problem;
+const canApprove = (p) => !p.truncated && !problemOf(p);
 const activeRows = () => rowsOf(activeOrigin).filter(canApprove);
 const activeTicked = () => activeRows().filter((p) => sel.approve.has(p.id));
 function otherTicks() {
@@ -262,6 +277,7 @@ function render() {
   renderUnlock();
   renderApproved();
   renderCloudflare();
+  renderGitHub();
   renderActivity();
   renderPasskeys();
   selectionChanged();
@@ -323,7 +339,16 @@ function renderStatus() {
   const cfTokens = cf ? cf.tokens.filter((t) => tabOf(t) === activeOrigin) : [];
   const cfChanges = cf ? (cf.changes || []).filter((c) => tabOf(c) === activeOrigin) : [];
   const cfWaiting = cf && !activeOrigin ? cf.awaitingCleanup : 0;
-  if (!rows.length && !cfTokens.length && !cfChanges.length && !cfWaiting) {
+  const gh = S.github;
+  const ghTokens = gh ? gh.tokens.filter((t) => tabOf(t) === activeOrigin) : [];
+  const ghChanges = gh ? (gh.changes || []).filter((c) => tabOf(c) === activeOrigin) : [];
+  const ghWaiting = gh && !activeOrigin ? gh.awaitingRevoke : 0;
+  const ghGroup = ghTokens.length || ghChanges.length || ghWaiting;
+  // Shown even with everything locked: that is when the fallback is used.
+  if (gh && gh.askpass && !activeOrigin) {
+    b.append(el('div', { class: 'card sensitive' }, 'When opgate refuses a GitHub request, git uses an askpass credential that bypasses opgate\'s scope and revocation. To stop that, set helper_fallback = "quit" in items.toml.'));
+  }
+  if (!rows.length && !cfTokens.length && !cfChanges.length && !cfWaiting && !ghGroup) {
     b.append(el('p', { class: 'empty' }, activeOrigin ? 'Open access is locked.' : 'Everything is locked.'));
     return;
   }
@@ -333,6 +358,7 @@ function renderStatus() {
       el('button', { type: 'button', onclick: () => lock(kind, what) }, 'Lock')));
   }
   if (cfTokens.length || cfChanges.length || cfWaiting) b.append(cfStatus(cfTokens, cfChanges, cfWaiting));
+  if (ghGroup) b.append(ghStatus(ghTokens, ghChanges, ghWaiting));
   if (!activeOrigin) b.append(el('div', { class: 'row' }, el('button', { type: 'button', class: 'danger', onclick: () => lock('all') }, 'Lock all')));
 }
 
@@ -365,6 +391,36 @@ function cfStatus(tokens, changes, waiting) {
   if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'A locked project token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
   if (tokens.some((t) => t.kind === 'change')) g.append(el('p', { class: 'hint' }, 'A locked change token is deleted at Cloudflare and is not minted again.'));
   if (waiting) g.append(el('p', { class: 'hint' }, `${waiting} Cloudflare ${waiting === 1 ? 'token' : 'tokens'} awaiting cleanup`));
+  return g;
+}
+
+const GH_DAILY_LOCKED = 'Locked. GitHub minting for this project resumes at the next daily arm.';
+const GH_CHANGE_LOCKED = 'Locked. The change gets no more tokens.';
+
+// ghStatus is the GitHub group of Status: one row per live token and one per
+// approved change with no live token, each with its own Lock.
+function ghStatus(tokens, changes, waiting) {
+  const g = el('div', {}, el('h3', {}, 'GitHub'));
+  // Same marker a pending row gets: it shows here only because its remote is gone.
+  const gone = (t) => t.origin && !configured(t.origin) && el('div', { class: 'meta' }, `from ${t.origin} (remote, not configured)`);
+  for (const t of tokens) {
+    const change = t.kind === 'change';
+    g.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, `${change ? 'Change ' : ''}${t.title} · ${t.minterLabel || t.minter} · ${until(t.until)}`), gone(t)),
+      el('button', { type: 'button', onclick: () => lock('gh', t.id, change ? GH_CHANGE_LOCKED : GH_DAILY_LOCKED) }, 'Lock')));
+  }
+  for (const c of changes) {
+    g.append(el('div', { class: 'card spread' },
+      el('div', {}, el('div', { class: 'title' }, `Change ${c.id} · ${c.minterLabel || c.minter} · ${until(c.until)}`),
+        el('div', { class: c.error ? 'bad' : 'meta' }, c.error ? `No live token. Last failure: ${c.error}` : 'No live token.'),
+        gone(c)),
+      el('button', { type: 'button', onclick: () => lock('gh-change', c.id, GH_CHANGE_LOCKED) }, 'Lock')));
+  }
+  // A locked daily token is minted again after the next arm; a locked change
+  // never is.
+  if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'Lock revokes a project token at GitHub. The project gets a new one after the next daily arm.'));
+  if (changes.length || tokens.some((t) => t.kind === 'change')) g.append(el('p', { class: 'hint' }, 'Lock ends a change for good.'));
+  if (waiting) g.append(el('p', { class: 'hint' }, `${waiting} GitHub ${waiting === 1 ? 'token' : 'tokens'} awaiting revoke`));
   return g;
 }
 
@@ -405,16 +461,17 @@ function renderPending() {
   if (controls.childElementCount) b.append(controls);
   for (const p of mine) {
     const box = el('input', { type: 'checkbox', 'aria-label': 'Approve this request' });
-    box.disabled = !!p.truncated || !!(p.cf && p.cf.problem);
+    box.disabled = !canApprove(p);
     box.checked = sel.approve.has(p.id);
     box.addEventListener('change', () => { tick(p.id, box.checked); renderPending(); selectionChanged(); });
     const kind = p.admin ? 'Admin request' : p.kind === 'action' ? `One-time ${p.action || 'use'}`
-      : p.kind === 'unlock' ? 'Unlock request' : p.cf ? (p.cf.change ? 'Cloudflare change token' : 'Cloudflare token scope') : 'Ref access';
+      : p.kind === 'unlock' ? 'Unlock request' : p.cf ? (p.cf.change ? 'Cloudflare change token' : 'Cloudflare token scope')
+        : p.gh ? (p.gh.change ? 'GitHub change token' : 'GitHub token scope') : 'Ref access';
     const meta = [kind, `asked ${ago(p.first)}`];
     if (p.kind === 'unlock') meta.push('unlocks for the default time unless you pick one under Unlock');
     if (p.unverified) meta.push('not yet verified');
     if (p.truncated) meta.push('Cannot approve because the full project or ref cannot be displayed');
-    if (p.cf && p.cf.problem) meta.push('Cannot approve: ' + p.cf.problem);
+    if (problemOf(p)) meta.push('Cannot approve: ' + problemOf(p));
     if (p.count > 1) meta.push(`${p.count} requests, last ${ago(p.last)}`);
     if (p.waiting > 0) meta.push(p.waiting === 1 ? 'an agent is waiting' : `${p.waiting} agents waiting`);
     b.append(el('div', { class: 'card' + (p.sensitive ? ' sensitive' : ''), id: 'p-' + p.id },
@@ -426,9 +483,11 @@ function renderPending() {
           field('code', 'ref', p.ref),
           facts(p.facts),
           cfScope(p.cf),
+          ghScope(p.gh),
           p.admin ? null : el('div', { class: 'reason' }, p.reason || '(no reason given)'),
           el('div', { class: 'meta' }, meta.join(' · ')))),
-      p.cf && (p.cf.change ? cfHoursRow(p) : cfModeRow(p))));
+      p.cf && (p.cf.change ? cfHoursRow(p) : cfModeRow(p)),
+      p.gh && p.gh.change && ghHoursRow(p)));
   }
 }
 
@@ -447,6 +506,23 @@ function cfHoursRow(p) {
   return el('div', { class: 'chips', role: 'group', 'aria-label': 'Token lifetime' },
     ...(p.cf.hours || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.hours === cur),
       onclick: () => { sel.cfHours[p.id] = c.hours; renderPending(); selectionChanged(); } }, c.label)));
+}
+
+// ghHours is the window chosen for a change row: the owner's pick, or the
+// longest on offer.
+function ghHours(p) {
+  const chips = p.gh.hours || [];
+  const d = chips.find((c) => c.default) || chips[chips.length - 1];
+  return sel.ghHours[p.id] || (d ? d.hours : 0);
+}
+
+// ghHoursRow is the window choice for a change row: whole hours up to the
+// window asked. The owner can shorten a request, never lengthen it.
+function ghHoursRow(p) {
+  const cur = ghHours(p);
+  return el('div', { class: 'chips', role: 'group', 'aria-label': 'Change window' },
+    ...(p.gh.hours || []).map((c) => el('button', { type: 'button', class: 'chip', 'aria-pressed': String(c.hours === cur),
+      onclick: () => { sel.ghHours[p.id] = c.hours; renderPending(); selectionChanged(); } }, c.label)));
 }
 
 // cfModeRow is the mode choice for a Cloudflare row. Stored mode adds the
@@ -617,6 +693,34 @@ function renderCloudflare() {
   }
 }
 
+// renderGitHub fills the approved scope and minter sections.
+function renderGitHub() {
+  const gh = S.github;
+  $('gh-scopes').hidden = !gh;
+  $('gh-minters').hidden = !gh || !gh.minters.length;
+  const sb = section('gh-scopes'), mb = section('gh-minters');
+  if (!gh) return;
+  if (!gh.scopes.length) sb.append(el('p', { class: 'empty' }, 'No GitHub scopes are approved.'));
+  for (const sc of gh.scopes) {
+    const where = sc.origin ? `${originLabel(sc.origin)}${configured(sc.origin) ? '' : ' (remote, not configured)'}: ${sc.title}` : sc.title;
+    sb.append(el('div', { class: 'card' },
+      el('div', { class: 'spread' },
+        el('div', { class: 'title' }, where),
+        // sc.project is the key the server revokes by; it is never shown.
+        el('button', { type: 'button', class: 'danger', onclick: () => runAction({ ghRevoke: [sc.project] }, 'Revoked.') }, 'Revoke')),
+      ghScope(sc)));
+  }
+  for (const m of gh.minters) {
+    mb.append(el('div', { class: 'card' },
+      el('div', { class: m.status === 'failed' || m.suspended || m.lastMintError ? 'bad' : '' }, `${m.label || m.name} · ${m.status}`),
+      el('div', { class: 'meta' }, [`Account ${m.account} (${m.accountType})`, m.selection && `Repositories: ${m.selection}`].filter(Boolean).join(' · ')),
+      m.permissions && el('div', { class: 'meta' }, `Permissions: ${m.permissions.join(', ')}`),
+      m.suspended && el('div', { class: 'bad' }, 'Suspended: unsuspend the app installation in GitHub settings.'),
+      m.error && el('div', { class: 'meta' }, `Verification failure: ${m.error}`),
+      m.lastMintError && el('div', { class: 'meta' }, `Last mint failure: ${m.lastMintError}`)));
+  }
+}
+
 function eventItem(e) {
   const parts = [e.type, e.result || e.word, e.project, e.account, e.ref || e.item || e.tier, e.duration, e.reason, e.detail].filter(Boolean);
   return el('li', {}, el('span', { class: 'meta' }, when(e.time) + '  '), parts.join(' · '));
@@ -662,9 +766,10 @@ function renderPasskeys() {
 function selection() {
   const out = {};
   // A Cloudflare row is approved with the digest shown here: a scope with
-  // its mode, a change with its hours.
+  // its mode, a change with its hours. A GitHub row is the same, but a scope
+  // has no choice to make.
   const ticked = activeTicked();
-  const ids = ticked.filter((p) => !p.cf).map((p) => p.id);
+  const ids = ticked.filter((p) => !p.cf && !p.gh).map((p) => p.id);
   if (ids.length) out.approve = ids.sort();
   const cf = {};
   for (const p of ticked.filter((p) => p.cf)) {
@@ -673,6 +778,11 @@ function selection() {
     else cf[p.id] = { mode: cfModeOf(p), digest: p.cf.digest };
   }
   if (Object.keys(cf).length) out.cf = cf;
+  const gh = {};
+  for (const p of ticked.filter((p) => p.gh)) {
+    gh[p.id] = p.gh.change ? { hours: ghHours(p), digest: p.gh.digest } : { digest: p.gh.digest };
+  }
+  if (Object.keys(gh).length) out.gh = gh;
   const o = sel.open[activeOrigin];
   if (activeOrigin) {
     // A remote tab holds only that machine's open window.
@@ -696,7 +806,7 @@ function selectionKey() {
 
 // A ticked request's displayed fields only: a re-request bumping count or
 // time must not hold Approve off indefinitely.
-const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts, p.cf]);
+const rowKey = (p) => JSON.stringify([p.id, p.title, p.project, p.display, p.ref, p.reason, p.action, p.sensitive, p.unverified, p.admin, p.facts, p.cf, p.gh]);
 
 // approvalKey is what a prepared approval was built from: the selection and
 // the ticked requests as displayed. The server's summary is a snapshot taken
@@ -954,6 +1064,7 @@ function renderSummary(list, summary, isNew = () => false) {
       l.spki && el('div', {}, 'SPKI SHA-256 ', field('code', 'spki', l.spki)),
       l.admin && adminFields(l.admin),
       cfScope(l.cf),
+      ghScope(l.gh),
     ));
   }
 }

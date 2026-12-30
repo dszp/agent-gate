@@ -30,6 +30,8 @@ The setup below runs in this order. Each step depends on the ones before it.
 8. [Connect the owner's account](#8-connect-the-owners-account)
 9. [Set up projects](#9-set-up-projects)
 10. [Add a remote machine (optional)](#10-add-a-remote-machine-optional)
+11. [Add Cloudflare minters (optional)](#11-add-cloudflare-minters-optional)
+12. [Add GitHub minters (optional)](#12-add-github-minters-optional)
 
 ## 1. Create the vaults and service accounts
 
@@ -401,6 +403,103 @@ Some Cloudflare and 1Password details were taken from documentation and could no
 - The client IP condition. opgate sends `request.ip` and reads either that or `request_ip`. Extending a daily token sends the filter opgate recorded at mint, never the one read back, so a response read in part cannot drop it; if the read-back does not show the recorded filter, opgate replaces the token instead of extending it, and the minter's expiry update shows `replace`. With `minted_ip = "egress"`, it learns the host's address from the `ip=` line of `https://www.cloudflare.com/cdn-cgi/trace`; confirm the format.
 - The 1Password API Credential template: category `API_CREDENTIAL`, with the field IDs `credential` and `notesPlain`. Run `op item create` with a piped template, then `op item edit` the same way, and check that the item holds the token.
 
+## 12. Add GitHub minters (optional)
+
+A minter is one installation of one GitHub App. opgate keeps the app's private key and uses it only to mint one-hour installation tokens. GitHub support stays off until `items.toml` configures a minter. The app's permissions and the installation's repository selection bound everything opgate can grant.
+
+If you are upgrading from an earlier version, `opgate-admin install <commit>` replaces only the Go binary, and this feature adds the admin verb `enroll-gh-minter`. After you install, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout. Until you do, the admin tool answers `unknown command: enroll-gh-minter`.
+
+### Create the app
+
+Create one private app for each account you own, so that a leaked key reaches only that account. For an organization, create the app in the organization's settings.
+
+1. In GitHub, open **Developer settings** > **GitHub Apps** > **New GitHub App**.
+2. Enter a name and homepage URL, and turn off the webhook (**Active**).
+3. Grant only what agents could ever need. A suggested set of repository permissions:
+
+   | Permission | Access |
+   |---|---|
+   | Contents, Pull requests, Issues | Read and write |
+   | Workflows | Read and write (its only level) |
+   | Actions, Checks, Commit statuses | Read-only |
+   | Metadata | Read-only (GitHub requires it) |
+
+   Grant no **Administration** and no organization permissions. A request for a permission the app doesn't hold, such as `environments` or `actions` write with the set above, answers `scope_unsupported`.
+4. Under **Where can this GitHub App be installed?**, choose **Only on this account**.
+5. Create the app, note its **Client ID**, and generate a private key. GitHub downloads a `.pem` file.
+6. Install the app on the account and choose its repositories. The installation ID is the number at the end of the installation's settings URL (`.../settings/installations/<id>`).
+
+For a client organization, create one more app that can be installed on **Any account**, one per client, and have the client install it on the repositories they choose. To offboard the client, delete that app.
+
+### Configure and enrol
+
+Add a `[github]` section and a minter to `items.toml`, as in [`../examples/items.toml`](../examples/items.toml), and install it as in step 5.
+
+```toml
+[github.minter.personal]
+label = "GitHub: personal account"
+client_id = "Iv23liEXAMPLE"
+installation_id = 12345678
+account = "<account-login>"
+account_type = "User"
+```
+
+All five keys are required. `account_type` is `"User"` or `"Organization"`. A minter name is 1 to 32 characters of `a-z`, `0-9` and `-`, and `gh` is reserved. The `[github]` section also takes `change_default` (2h) and `change_max` (12h, the most allowed) in whole hours, and `helper_fallback`:
+
+- `"quit"` (the default): when opgate refuses, the git credential helper stops git.
+- `"askpass"`: the helper returns nothing, so git goes on to `GIT_ASKPASS`. opgate can't narrow or revoke what askpass returns, so use it only with an askpass that asks you in person. The page shows a warning while it is set.
+
+Enrol the private key. It needs a page approval that names the minter, and in PRF-only mode a passkey with a PRF wrap. The key is read from stdin; there is no path argument.
+
+As root on a terminal:
+
+```bash
+opgate-admin enroll-gh-minter personal < <app>.private-key.pem
+```
+
+Or over deploy SSH:
+
+```bash
+ssh deploy@<host> enroll-gh-minter personal < <app>.private-key.pem
+```
+
+It prints `minter saved` and `status: <result>`. opgate verifies the minter at enrolment and at each daily arm: the installation must belong to the configured `account` and `account_type` and must not be suspended. The key is saved even when verification fails, but the minter mints nothing until a verification passes. After enrolment, delete the `.pem` file.
+
+opgate refuses a configuration that removes a minter, or changes its client ID, installation or account, while one of its tokens is live. Run `opgate lock gh` first. A changed installation or account also needs each project scope approved again.
+
+### Connect git
+
+In the git config of each user who runs agents, on the host and on each remote machine, set the credential helper for GitHub:
+
+```ini
+[credential "https://github.com"]
+    helper =
+    helper = !opgate gh git-credential
+    useHttpPath = true
+```
+
+### Protect branches on GitHub
+
+A token with `contents: write` can push to, force-push or delete any branch. Only a GitHub ruleset limits that, and opgate doesn't create rulesets.
+
+Where your plan allows rulesets, add one to each repository's default branch and release tags (`refs/tags/v*`) that blocks force pushes and deletion, with no bypass for the app. To require review, also require a pull request with one approval: the app's bot authors the pull request, so you can approve it. On a free-plan organization, private repositories can't have rulesets, and opgate's approval is the only control.
+
+### Remove other GitHub credentials
+
+Until you remove every other credential that agents can reach, opgate guards one way in while others stay open. On the host and each remote machine:
+
+1. Run `gh auth logout`.
+2. Remove the stored GitHub logins, and keep the logins for other hosts. For git's file store (`~/.git-credentials`), this command removes only the `github.com` entries:
+
+   ```bash
+   printf 'protocol=https\nhost=github.com\n\n' | git credential-store erase
+   ```
+
+   Also remove any GitHub token kept elsewhere, such as in the operating system's keychain.
+3. Remove `GH_TOKEN` and `GITHUB_TOKEN` from shell profiles and env files.
+4. In VS Code, turn off `git.terminalAuthentication` and `github.gitAuthentication`.
+5. Switch remotes to HTTPS, and make sure no SSH key with GitHub access is reachable from agent sessions, including through a forwarded agent.
+
 ## Day-to-day changes
 
 ### Install a new build
@@ -412,7 +511,7 @@ Some Cloudflare and 1Password details were taken from documentation and could no
    ssh deploy@<host> install <40-hex commit>
    ```
 
-   `install` replaces only the Go binary. When the release adds an admin verb, such as `enroll-cf-minter`, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout afterwards. Until you do, the admin tool answers `unknown command: enroll-cf-minter`.
+   `install` replaces only the Go binary. When the release adds an admin verb, such as `enroll-gh-minter`, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout afterwards. Until you do, the admin tool answers `unknown command: enroll-gh-minter`.
 
 3. Approve the request on the page. It shows the commit, its subject, the diff stat against the installed commit and the SHA-256 of the binary root built.
 

@@ -217,3 +217,44 @@ func TestCFRunScopeChangedPrintsItsLink(t *testing.T) {
 		t.Fatalf("no page: code %d stderr %q", r.code, r.stderr)
 	}
 }
+
+// A Cloudflare project command in a linked git worktree with no manifest
+// of its own resolves to the main checkout's manifest and project, as every
+// project command does (spec, Worktrees).
+func TestCFTokenLinkedWorktreeUsesMainCheckout(t *testing.T) {
+	main := project(t)
+	if err := os.Mkdir(filepath.Join(main, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wt, _ := filepath.EvalSymlinks(t.TempDir())
+	admin := filepath.Join(main, ".git", "worktrees", "wt")
+	if err := os.MkdirAll(admin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, text := range map[string]string{
+		filepath.Join(wt, ".git"):         "gitdir: " + admin,
+		filepath.Join(admin, "commondir"): "../..",
+		filepath.Join(admin, "gitdir"):    filepath.Join(wt, ".git"),
+	} {
+		if err := os.WriteFile(path, []byte(text+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &recordHandler{resp: cfServed}
+	sock := serve(t, h)
+	var out, errb bytes.Buffer
+	code := Run([]string{"cf", "token"}, Env{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errb, Cwd: wt,
+		Getenv: func(k string) string {
+			return map[string]string{"OPGATE_SOCKET": sock, "OPGATE_REASON": "deploy the worker"}[k]
+		},
+	})
+	if code != 0 || out.String() != "cft-example\n" {
+		t.Fatalf("code %d stdout %q stderr %q", code, out.String(), errb.String())
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reqs) != 1 || h.reqs[0].ProjectLabel != main {
+		t.Fatalf("cf-token from the worktree named project %+v, want %s", h.reqs, main)
+	}
+}

@@ -1,6 +1,6 @@
 ---
 name: opgate
-description: Get 1Password secrets and SSH signatures through the opgate broker. Use when a task needs an op:// secret, runs `1p` or `opgate`, or an opgate command exits with a failure word such as not_approved, locked or no_reason.
+description: Get 1Password secrets, SSH signatures and short-lived Cloudflare and GitHub tokens through the opgate broker. Use when a task needs an op:// secret, pushes to GitHub or runs `gh`, runs `1p` or `opgate`, or an opgate command exits with a failure word such as not_approved, locked or no_reason.
 ---
 
 # Using opgate
@@ -35,8 +35,9 @@ If `OPGATE_REMOTE` is set in your environment, you are on a remote machine, such
 | `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). Then it lists the items and SSH groups that are locked and can be requested, the per-use ones, and the opgate page address (`Page:`). `--json` prints the raw status. |
 | `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
 | `opgate wait [--timeout <d>] <request-id>...` | Waits until the owner has decided every listed request, then prints `<id> <state>` for each: `approved`, `denied`, `expired`, `pending` (still open when the wait ended) or `unknown`. Exits 0 only if all were approved. Grants nothing. See [Wait for the owner's decision](#wait-for-the-owners-decision). |
-| `opgate lock [arm\|open\|cf\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
+| `opgate lock [arm\|open\|cf\|gh\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
 | `opgate cf run\|token\|draft\|request` | Cloudflare tokens that opgate mints for this project. See [Cloudflare](#cloudflare). |
+| `opgate gh run\|token\|draft\|request\|git-credential` | GitHub tokens that opgate mints for this project. See [GitHub](#github). |
 
 Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.
 
@@ -137,7 +138,7 @@ A project lists the refs it needs in `.agents/vault.json` at its root:
 { "secrets": ["op://<vaultid>/<itemid>/password"] }
 ```
 
-opgate finds the nearest manifest above the working directory. The file must be a regular file you own, not a symlink, and not writable by group or others. Run project commands from inside the project. A project may only `read`, `inject`, `run` and `check`, and only refs in its manifest. The project label (the root path) is at most 256 characters.
+opgate finds the nearest manifest above the working directory. In a linked git worktree with no manifest above it, opgate uses the main checkout's manifest, and both count as one project. The file must be a regular file you own, not a symlink, and not writable by group or others. Run project commands from inside the project. A project may only `read`, `inject`, `run` and `check`, and only refs in its manifest. The project label (the root path) is at most 256 characters.
 
 There are two kinds of approval:
 
@@ -238,6 +239,132 @@ opgate replaces the token in the same item before it ends, but only while the da
 
 `opgate status` has a `Cloudflare` line listing live tokens and their end times, and any tokens awaiting cleanup. `opgate lock cf` deletes every daily and per-change token now; if it exits `unavailable`, the tokens are no longer served but some are not deleted yet, so tell the owner the count it gives. Run it only when the owner asks. Daily tokens then mint again only after the next daily arm.
 
+## GitHub
+
+opgate mints GitHub tokens for `git` and `gh`, so don't run `gh auth login`, don't store a personal access token, and don't switch a remote to SSH. If `opgate status` has no `GitHub` line, the owner has configured no GitHub minter; tell the owner instead of looking for another credential. `GitHub: off` only means no tokens are live.
+
+A token acts as the owner's GitHub App, so pushes, pull requests and releases show the app's bot as the actor. It reaches only the repositories in the approved scope, and lasts at most one hour.
+
+### git
+
+git gets its token from opgate through a credential helper. The git config of the user who runs git needs this block:
+
+```ini
+[credential "https://github.com"]
+    helper =
+    helper = !opgate gh git-credential
+    useHttpPath = true
+```
+
+The empty `helper =` removes any helper set before it, and `useHttpPath` makes git send the repository name. Remotes must use HTTPS (`https://github.com/<owner>/<repo>.git`).
+
+With the block in place, run git as usual. Set `OPGATE_REASON` on the command, because a first use queues a request:
+
+```bash
+OPGATE_REASON="push the fix branch" git push -u origin HEAD
+```
+
+When opgate refuses, the helper prints `opgate: <word>: <detail>` and tells git to stop, so git asks no other helper, askpass program or prompt. If the owner set `helper_fallback = "askpass"`, git goes on to its askpass instead. git calls the helper only after GitHub refuses an anonymous request, so fetching a public repository needs no token.
+
+### gh and other tools
+
+Run `gh` through `gh run`, from inside the project. It sets `GH_TOKEN` and `GITHUB_TOKEN` for the command only, and replaces any inherited copies.
+
+```bash
+OPGATE_REASON="open the pull request" opgate gh run -- gh pr create --fill
+```
+
+`opgate gh token` prints the token on stdout instead. Use it only for a tool you can't start through `gh run`, and keep the value out of chat, logs and commits.
+
+### The project's scope
+
+The owner approves a scope once. After that, git and `gh run` work whenever the daily arm is on. Open access doesn't serve GitHub tokens. To ask for a scope:
+
+1. Run `opgate gh draft` in the repository. It reads the git remotes and prints a `github` entry on stdout, with notes on stderr. The entry names one minter (`origin`'s, or else the first remote that matches one) and asks for `contents` and `pull_requests` write. Drafting grants nothing.
+2. Put the entry under the `github` key of `.agents/vault.json`:
+
+   ```json
+   {
+     "github": {
+       "minter": "personal",
+       "repositories": ["<repo-name>"],
+       "permissions": { "contents": "write", "pull_requests": "write" }
+     }
+   }
+   ```
+
+   `minter`, `repositories` and `permissions` are all required. Repositories are bare names in the minter's account, from 1 to 500. A project scope can hold `contents`, `pull_requests`, `issues`, `checks`, `statuses` and `deployments` at `read` or `write`, `metadata` at `read`, and `actions` at `read`. Ask only for what the work needs.
+3. Run the git or `gh run` command with `OPGATE_REASON` set. The first run answers `not_approved` and queues the scope. Give the owner the link, as in [Tell the owner, with the link](#tell-the-owner-with-the-link), and run `opgate wait <request-id>`.
+4. When the owner approves, run the command again. Without the daily arm it answers `locked`; ask for the arm as in [Ask the owner to unlock](#ask-the-owner-to-unlock).
+
+`gh run` and `gh token` take `--wait` to hold the request open. git can't wait.
+
+When you change the `github` entry, the next call answers `scope_changed` and queues a new request. Restore the old entry to use the existing approval again.
+
+### A token for one change
+
+Ask for a token of its own when the work needs a repository or permission outside the project scope. `workflows`, `environments` and `actions` write are allowed only in a per-change token. A scope file has the same shape as the manifest entry (the `minter` key is optional here). For example, to push a change to a file under `.github/workflows/`, write this as `scope.json`:
+
+```json
+{
+  "repositories": ["<repo-name>"],
+  "permissions": { "contents": "write", "workflows": "write" }
+}
+```
+
+Then request it:
+
+```bash
+OPGATE_REASON="push a change to the release workflow" opgate gh request --minter personal --hours 2 -i scope.json
+```
+
+The command prints the request ID on stdout and returns at once. Give the owner the link, then run `opgate wait <id>` in the background. After the owner approves, push with the token:
+
+```bash
+OPGATE_GH_CHANGE=<id> git push
+```
+
+To run `gh` or another tool with a change token, use `opgate gh run --change <id> -- <command>`.
+
+git picks a change token by itself when the project scope doesn't cover the repository and exactly one live change does. If the project scope covers the repository, or several changes do, set `OPGATE_GH_CHANGE`. A push that changes a workflow file needs it.
+
+`--hours` is a whole number from 1 up to the owner's limit (12 unless configured otherwise); without it, opgate asks for the owner's default, 2 hours unless configured otherwise. The owner can shorten it. The token works only for callers in the project that asked. It ends at its end time, when anyone runs `opgate lock gh` or `opgate lock all`, and at a restart. The daily arm ending does not end it. After it ends, request a new change.
+
+### Outside a project (no project)
+
+`opgate gh request` also works where there is no manifest, for example to clone a private repository that has none yet. The token is bound to your user and machine instead of a project, and the page marks the request "no project".
+
+```bash
+printf '%s' '{"repositories":["<repo-name>"],"permissions":{"contents":"read"}}' \
+  | OPGATE_REASON="clone <repo-name> to add its manifest" opgate gh request --minter personal --hours 1 -i -
+# After the owner approves:
+git clone https://github.com/<account-login>/<repo-name>.git
+```
+
+The clone uses the helper, which finds your one live change that covers the repository. A directory with no manifest counts as outside a project, so later pushes and fetches there use the same change. Once the repository has a manifest, the change no longer matches: request the project's scope.
+
+### Editors
+
+VS Code sets `GIT_ASKPASS` in its terminals and can answer it with its own GitHub login, which bypasses opgate. Ask the owner to turn off `git.terminalAuthentication` and `github.gitAuthentication` in VS Code settings.
+
+### GitHub refusals
+
+`gh` uses the failure words in [Failure words](#failure-words), with these meanings. Don't retry until what the detail names has changed.
+
+- `not_found`: GitHub is not configured, the manifest has no `github` entry, no such minter is configured, or no such change exists for this caller.
+- `no_manifest`: you are outside a project and no live change covers the repository. Run the command in the project, or request a change.
+- `no_reason`: set `OPGATE_REASON`. A new scope and every `gh request` need one.
+- `locked`: the daily arm is off, or `lock gh`, a restart or a minter change ended the access. Ask for the arm, or for a change token, request a new change.
+- `expired`: the change's window ended. Request a new change.
+- `not_approved` with `does not cover` or `is not the account of`: the approved scope doesn't reach that repository, and nothing was queued. Add the repository to the entry, or request a change.
+- `ambiguous`: several changes reach the repository. Set `OPGATE_GH_CHANGE` to one of the IDs in the detail.
+- `scope_denied`: the scope names a permission that no token may hold, such as `administration` or an organization permission, one opgate doesn't list, or, in a project scope, a per-change permission.
+- `scope_unsupported`: GitHub refused a repository or permission as outside what the app installation grants, or the installation is suspended. Tell the owner, with the detail.
+- `mint_failed`: GitHub refused for another reason or couldn't be reached, or the minter is not verified. Tell the owner, with the detail.
+- `unsupported` with `git sent no repository path`: set `useHttpPath = true`, as in [git](#git).
+
+`opgate status` has a `GitHub` line listing live tokens and when they end. `opgate lock gh` revokes every daily and per-change token at GitHub; run it only when the owner asks. Daily tokens then mint again only after the next daily arm.
+
 ## Ask the owner to unlock
 
 Some refusals queue a request on the opgate page; others queue nothing, and the owner learns of them only if you say so. Before you ask the owner for anything, run `opgate status` to see what is unlocked, what is locked, which items are per-use, and the page address.
@@ -326,10 +453,10 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 | `unsupported` | 64 | Bad arguments, an unknown verb, or something opgate does not allow, such as a write from a project or `item template`. | Fix the command. Don't work around the refusal with another tool. |
 | `unavailable` | 71 | opgate is not running, its socket is not the opgate broker, 1Password could not be reached, or the approval queue is full. | Tell the owner. Don't loop. |
 | `internal` | 70 | An opgate bug. | Tell the owner, with the full error line. |
-| `scope_changed` | 79 | The manifest's `cloudflare` entry differs from the scope the owner approved. Where the detail says "approval requested", a request is queued. | Tell the owner what changed, with the link. Run `opgate wait <id>`, then run the command again. Each further edit queues another request; restore the old entry to use the existing approval. |
-| `scope_denied` | 80 | The scope names a permission group that opgate never grants, however it is written. Nothing was queued. | Remove the group. If the work needs it, tell the owner that opgate can't grant it. Don't try another spelling. |
-| `scope_unsupported` | 81 | Cloudflare can't take the scope as written: the minter has no group by that name, a zone isn't in the account, or Cloudflare refused a resource. opgate never widens a scope to make it fit. | Read the detail and fix the name it points to, starting from `opgate cf draft`. If the detail names the minter or Cloudflare, tell the owner. |
-| `mint_failed` | 82 | Cloudflare refused or couldn't be reached when opgate minted the token, or the minter is blocked by its own IP filter. The detail has Cloudflare's status and message. | Tell the owner, with the detail. Don't loop. If the detail says the public IP changed and asks for a new change, request a new change. |
+| `scope_changed` | 79 | The manifest's `cloudflare` or `github` entry differs from the scope the owner approved. Where the detail says "approval requested", a request is queued. | Tell the owner what changed, with the link. Run `opgate wait <id>`, then run the command again. Each further edit queues another request; restore the old entry to use the existing approval. |
+| `scope_denied` | 80 | The scope names a permission group or permission that opgate won't grant in this kind of request. Nothing was queued. | Remove it. If the work needs it, tell the owner that opgate can't grant it. Don't try another spelling. |
+| `scope_unsupported` | 81 | Cloudflare or GitHub can't take the scope as written: the minter has no group by that name, a zone isn't in the account, or the service refused a resource, repository or permission. opgate never widens a scope to make it fit. | Read the detail and fix the name it points to, starting from `opgate cf draft` or `opgate gh draft`. If the detail names the minter, Cloudflare or GitHub, tell the owner. |
+| `mint_failed` | 82 | Cloudflare or GitHub refused or couldn't be reached when opgate minted the token, or the minter is unusable, for example blocked by its own IP filter or not verified. The detail says which. | Tell the owner, with the detail. Don't loop. If the detail says the public IP changed and asks for a new change, request a new change. |
 
 ### `not_approved`
 

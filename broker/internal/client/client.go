@@ -36,7 +36,7 @@ const (
 	defaultSocket  = relay.DefaultSocket
 	connectTimeout = 2 * time.Second
 	maxResponse    = relay.MaxResponse
-	usage          = "usage: opgate read|inject|run|cf|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass|git-sign ..."
+	usage          = "usage: opgate read|inject|run|cf|gh|item|document|whoami|ref-id|status|request-unlock|wait|lock|check|vault-pass|git-sign ..."
 )
 
 // baseDeadline is the overall budget for one exchange; --wait adds to it.
@@ -180,6 +180,8 @@ func (s *session) dispatch(args []string) error {
 	case "cf":
 		// Subcommands, each with its own flags.
 		return s.cf(rest)
+	case "gh":
+		return s.gh(rest)
 	}
 	var o opts
 	fs := s.flagSet(verb, &o)
@@ -238,6 +240,7 @@ func (s *session) dispatch(args []string) error {
 				return s.printOut(r)
 			}
 			out := FormatStatus(*r.Status, r.ItemKinds, r.ItemModes, r.CFConfigured, r.CF, r.CFCleanup, time.Now())
+			out += formatGitHub(r.GHConfigured, r.GH, time.Now())
 			if r.PageURL != "" {
 				out += "Page: " + clean(r.PageURL) + "\n"
 			}

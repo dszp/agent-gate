@@ -141,7 +141,7 @@ func TestLocalRelativeLabelRefused(t *testing.T) {
 func TestRemoteCallerAuditNamesRemote(t *testing.T) {
 	f := remoteFixture(t)
 	var got []audit.Event
-	f.b.writeAudit = func(e audit.Event) error { got = append(got, e); return nil }
+	f.b.setWriteAudit(func(e audit.Event) error { got = append(got, e); return nil })
 	resp, _ := f.b.Handle(context.Background(), audit.Caller{UID: os.Getuid()}, rpc.Req{Op: "status"}, nil)
 	if !resp.OK {
 		t.Fatalf("status: %+v", resp)

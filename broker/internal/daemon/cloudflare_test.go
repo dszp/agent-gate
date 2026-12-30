@@ -1928,14 +1928,14 @@ func TestLockAllDeletesCFTokensBeforeAnswering(t *testing.T) {
 func TestCFServeNeedsAuditRecord(t *testing.T) {
 	f, fake := cfApprovedFixture(t)
 	f.arm()
-	real := f.b.writeAudit
+	real := f.b.auditWriter()
 	f.b.mu.Lock()
-	f.b.writeAudit = func(e audit.Event) error {
+	f.b.setWriteAudit(func(e audit.Event) error {
 		if e.Type == "cf-serve" {
 			return errors.New("example: disk full")
 		}
 		return real(e)
-	}
+	})
 	f.b.mu.Unlock()
 	r := cfToken(f)
 	if r.OK || len(r.Values) != 0 {
@@ -1943,7 +1943,7 @@ func TestCFServeNeedsAuditRecord(t *testing.T) {
 	}
 	wantWord(t, r, "internal")
 	f.b.mu.Lock()
-	f.b.writeAudit = real
+	f.b.setWriteAudit(real)
 	f.b.mu.Unlock()
 	wantOK(t, cfToken(f))
 	if n := len(fake.Live()); n != 1 {

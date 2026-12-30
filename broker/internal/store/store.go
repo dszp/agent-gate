@@ -37,6 +37,7 @@ const (
 	fileNames     = "names.json"
 	fileVaults    = "vaults.json"
 	fileCF        = "cloudflare.json"
+	fileGH        = "github.json"
 
 	// Pending request kinds.
 	KindRef    = "ref"
@@ -49,6 +50,10 @@ const (
 	// KindCFChange is a request for one short-lived Cloudflare token.
 	KindCFScope  = "cf-scope"
 	KindCFChange = "cf-change"
+	// KindGHScope is a project's request for a daily GitHub token scope;
+	// KindGHChange is a request for a per-change window of GitHub tokens.
+	KindGHScope  = "gh-scope"
+	KindGHChange = "gh-change"
 
 	// Platforms that count as PRF evidence.
 	platformIOS   = "ios"
@@ -97,6 +102,11 @@ type Pending struct {
 	// request never stands in for a remote one.
 	Origin      string `json:",omitempty"`
 	VerifiedRef bool   `json:",omitempty"`
+	// OriginBind is the digest of the [remote.*] entry (name, UID, label)
+	// Origin had when it asked; "" for a local caller. A remote defined
+	// under the same name with another entry, even while the broker was
+	// stopped, does not match and inherits nothing.
+	OriginBind string `json:",omitempty"`
 	// Facts are broker-built, labelled values describing what an action
 	// does (a git tag's name, object, tagger and message), shown apart
 	// from the agent's Reason.
@@ -110,6 +120,14 @@ type Pending struct {
 	CFMinter   string          `json:",omitempty"`
 	CFScope    json.RawMessage `json:",omitempty"`
 	CFLifetime time.Duration   `json:",omitempty"`
+	// GHMinter, GHScope and GHWindow describe a GitHub request: the
+	// configured minter, the parsed scope and the requested change window.
+	// GHNoProject marks a change requested outside any project. They never
+	// carry a token value.
+	GHMinter    string          `json:",omitempty"`
+	GHScope     json.RawMessage `json:",omitempty"`
+	GHWindow    time.Duration   `json:",omitempty"`
+	GHNoProject bool            `json:",omitempty"`
 }
 
 // Fact is one labelled value on a pending row.
@@ -135,6 +153,7 @@ const (
 func copyPending(p Pending) Pending {
 	p.Facts = slices.Clone(p.Facts)
 	p.CFScope = slices.Clone(p.CFScope)
+	p.GHScope = slices.Clone(p.GHScope)
 	if p.Admin != nil {
 		copy := *p.Admin
 		copy.Payload = slices.Clone(copy.Payload)
@@ -183,6 +202,7 @@ type Store struct {
 	denies    []deny
 	names     NameCache
 	cf        CFState
+	gh        GHState
 	displayMu sync.Mutex
 	displays  map[string]string
 }
@@ -211,7 +231,7 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{dir: dir, syncDirectory: (*os.File).Sync}
 	var cached NameCache
-	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &cached, fileVaults: &s.names, fileCF: &s.cf}
+	files := map[string]any{filePasskeys: &s.passkeys, fileNames: &cached, fileVaults: &s.names, fileCF: &s.cf, fileGH: &s.gh}
 	var snapshot decisionState
 	switch _, err := os.Stat(filepath.Join(dir, fileDecisions)); {
 	case err == nil:
@@ -604,7 +624,8 @@ func (s *Store) AdminRequests() []Pending {
 }
 
 func samePending(a, b Pending) bool {
-	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin || a.CFMinter != b.CFMinter {
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin || a.OriginBind != b.OriginBind || a.CFMinter != b.CFMinter ||
+		a.GHMinter != b.GHMinter || a.GHNoProject != b.GHNoProject || a.GHWindow != b.GHWindow {
 		return false
 	}
 	if a.Kind == KindAction || a.Kind == KindUnlock {
@@ -629,9 +650,9 @@ var ErrPendingFull = errors.New("pending queue is full")
 // live waiter preserves its reason. A caller-supplied ID inserts a distinct row.
 func (s *Store) AddPending(p Pending) (Pending, error) {
 	switch p.Kind {
-	case KindRef, KindAction, KindUnlock, KindCFScope, KindCFChange:
+	case KindRef, KindAction, KindUnlock, KindCFScope, KindCFChange, KindGHScope, KindGHChange:
 	default:
-		return Pending{}, fmt.Errorf("store: pending kind %q must be %q, %q, %q, %q or %q", p.Kind, KindRef, KindAction, KindUnlock, KindCFScope, KindCFChange)
+		return Pending{}, fmt.Errorf("store: pending kind %q must be %q, %q, %q, %q, %q, %q or %q", p.Kind, KindRef, KindAction, KindUnlock, KindCFScope, KindCFChange, KindGHScope, KindGHChange)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

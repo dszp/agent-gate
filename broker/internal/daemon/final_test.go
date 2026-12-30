@@ -110,12 +110,21 @@ func TestDecisionEventsSayWhatWasDecided(t *testing.T) {
 	if r := f.adminRPC(0, AdminRequest{Op: "consume", Args: args}); r.Code != 0 {
 		t.Fatalf("consume %#v", r)
 	}
-	for _, typ := range []string{"admin-request", "approve", "admin-consume"} {
+	for _, typ := range []string{"approve", "admin-consume"} {
 		evs := eventsOf(t, f, typ)
 		last := evs[len(evs)-1]
 		if !strings.Contains(last.Detail, commit) || !strings.Contains(last.Detail, sum) {
 			t.Fatalf("%s event lacks commit and SHA-256: %+v", typ, last)
 		}
+	}
+	// A queued request is in audit.jsonl only: anyone with the deploy key can
+	// queue one, so it is not a decision.
+	if evs := eventsOf(t, f, "admin-request"); len(evs) != 0 {
+		t.Fatalf("admin-request reached the decisions: %+v", evs)
+	}
+	reqs := eventsOfAll(t, f, "admin-request")
+	if len(reqs) == 0 || !strings.Contains(reqs[len(reqs)-1].Detail, commit) || !strings.Contains(reqs[len(reqs)-1].Detail, sum) {
+		t.Fatalf("admin-request in audit.jsonl lacks commit and SHA-256: %+v", reqs)
 	}
 }
 
@@ -661,7 +670,8 @@ func TestLockFloodKeepsDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.b.mu.Lock()
-	f.b.audit, f.b.writeAudit = small, small.Write
+	f.b.audit = small
+	f.b.setWriteAudit(small.Write)
 	f.b.mu.Unlock()
 	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
 	old := lookupUser
@@ -706,7 +716,7 @@ func TestAdminRequestsRateLimited(t *testing.T) {
 		}
 		f.adminRPC(0, AdminRequest{Op: "cancel", Args: args[:1]})
 	}
-	if n := len(eventsOf(t, f, "admin-request")); n != refusalsPerMinute {
+	if n := len(eventsOfAll(t, f, "admin-request")); n != refusalsPerMinute {
 		t.Fatalf("%d admin-request events, want %d", n, refusalsPerMinute)
 	}
 }

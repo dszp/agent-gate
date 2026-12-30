@@ -200,7 +200,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		res = failure("unsupported", "not available to remote callers")
 	}
 	switch req.Op {
-	case "read", "inject", "run", "check", "vault-pass", "cf-token", "cf-request":
+	case "read", "inject", "run", "check", "vault-pass", "cf-token", "cf-request", "gh-token", "gh-request":
 		if res.Word != "" {
 			break
 		}
@@ -220,14 +220,24 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		project = p.Root
 	}
 	event := audit.Event{Caller: &caller, Project: project}
-	if req.Op == "cf-token" || req.Op == "cf-request" {
+	switch req.Op {
+	case "cf-token", "cf-request":
 		// Logged as refused, so it stays out of decisions.jsonl (ruling F24).
 		event.Type = "cf-refused"
+	case "gh-token", "gh-request":
+		event.Type = "gh-refused"
 	}
 	if utf8.RuneCountInString(req.Reason) <= 300 {
 		event.Reason = req.Reason
 	}
 	defer func() {
+		if !resp.OK && req.Op == "gh-token" {
+			// The credential helper does what the config says on any
+			// refusal: quit, or fall back to askpass.
+			if cfg := b.ghCfg.Load(); cfg != nil {
+				resp.GHFallback = cfg.HelperFallback
+			}
+		}
 		if !resp.OK {
 			b.mu.Lock()
 			defer b.mu.Unlock()
@@ -271,6 +281,13 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		resp := rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}
 		// Reads the store and the clock only: no network, no b.mu.
 		resp.CFConfigured, resp.CF = b.cfStatus(caller.Remote)
+		resp.GHConfigured, resp.GHFallback, resp.GH = b.ghStatus(caller.Remote, originBind(entry))
+		if cfg := b.ghCfg.Load(); cfg.Active() {
+			resp.GHMinters = map[string]string{}
+			for name, m := range cfg.Minters {
+				resp.GHMinters[name] = m.Account
+			}
+		}
 		if resp.CFConfigured && caller.Remote == "" {
 			// Like the page, which shows the count on this host's tab only.
 			resp.CFCleanup = b.cf.AwaitingCleanup()
@@ -298,10 +315,14 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			what = req.Args[0]
 		}
 		target := grants.LockTarget(what)
-		if target.Kind == "cf" {
+		switch target.Kind {
+		case "cf":
 			// Network calls: not under b.mu (ruling F14).
 			b.mu.Unlock()
 			return b.cfLockOp(caller), nil
+		case "gh":
+			b.mu.Unlock()
+			return b.ghLockOp(caller), nil
 		}
 		if target == grants.Tier("open") {
 			// "open" names the caller's own window; a remote machine
@@ -313,10 +334,20 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		if err != nil {
 			return failure("not_found", err.Error()), nil
 		}
-		if target == grants.All() && b.cfCfg.Load().Active() {
-			// lock all ends every daily and per-change token: delete them
-			// before answering, as lock cf does, not only on the next pass.
-			return b.cfLockOp(caller), nil
+		if target == grants.All() {
+			// lock all ends every daily and per-change token: delete or
+			// revoke them before answering, as lock cf and lock gh do, not
+			// only on the next pass. Both run; the first failure answers.
+			res := rpc.Resp{OK: true}
+			if b.cfCfg.Load().Active() {
+				res = b.cfLockOp(caller)
+			}
+			if b.ghPresent() {
+				if gh := b.ghLockOp(caller); res.OK {
+					res = gh
+				}
+			}
+			return res, nil
 		}
 		return rpc.Resp{OK: true}, nil
 	}
@@ -341,6 +372,10 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		return b.cfTokenOp(ctx, caller, entry, req, p), nil
 	case "cf-request":
 		return b.cfRequestOp(caller, entry, req, p), nil
+	case "gh-token":
+		return b.ghTokenOp(ctx, caller, entry, req, p, &event), nil
+	case "gh-request":
+		return b.ghRequestOp(caller, entry, req, p, &event), nil
 	case "ref-id":
 		return b.refIDOp(ctx, caller, req, p), nil
 	default:
@@ -773,8 +808,13 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 	if row.Action != "" {
 		what = row.Action
 	}
-	if row.Kind == store.KindCFScope {
+	switch row.Kind {
+	case store.KindCFScope:
 		what = "Cloudflare deploy token scope (minter " + row.CFMinter + ")"
+	case store.KindGHScope:
+		what = "GitHub token scope (minter " + row.GHMinter + ")"
+	case store.KindGHChange:
+		what = "GitHub per-change token (minter " + row.GHMinter + ", " + row.GHWindow.String() + ")"
 	}
 	for _, f := range row.Facts {
 		what += " · " + f.Label + " " + f.Value
@@ -805,9 +845,10 @@ func (b *broker) notify(row store.Pending, waiting bool) {
 // event; one that changed nothing costs no approval, so it goes through the
 // caller's rate-limited window and never reaches decisions.jsonl.
 func (b *broker) lock(target grants.Target, caller *audit.Caller) error {
-	if target.Kind == "cf" {
-		// Deleting Cloudflare tokens is network work, never under b.mu:
-		// clients use cfLockOp, the page its own path.
+	if target.Kind == "cf" || target.Kind == "gh" {
+		// Deleting Cloudflare tokens or revoking GitHub ones is network
+		// work, never under b.mu: clients use cfLockOp and ghLockOp, the
+		// page its own path.
 		return fmt.Errorf("unknown lock target")
 	}
 	if target.Kind == "item" {
@@ -819,6 +860,7 @@ func (b *broker) lock(target grants.Target, caller *audit.Caller) error {
 	if target.Kind != "item" {
 		// A tier or all lock may end daily tokens: delete them now (F15).
 		b.kickCF()
+		b.kickGH()
 	}
 	b.cancelOpenIfChanged()
 	discarded := 0

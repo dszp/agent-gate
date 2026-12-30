@@ -28,6 +28,8 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/ghapi"
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/notify"
@@ -77,7 +79,10 @@ type broker struct {
 	seal               *seal.Store
 	grants             *grants.State
 	audit              *audit.Log
-	writeAudit         func(audit.Event) error
+	// auditHook is the audit writer: al.Write, or a test's replacement.
+	// It is read without b.mu by background goroutines, so it is atomic;
+	// tests swap it with setWriteAudit.
+	auditHook atomic.Pointer[func(audit.Event) error]
 	// bg tracks the goroutines the broker starts for Cloudflare work
 	// (verify at arm, change and stored mints, item deletes, cleanup). Run
 	// waits for it, outside b.mu, before the audit log closes; each one
@@ -130,6 +135,13 @@ type broker struct {
 	cfCfg atomic.Pointer[config.Cloudflare]
 	// cfKick wakes cfWorker for a pass.
 	cfKick chan struct{}
+	// gh manages GitHub App installation tokens, as cf does Cloudflare's:
+	// ghAPI is read at call time, ghCfg is the [github] section republished
+	// on every reload, and ghKick wakes ghWorker.
+	gh     *ghmint.Manager
+	ghAPI  ghapi.Client
+	ghCfg  atomic.Pointer[config.GitHub]
+	ghKick chan struct{}
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -178,10 +190,11 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{ctx: ctx, cfg: cfg, items: items, remotes: remoteMap(cfg.Remotes), store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
+	b := &broker{ctx: ctx, cfg: cfg, items: items, remotes: remoteMap(cfg.Remotes), store: st, seal: ss, audit: al, salt: salt, stateDir: stateDir,
 		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]onceGrant{}, waitOwners: map[string]*waiter{}, outcomes: map[string]outcome{}, settled: make(chan struct{}),
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
+	b.setWriteAudit(al.Write)
 	b.writeRoutes = b.names.Routes
 	if err := b.dropSignatureRows(); err != nil {
 		return nil, err
@@ -214,6 +227,13 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	}
 	b.pusher = b.newPusher(cfg)
 	b.initCF(items)
+	b.initGH(items)
+	// GitHub grants of a remote removed or re-defined while the broker was
+	// stopped end before it serves; a failure to record that stops it.
+	if err := b.withdrawRemoteGH(cfg.Remotes, nil); err != nil {
+		al.Close()
+		return nil, err
+	}
 	go b.displayWorker()
 	return b, nil
 }
@@ -228,12 +248,24 @@ func validateOpBin(path string) error {
 
 func (b *broker) wake() {
 	b.kickCF()
+	b.kickGH()
 	b.events.Notify()
 	select {
 	case b.changed <- struct{}{}:
 	default:
 	}
 }
+
+// writeAudit writes one audit event through the current hook.
+func (b *broker) writeAudit(e audit.Event) error { return (*b.auditHook.Load())(e) }
+
+// setWriteAudit replaces the audit writer (a test seam). It is safe while
+// background goroutines log.
+func (b *broker) setWriteAudit(f func(audit.Event) error) { b.auditHook.Store(&f) }
+
+// auditWriter returns the current audit writer, to wrap or restore it.
+func (b *broker) auditWriter() func(audit.Event) error { return *b.auditHook.Load() }
+
 func (b *broker) log(e audit.Event) {
 	if err := b.writeAudit(e); err != nil {
 		log.Printf("opgate audit: %v", err)
@@ -254,6 +286,7 @@ func (b *broker) maintenance() {
 			if target == grants.Tier("arm") {
 				// The arm's daily tokens go now, not at the hourly pass.
 				b.kickCF()
+				b.kickGH()
 			}
 			e := audit.Event{Type: "grant-expire", Result: "expired"}
 			if target.Kind == "tier" {
@@ -477,6 +510,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	}
 	wg.Go(b.maintenance)
 	wg.Go(b.cfWorker)
+	wg.Go(b.ghWorker)
 	start(func() error {
 		return rpc.Serve(ctx, client, b, rpc.Limits{WaitMax: maxRPCWait, MaxConns: 64, MaxPerUID: 16})
 	})
@@ -487,6 +521,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	start(func() error { return httpServer.Serve(pageListener) })
 	// The listeners are up: deal with what the last run left at Cloudflare.
 	b.cfStartupCleanup()
+	b.ghStartupCleanup()
 	defer func() {
 		cancel()
 		if admin != nil {
@@ -512,6 +547,14 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 			cfCtx, cfCancel := context.WithTimeout(context.Background(), cfShutdownTimeout)
 			_ = b.cf.Lock(cfCtx, "")
 			cfCancel()
+			b.mu.Lock()
+		}
+		if b.ghPresent() {
+			// GitHub tokens end with the broker too, revoked from memory
+			// without the seal and without b.mu (network calls). One left
+			// live has a revocation record the next start opens.
+			b.mu.Unlock()
+			b.ghShutdown()
 			b.mu.Lock()
 		}
 		b.seal.Lock()
@@ -630,6 +673,20 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	if err != nil {
 		return err
 	}
+	// A remote whose [remote.*] entry is removed or changed is withdrawn,
+	// so a machine later configured under the same name inherits nothing.
+	withdrawn := map[string]bool{}
+	for _, r := range b.cfg.Remotes {
+		if !slices.Contains(cfg.Remotes, r) {
+			withdrawn[r.Name] = true
+		}
+	}
+	// Its GitHub access ends first: the store write can fail, and a failure
+	// must reject the reload before any of its other effects (SSH
+	// reconciliation, the PRF switch, grant locks, cancelled requests).
+	if err := b.withdrawRemoteGH(cfg.Remotes, withdrawn); err != nil {
+		return err
+	}
 	if err = b.reconcileSSH(items, func() error {
 		if cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
 			if err := b.prfTransitionReady(); err != nil {
@@ -680,13 +737,8 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		}
 	}
 	// A remote window ends when the open tier changes, as this host's does,
-	// and when its [remote.*] entry is removed or changed, so a machine
-	// later configured under the same name does not inherit the window.
-	withdrawn := map[string]bool{}
+	// and when the remote is withdrawn.
 	for _, r := range b.cfg.Remotes {
-		if !slices.Contains(cfg.Remotes, r) {
-			withdrawn[r.Name] = true
-		}
 		if b.cfg.Tiers["open"] != cfg.Tiers["open"] || withdrawn[r.Name] {
 			b.grants.Lock(grants.OpenTier(r.Name))
 		}
@@ -697,6 +749,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	b.clearOnce()
 	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
 	b.cfCfg.Store(items.Cloudflare)
+	b.ghCfg.Store(items.GitHub)
 	b.userNames = nil
 	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are
@@ -719,6 +772,9 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 		return err
 	}
 	if err := checkCFMinters(b.items.Cloudflare, items.Cloudflare, b.store.CF(), time.Now()); err != nil {
+		return err
+	}
+	if err := checkGHMinters(b.items.GitHub, items.GitHub, b.store.GH()); err != nil {
 		return err
 	}
 	for _, item := range items.Items {

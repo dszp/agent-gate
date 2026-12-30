@@ -45,6 +45,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/policy"
@@ -150,6 +151,14 @@ type Deps struct {
 	// not, so it is never minted. Like CFLock it must not take the broker
 	// lock; a *cfmint.Error with word "not_found" names an unknown change.
 	CFLockChange func(changeID string) error
+	// GitHub reports the live GitHub tokens, approved changes and minter
+	// statuses. Nil leaves GitHub off the page.
+	GitHub func() ghmint.Snapshot
+	// GHLock revokes one GitHub token record, or every one when recordID is
+	// empty; GHLockChange ends an approved per-change request by its ID.
+	// Both make GitHub calls and must not take the broker lock.
+	GHLock       func(recordID string) error
+	GHLockChange func(changeID string) error
 	// EnrollCode consumes a root-printed one-time code. It is consulted only
 	// while no passkey is registered.
 	EnrollCode func(code string) bool
@@ -835,6 +844,8 @@ type pendingView struct {
 	Facts []factView `json:"facts,omitempty"`
 	// CF is a Cloudflare request's scope, group by group.
 	CF *cfPendingView `json:"cf,omitempty"`
+	// GH is a GitHub request's scope.
+	GH *ghPendingView `json:"gh,omitempty"`
 }
 
 type factView struct {
@@ -1021,6 +1032,9 @@ type stateView struct {
 	// CFMissingMinters is outside Cloudflare so it shows when the config
 	// has no minter left at all.
 	CFMissingMinters []cfMissingMinterView `json:"cfMissingMinters,omitempty"`
+	// GitHub is nil, and absent from the JSON, when GitHub has nothing to
+	// show.
+	GitHub *GHStateView `json:"github,omitempty"`
 }
 
 // sortedPending lists sensitive requests first, newest first within each.
@@ -1097,6 +1111,9 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 		if p.Kind == store.KindCFScope || p.Kind == store.KindCFChange {
 			pv.CF = s.cfPending(p)
 		}
+		if p.Kind == store.KindGHScope || p.Kind == store.KindGHChange {
+			pv.GH = s.ghPending(p)
+		}
 		v.Pending = append(v.Pending, pv)
 	}
 
@@ -1146,6 +1163,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 
 	v.Cloudflare = s.cfState()
 	v.CFMissingMinters = s.cfMissingMinters()
+	v.GitHub = s.ghState()
 
 	pks := s.d.Store.Passkeys()
 	v.Enroll = len(pks) == 0
@@ -1221,6 +1239,10 @@ func pendingTitle(p store.Pending, items *config.Items) (string, bool) {
 		}
 		return visible(adminTitle(a, items)), true
 	}
+	if p.Kind == store.KindGHChange && p.GHNoProject {
+		// Its project key is only the caller's host or remote name.
+		return "No project", false
+	}
 	if group, ok := strings.CutPrefix(p.Action, "ssh-sign "); ok && p.Project == "" && p.Ref == "" {
 		return visible("SSH sign · " + group), false
 	}
@@ -1262,6 +1284,8 @@ func adminTitleOf(a approve.Payload, items *config.Items) string {
 		return "Enrol token · " + args[0] + " / " + args[1]
 	case op == "enroll-cf-minter" && len(args) == 1:
 		return "Enrol Cloudflare minter · " + args[0]
+	case op == "enroll-gh-minter" && len(args) == 1:
+		return "Enrol GitHub minter · " + args[0]
 	case op == "enroll-pushover":
 		return "Enrol Pushover token"
 	case (op == "ssh-import" || op == "ssh-new") && len(args) == 1:
@@ -1337,6 +1361,9 @@ type selection struct {
 	// page showed. CFRevoke removes projects' approved Cloudflare scopes.
 	CF       map[string]cfSel `json:"cf"`
 	CFRevoke []string         `json:"cfRevoke"`
+	// GH and GHRevoke do the same for GitHub requests and scopes.
+	GH       map[string]ghSel `json:"gh"`
+	GHRevoke []string         `json:"ghRevoke"`
 }
 
 // line is one entry of the confirmation shown before the passkey prompt.
@@ -1355,6 +1382,8 @@ type line struct {
 	Origin string `json:"origin,omitempty"`
 	// CF is the Cloudflare scope a line approves or revokes.
 	CF *CFView `json:"cf,omitempty"`
+	// GH is the GitHub scope a line approves or revokes.
+	GH *GHView `json:"gh,omitempty"`
 }
 
 // adminView is a signed admin payload, field by field, every value passed
@@ -1395,7 +1424,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rate := &s.beginRate
-	if len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
+	if len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0 || len(sel.GHRevoke) > 0 || sel.AddPasskey != "" || sel.RemovePasskey != "" {
 		rate = &s.actionRate
 	}
 	if !rate.allow(s.d.Clock.Now()) {
@@ -1454,14 +1483,17 @@ type buildExtra struct {
 	// ID, and of the scopes revoked, by project.
 	cf       map[string]*CFView
 	cfRevoke map[string]*CFView
+	// gh and ghRevoke are the same for GitHub.
+	gh       map[string]*GHView
+	ghRevoke map[string]*GHView
 }
 
 // needsSealed: unlocking tiers or items, serving a sensitive request,
 // verifying a deferred reference and an enrolment that writes sealed data
 // need the seal open, so the assertion should carry PRF output.
 func needsSealed(p approve.Payload, x buildExtra) bool {
-	// A Cloudflare approval reads the sealed minter to resolve its scope.
-	if p.Unlock != nil || len(p.CF) > 0 || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
+	// A Cloudflare or GitHub approval reads the sealed minter.
+	if p.Unlock != nil || len(p.CF) > 0 || len(p.GH) > 0 || (p.Action == "admin" && approve.AdminNeedsSeal(p.Admin)) {
 		return true
 	}
 	// Revoking a stored-mode scope deletes its item with the vault's
@@ -1480,10 +1512,11 @@ func needsSealed(p approve.Payload, x buildExtra) bool {
 }
 
 func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
-	x := buildExtra{pending: map[string]store.Pending{}, cf: map[string]*CFView{}, cfRevoke: map[string]*CFView{}}
+	x := buildExtra{pending: map[string]store.Pending{}, cf: map[string]*CFView{}, cfRevoke: map[string]*CFView{},
+		gh: map[string]*GHView{}, ghRevoke: map[string]*GHView{}}
 	now := s.d.Clock.Now()
-	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0
-	revoke := len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0
+	general := len(sel.Approve) > 0 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0 || len(sel.GH) > 0
+	revoke := len(sel.Revoke) > 0 || len(sel.CFRevoke) > 0 || len(sel.GHRevoke) > 0
 	groups := 0
 	for _, on := range []bool{general, revoke, sel.AddPasskey != "", sel.RemovePasskey != ""} {
 		if on {
@@ -1515,6 +1548,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			p.Approvals = append(p.Approvals, a)
 		}
 		if err := s.buildCFRevoke(sel.CFRevoke, &p, &x); err != nil {
+			return approve.Payload{}, x, err
+		}
+		if err := s.buildGHRevoke(sel.GHRevoke, &p, &x); err != nil {
 			return approve.Payload{}, x, err
 		}
 		return p, x, nil
@@ -1561,6 +1597,9 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 		if pe.Kind == store.KindCFScope || pe.Kind == store.KindCFChange {
 			return approve.Payload{}, x, bad("approve a Cloudflare request with its mode or hours")
 		}
+		if pe.Kind == store.KindGHScope || pe.Kind == store.KindGHChange {
+			return approve.Payload{}, x, bad("approve a GitHub request with its scope or hours")
+		}
 		if pe.Admin != nil {
 			if s.d.AdminPayload == nil {
 				return approve.Payload{}, x, bad("admin request unavailable")
@@ -1569,7 +1608,7 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 			if !ok {
 				return approve.Payload{}, x, bad("admin request is no longer pending")
 			}
-			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0 {
+			if len(sel.Approve) != 1 || sel.Arm != "" || sel.Open != nil || len(sel.RemoteOpen) > 0 || len(sel.Items) > 0 || sel.Preset != nil || len(sel.CF) > 0 || len(sel.GH) > 0 {
 				return approve.Payload{}, x, bad("approve an admin request on its own")
 			}
 			admin.Once = []string{id}
@@ -1609,13 +1648,16 @@ func (s *server) build(sel selection) (approve.Payload, buildExtra, error) {
 	if err := s.buildCF(sel.CF, &p, &x); err != nil {
 		return approve.Payload{}, x, err
 	}
+	if err := s.buildGH(sel.GH, &p, &x); err != nil {
+		return approve.Payload{}, x, err
+	}
 	u, err := s.buildUnlock(sel, requested)
 	if err != nil {
 		return approve.Payload{}, x, err
 	}
 	p.Unlock = u
 	switch {
-	case len(p.Approvals) > 0 || len(p.CF) > 0:
+	case len(p.Approvals) > 0 || len(p.CF) > 0 || len(p.GH) > 0:
 		p.Action = "approve"
 	case len(p.Once) > 0:
 		p.Action = "once"
@@ -1869,6 +1911,19 @@ func (s *server) summarize(p approve.Payload, x buildExtra) ([]line, error) {
 		if row := add("Revoke", true, project, "", ""); row != nil {
 			row.Origin = s.originLabel(config.RemoteOfProject(project))
 			row.CF = x.cfRevoke[project]
+		}
+	}
+	for _, d := range p.GH {
+		pe := x.pending[d.ID]
+		if row := add("Approve", true, pe.Project, "", ""); row != nil {
+			row.Origin = s.originLabel(pe.Origin)
+			row.GH = x.gh[d.ID]
+		}
+	}
+	for _, project := range p.GHRevoke {
+		if row := add("Revoke", true, project, "", ""); row != nil {
+			row.Origin = s.originLabel(config.RemoteOfProject(project))
+			row.GH = x.ghRevoke[project]
 		}
 	}
 	if n := p.NewPasskey; n != nil && x.newKey != nil {
@@ -2198,6 +2253,12 @@ func (s *server) lock(w http.ResponseWriter, r *http.Request) {
 		return
 	case "cf-change":
 		s.lockCFChange(w, target.Name)
+		return
+	case "gh":
+		s.lockGH(w, target.Name)
+		return
+	case "gh-change":
+		s.lockGHChange(w, target.Name)
 		return
 	default:
 		apiError(w, http.StatusBadRequest, "unknown lock target")
