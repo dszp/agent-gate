@@ -703,3 +703,23 @@ func TestGHStatusOrigin(t *testing.T) {
 		t.Fatalf("a remote caller sees this host's tokens: %+v", r.GH)
 	}
 }
+
+// The page's Lock: one change, then one token, then everything.
+func TestGHPageLock(t *testing.T) {
+	f, fake, daily, change, id := ghMinted(t)
+	if err := f.b.ghPageLockChange(id); err != nil {
+		t.Fatal(err)
+	}
+	if live(fake, change) || !live(fake, daily) {
+		t.Fatalf("lock of the change: %v", fake.Live())
+	}
+	if err := f.b.ghPageLock(f.b.gh.Snapshot().Tokens[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if live(fake, daily) {
+		t.Fatalf("lock of the token: %v", fake.Live())
+	}
+	if err := f.b.ghPageLock(""); err != nil {
+		t.Fatal(err)
+	}
+}

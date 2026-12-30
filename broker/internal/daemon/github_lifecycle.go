@@ -98,6 +98,26 @@ func (b *broker) ghLockOp(caller audit.Caller) rpc.Resp {
 	return rpc.Resp{OK: true}
 }
 
+// ghPageLock is the page's Lock for one GitHub token, or every one with "".
+// Like ghLockOp it never takes b.mu.
+func (b *broker) ghPageLock(recordID string) error {
+	ctx, cancel := context.WithTimeout(b.ctx, ghLockTimeout)
+	defer cancel()
+	if recordID == "" {
+		_, err := b.gh.LockAll(ctx)
+		return err
+	}
+	return b.gh.Lock(ctx, recordID)
+}
+
+// ghPageLockChange is the page's Lock for an approved per-change request, by
+// its ID. It never takes b.mu.
+func (b *broker) ghPageLockChange(changeID string) error {
+	ctx, cancel := context.WithTimeout(b.ctx, ghLockTimeout)
+	defer cancel()
+	return b.gh.LockChange(ctx, changeID)
+}
+
 // ghShutdown revokes every GitHub token in memory before a clean stop. It
 // runs without b.mu, bounded by ghShutdownTimeout. A token it could not
 // revoke has a revocation record, which the next run opens.

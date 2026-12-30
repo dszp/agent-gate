@@ -96,7 +96,7 @@ button:disabled { opacity: .45; cursor: default; }
   background: var(--warn-line); margin-right: .4rem; vertical-align: .1rem; }
 .origin { color: var(--muted); }
 
-/* A Cloudflare scope: one entry per permission group; broad grants are marked. */
+/* A Cloudflare or GitHub scope: one entry per line; broad or marked grants stand out. */
 .cf { margin: .35rem 0; font-size: .9rem; }
 .cf-lines { margin: .25rem 0; padding-left: 1.1rem; }
 .cf-lines li { margin: .2rem 0; }

@@ -43,6 +43,8 @@ func (b *broker) makePage(cfg *config.Config, items *config.Items) (http.Handler
 			Apply: b.apply, Deny: b.deny, AddPasskey: b.addPasskey, EnrollCode: b.takeEnrollCode, AdminPayload: b.adminPayload, WrapState: b.wrapState, DecisionMu: &b.decisionMu,
 			Events:     b.events,
 			Cloudflare: b.cf.Snapshot, CFLock: b.cfPageLock, CFLockChange: b.cfPageLockChange,
+			// A closure: the first page is built before initGH sets b.gh.
+			GitHub: func() ghmint.Snapshot { return b.gh.Snapshot() }, GHLock: b.ghPageLock, GHLockChange: b.ghPageLockChange,
 			Lock: func(what grants.Target) error { b.mu.Lock(); defer b.mu.Unlock(); return b.lock(what, nil) },
 		})
 	}
