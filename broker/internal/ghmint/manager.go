@@ -29,6 +29,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/ghapi"
+	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/seal"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -421,8 +422,46 @@ func describe(t store.GHToken) string {
 }
 
 // auditGH is the audit form of a token record: what it is, never its value.
+// The complete scope comes from the record's canonical form.
 func auditGH(t store.GHToken) *audit.GH {
-	return &audit.GH{TokenID: t.ID, Minter: t.Minter, Scope: t.Scope, Change: t.Change, Mode: t.Mode, Expires: t.ExpiresAt}
+	g := &audit.GH{TokenID: t.ID, Minter: t.Minter, Scope: t.Scope, Change: t.Change, Mode: t.Mode, Expires: t.ExpiresAt}
+	ScopeAudit(g, t.Canonical)
+	return g
+}
+
+// ScopeAudit fills g's complete scope (every repository and permission)
+// from a scope's canonical JSON, and its summary when g has none. A scope
+// that does not parse leaves g as it is.
+func ScopeAudit(g *audit.GH, canonical []byte) {
+	if len(canonical) == 0 {
+		return
+	}
+	s, err := ghscope.Parse(canonical)
+	if err != nil {
+		return
+	}
+	scopeAudit(g, s)
+}
+
+func scopeAudit(g *audit.GH, s ghscope.Scope) {
+	g.Repositories, g.Permissions = slices.Clone(s.Repositories), maps.Clone(s.Permissions)
+	slices.Sort(g.Repositories)
+	if g.Scope == "" {
+		g.Scope = ghscope.Summary(ghscope.Lines(s))
+	}
+}
+
+// IdentityOf is the identity an approval or change made through mc is
+// bound to.
+func IdentityOf(mc config.GHMinter) store.GHIdentity {
+	return store.GHIdentity{Account: mc.Account, ClientID: mc.ClientID, InstallationID: mc.InstallationID}
+}
+
+// identityMatches reports whether the minter is still configured as the
+// installation an approval or change was granted against.
+func (m *Manager) identityMatches(minter string, id store.GHIdentity) bool {
+	mc, ok := m.minterConfig(minter)
+	return ok && IdentityOf(mc).Matches(id)
 }
 
 // permSummary is "contents: write, metadata: read", sorted by name.

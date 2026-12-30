@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -140,6 +141,13 @@ func (b *broker) ghMinter(name string) (config.GHMinter, bool) {
 	return mc, ok
 }
 
+// ghIdentityMatches reports whether minter is still configured as the
+// installation id names.
+func (b *broker) ghIdentityMatches(minter string, id store.GHIdentity) bool {
+	mc, ok := b.ghMinter(minter)
+	return ok && ghmint.IdentityOf(mc).Matches(id)
+}
+
 // ghApproval returns the project's approved scope, if any.
 func (b *broker) ghApproval(project string) (store.GHScopeApproval, bool) {
 	for _, a := range b.store.GH().Scopes {
@@ -191,7 +199,10 @@ func (b *broker) ghDailyCovers(p *manifest.Project, repo string) bool {
 // mint; anything else queues a gh-scope row for the owner, answered
 // not_approved (no approval yet) or scope_changed (the entry differs from
 // the approval). --wait waits on that row.
-func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry config.Remote, req rpc.Req, p *manifest.Project) rpc.Resp {
+//
+// ev is the refusal event Handle writes if this refuses; it is given the
+// minter, change and complete scope as soon as they are known.
+func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry config.Remote, req rpc.Req, p *manifest.Project, ev *audit.Event) rpc.Resp {
 	repo, change, res := ghTokenArgs(req.Args)
 	if res.Word != "" {
 		return res
@@ -204,7 +215,7 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 		key = p.Root
 	}
 	if change != "" {
-		return b.ghChangeOp(ctx, caller, entry, change, key, repo)
+		return b.ghChangeOp(ctx, caller, entry, change, key, repo, ev)
 	}
 	if repo != "" && !b.ghDailyCovers(p, repo) {
 		id, res := b.ghChangeFor(key, repo)
@@ -212,7 +223,7 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 			return res
 		}
 		if id != "" {
-			return b.ghChangeOp(ctx, caller, entry, id, key, repo)
+			return b.ghChangeOp(ctx, caller, entry, id, key, repo, ev)
 		}
 	}
 	if p == nil {
@@ -245,8 +256,12 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 			b.mu.Unlock()
 			return res
 		}
+		ev.GH = &audit.GH{Minter: r.scope.Minter, Mode: ghmint.ModeDaily}
+		ghmint.ScopeAudit(ev.GH, r.canonical)
 		approved, found := b.ghApproval(p.Root)
-		if found && approved.Digest == r.digest {
+		// An approval granted against another installation than the minter
+		// points at now is not this scope's approval: it is asked again.
+		if found && approved.Digest == r.digest && b.ghIdentityMatches(approved.Minter, approved.Identity) {
 			revoked := b.remoteRevoked(entry)
 			var refused rpc.Resp
 			if repo != "" {
@@ -356,8 +371,9 @@ func (b *broker) ghDeliver(ctx context.Context, caller audit.Caller, entry confi
 	if change != "" {
 		mode = ghmint.ModeChange
 	}
-	if err := b.writeAudit(audit.Event{Type: "gh-serve", Result: "ok", Caller: &caller, Project: project,
-		GH: &audit.GH{TokenID: s.RecordID, Minter: minter, Scope: rec.Scope, Change: change, Mode: mode, Expires: s.ExpiresAt}}); err != nil {
+	g := &audit.GH{TokenID: s.RecordID, Minter: minter, Scope: rec.Scope, Change: change, Mode: mode, Expires: s.ExpiresAt}
+	ghmint.ScopeAudit(g, rec.Canonical)
+	if err := b.writeAudit(audit.Event{Type: "gh-serve", Result: "ok", Caller: &caller, Project: project, GH: g}); err != nil {
 		log.Printf("opgate audit: %v", err)
 		return internal()
 	}
@@ -405,13 +421,7 @@ func checkGHMinters(old, next *config.GitHub, st store.GHState) error {
 	if old == nil {
 		return nil
 	}
-	for _, name := range slices.Sorted(func(yield func(string) bool) {
-		for k := range old.Minters {
-			if !yield(k) {
-				return
-			}
-		}
-	}) {
+	for _, name := range slices.Sorted(maps.Keys(old.Minters)) {
 		o := old.Minters[name]
 		var n config.GHMinter
 		ok := false

@@ -102,12 +102,16 @@ type Caller struct {
 // CF describes the Cloudflare token an event is about. It has no field for a
 // token value. Scope is a short summary, not the full scope.
 type CF struct {
-	TokenID string    `json:"token_id,omitempty"`
-	Minter  string    `json:"minter,omitempty"`
-	Scope   string    `json:"scope,omitempty"`
-	Change  string    `json:"change,omitempty"`
-	Mode    string    `json:"mode,omitempty"`
-	Expires time.Time `json:"expires,omitzero"` // RFC 3339
+	TokenID string `json:"token_id,omitempty"`
+	Minter  string `json:"minter,omitempty"`
+	Scope   string `json:"scope,omitempty"` // display summary; may be cut short
+	// Repositories and Permissions are the complete scope, never cut: the
+	// record of what a token could reach.
+	Repositories []string          `json:"repositories,omitempty"`
+	Permissions  map[string]string `json:"permissions,omitempty"`
+	Change       string            `json:"change,omitempty"`
+	Mode         string            `json:"mode,omitempty"`
+	Expires      time.Time         `json:"expires,omitzero"` // RFC 3339
 	// Vault and Item name a stored-mode token's 1Password vault and item.
 	Vault string `json:"vault,omitempty"`
 	Item  string `json:"item,omitempty"`
@@ -123,12 +127,16 @@ func (c CF) MarshalJSON() ([]byte, error) {
 // GH describes the GitHub token an event is about. It has no field for a
 // token value or a key. Scope is a short summary (ghscope.Summary).
 type GH struct {
-	TokenID string    `json:"token_id,omitempty"`
-	Minter  string    `json:"minter,omitempty"`
-	Scope   string    `json:"scope,omitempty"`
-	Change  string    `json:"change,omitempty"`
-	Mode    string    `json:"mode,omitempty"`
-	Expires time.Time `json:"expires,omitzero"` // RFC 3339
+	TokenID string `json:"token_id,omitempty"`
+	Minter  string `json:"minter,omitempty"`
+	Scope   string `json:"scope,omitempty"` // display summary; may be cut short
+	// Repositories and Permissions are the complete scope, never cut: the
+	// record of what a token could reach.
+	Repositories []string          `json:"repositories,omitempty"`
+	Permissions  map[string]string `json:"permissions,omitempty"`
+	Change       string            `json:"change,omitempty"`
+	Mode         string            `json:"mode,omitempty"`
+	Expires      time.Time         `json:"expires,omitzero"` // RFC 3339
 }
 
 // MarshalJSON writes Expires in UTC, whatever zone the caller's time carries.

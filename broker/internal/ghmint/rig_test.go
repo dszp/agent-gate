@@ -190,7 +190,8 @@ func (r *rig) approve(raw string) store.GHScopeApproval {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	a := store.GHScopeApproval{Project: project, Minter: "main", Digest: s.Digest(), Scope: s.Canonical(), ApprovedAt: r.clock()}
+	a := store.GHScopeApproval{Project: project, Minter: "main", Digest: s.Digest(), Scope: s.Canonical(), ApprovedAt: r.clock(),
+		Identity: ghmint.IdentityOf(r.cfg.Minters["main"])}
 	if err := r.st.UpdateGH(func(g *store.GHState) error { g.Scopes = append(g.Scopes, a); return nil }); err != nil {
 		r.t.Fatal(err)
 	}
@@ -207,7 +208,7 @@ func (r *rig) addChange(id string, window time.Duration) store.GHChange {
 	now := r.clock()
 	c := store.GHChange{ID: id, Project: project, Minter: "main", Scope: s.Canonical(),
 		Digest: ghscope.ChangeDigest(s.Canonical(), "main", window), Window: window,
-		ApprovedAt: now, Until: now.Add(window), AllEpoch: r.arm.AllEpoch}
+		ApprovedAt: now, Until: now.Add(window), AllEpoch: r.arm.AllEpoch, Identity: ghmint.IdentityOf(r.cfg.Minters["main"])}
 	if err := r.st.UpdateGH(func(g *store.GHState) error { g.Changes = append(g.Changes, c); return nil }); err != nil {
 		r.t.Fatal(err)
 	}

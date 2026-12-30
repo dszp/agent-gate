@@ -18,15 +18,18 @@ func sampleGH() GHState {
 	return GHState{
 		Scopes: []GHScopeApproval{{
 			Project: "/work/p", Minter: "personal", Digest: "d1", Scope: json.RawMessage(`{"k":1}`), ApprovedAt: t0, Passkey: "pk",
+			Identity: GHIdentity{Account: "example-org", ClientID: "Iv1.0000000000example", InstallationID: 12345678},
 		}},
 		Tokens: []GHToken{{
 			ID: "t1", Minter: "personal", Project: "/work/p", Change: "c1", Mode: "change",
 			ExpiresAt: t0.Add(time.Hour), WindowEnd: t0.Add(2 * time.Hour), GraceUntil: t0.Add(15 * time.Minute),
 			ArmEpoch: 3, AllEpoch: 2, Revoking: true, Digest: "d1", Scope: "contents: write; repository r", Box: []byte{1, 2, 3},
+			Canonical: json.RawMessage(`{"k":3}`),
 		}},
 		Changes: []GHChange{{
 			ID: "c1", Project: "/work/p", Minter: "personal", Digest: "d2", Scope: json.RawMessage(`{"k":2}`),
 			Window: 2 * time.Hour, ApprovedAt: t0, Until: t0.Add(2 * time.Hour), Passkey: "pk", NoProject: true, AllEpoch: 2, Locked: true, MintError: "boom",
+			Identity: GHIdentity{Account: "example-org", ClientID: "Iv1.0000000000example", InstallationID: 12345678},
 		}},
 		Minters: map[string]GHMinterStatus{"personal": {
 			OK: true, Account: "<account-login>", AccountType: "User", Selection: "selected",
@@ -44,6 +47,9 @@ func compactGH(g GHState) GHState {
 	}
 	for i := range g.Changes {
 		g.Changes[i].Scope = compact(g.Changes[i].Scope)
+	}
+	for i := range g.Tokens {
+		g.Tokens[i].Canonical = compact(g.Tokens[i].Canonical)
 	}
 	return g
 }
@@ -196,5 +202,22 @@ func TestStateNeverHoldsTokenValue(t *testing.T) {
 	}
 	if got, err := ghbox.Open(priv, tokens[0].Box); err != nil || string(got) != canary {
 		t.Fatalf("reloaded box does not open to the token (err %v)", err)
+	}
+}
+
+func TestGHIdentityMatches(t *testing.T) {
+	a := GHIdentity{Account: "example-org", ClientID: "Iv1.0000000000example", InstallationID: 12345678}
+	if !a.Matches(GHIdentity{Account: "Example-Org", ClientID: a.ClientID, InstallationID: a.InstallationID}) {
+		t.Fatal("account case made a difference")
+	}
+	for _, b := range []GHIdentity{
+		{Account: "example-user", ClientID: a.ClientID, InstallationID: a.InstallationID},
+		{Account: a.Account, ClientID: "Iv1.0000000000other", InstallationID: a.InstallationID},
+		{Account: a.Account, ClientID: a.ClientID, InstallationID: 87654321},
+		{},
+	} {
+		if a.Matches(b) {
+			t.Fatalf("%+v matches %+v", a, b)
+		}
 	}
 }

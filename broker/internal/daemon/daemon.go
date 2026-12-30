@@ -79,7 +79,10 @@ type broker struct {
 	seal               *seal.Store
 	grants             *grants.State
 	audit              *audit.Log
-	writeAudit         func(audit.Event) error
+	// auditHook is the audit writer: al.Write, or a test's replacement.
+	// It is read without b.mu by background goroutines, so it is atomic;
+	// tests swap it with setWriteAudit.
+	auditHook atomic.Pointer[func(audit.Event) error]
 	// bg tracks the goroutines the broker starts for Cloudflare work
 	// (verify at arm, change and stored mints, item deletes, cleanup). Run
 	// waits for it, outside b.mu, before the audit log closes; each one
@@ -187,10 +190,11 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{ctx: ctx, cfg: cfg, items: items, remotes: remoteMap(cfg.Remotes), store: st, seal: ss, audit: al, writeAudit: al.Write, salt: salt, stateDir: stateDir,
+	b := &broker{ctx: ctx, cfg: cfg, items: items, remotes: remoteMap(cfg.Remotes), store: st, seal: ss, audit: al, salt: salt, stateDir: stateDir,
 		names: st.Names(), changed: make(chan struct{}, 1), waiters: map[string][]*waiter{}, onceKeys: map[string]onceGrant{}, waitOwners: map[string]*waiter{}, outcomes: map[string]outcome{}, settled: make(chan struct{}),
 		admin: map[string]*adminApproval{}, cfgPath: cfgPath, itemsPath: itemsPath, checkBin: checkBin, sshSockets: map[string]*net.UnixListener{},
 		displayWake: make(chan struct{}, 1), displayDone: make(chan struct{}), manifestSlots: make(chan struct{}, 8), notifySlots: make(chan struct{}, 16), gid: -1, recentUse: map[string]time.Time{}, warned: map[string]time.Time{}}
+	b.setWriteAudit(al.Write)
 	b.writeRoutes = b.names.Routes
 	if err := b.dropSignatureRows(); err != nil {
 		return nil, err
@@ -245,6 +249,17 @@ func (b *broker) wake() {
 	default:
 	}
 }
+
+// writeAudit writes one audit event through the current hook.
+func (b *broker) writeAudit(e audit.Event) error { return (*b.auditHook.Load())(e) }
+
+// setWriteAudit replaces the audit writer (a test seam). It is safe while
+// background goroutines log.
+func (b *broker) setWriteAudit(f func(audit.Event) error) { b.auditHook.Store(&f) }
+
+// auditWriter returns the current audit writer, to wrap or restore it.
+func (b *broker) auditWriter() func(audit.Event) error { return *b.auditHook.Load() }
+
 func (b *broker) log(e audit.Event) {
 	if err := b.writeAudit(e); err != nil {
 		log.Printf("opgate audit: %v", err)
@@ -528,7 +543,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 			cfCancel()
 			b.mu.Lock()
 		}
-		if b.ghCfg.Load().Active() {
+		if b.ghPresent() {
 			// GitHub tokens end with the broker too, revoked from memory
 			// without the seal and without b.mu (network calls). One left
 			// live has a revocation record the next start opens.
@@ -722,6 +737,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	b.ghCfg.Store(items.GitHub)
 	b.userNames = nil
 	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
+	b.withdrawRemoteGH(withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are
 	// checked against the new allowed_nodes.
 	b.events.Reset()

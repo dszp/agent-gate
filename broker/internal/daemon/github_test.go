@@ -89,6 +89,13 @@ func ghPKCS8(t *testing.T) []byte {
 // pointed at a fake that knows the personal minter's app.
 func ghFixture(t *testing.T) (*fixture, *ghfake.Server) {
 	t.Helper()
+	return ghFixtureRepos(t)
+}
+
+// ghFixtureRepos is ghFixture whose installation also grants extra
+// repositories.
+func ghFixtureRepos(t *testing.T, extra ...string) (*fixture, *ghfake.Server) {
+	t.Helper()
 	f := newFixture(t)
 	putFile(t, f.items, ghItems, 0600)
 	f.stop()
@@ -96,7 +103,7 @@ func ghFixture(t *testing.T) (*fixture, *ghfake.Server) {
 	fake := ghfake.New(t)
 	fake.AddApp(ghClientID, &ghTestKey(t).PublicKey, ghapi.Installation{ID: ghInstID, Account: ghAccount, AccountType: "Organization",
 		Permissions:         map[string]string{"contents": "write", "pull_requests": "write", "issues": "write", "workflows": "write", "metadata": "read"},
-		RepositorySelection: "selected"}, ghRepo, "other-repo", "new-repo")
+		RepositorySelection: "selected"}, append([]string{ghRepo, "other-repo", "new-repo"}, extra...)...)
 	f.b.ghAPI = ghapi.NewHTTP(fake.URL(), nil)
 	return f, fake
 }

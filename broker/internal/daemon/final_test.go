@@ -670,7 +670,8 @@ func TestLockFloodKeepsDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.b.mu.Lock()
-	f.b.audit, f.b.writeAudit = small, small.Write
+	f.b.audit = small
+	f.b.setWriteAudit(small.Write)
 	f.b.mu.Unlock()
 	f.approve(f.key(), map[string]any{"arm": "1h"}, nil)
 	old := lookupUser

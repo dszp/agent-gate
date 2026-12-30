@@ -336,7 +336,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 			if b.cfCfg.Load().Active() {
 				res = b.cfLockOp(caller)
 			}
-			if b.ghCfg.Load().Active() {
+			if b.ghPresent() {
 				if gh := b.ghLockOp(caller); res.OK {
 					res = gh
 				}
@@ -367,9 +367,9 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 	case "cf-request":
 		return b.cfRequestOp(caller, entry, req, p), nil
 	case "gh-token":
-		return b.ghTokenOp(ctx, caller, entry, req, p), nil
+		return b.ghTokenOp(ctx, caller, entry, req, p, &event), nil
 	case "gh-request":
-		return b.ghRequestOp(caller, entry, req, p), nil
+		return b.ghRequestOp(caller, entry, req, p, &event), nil
 	case "ref-id":
 		return b.refIDOp(ctx, caller, req, p), nil
 	default:

@@ -9,12 +9,13 @@ import (
 
 func TestVerifyAccountMismatch(t *testing.T) {
 	r := newRig(t)
-	a := r.approve(projectScope)
 	r.mu.Lock()
 	mc := r.cfg.Minters["main"]
 	mc.Account = "other-org"
 	r.cfg.Minters["main"] = mc
 	r.mu.Unlock()
+	// Approved against the configured account, which the installation is not.
+	a := r.approve(projectScope)
 
 	st, err := r.m.Verify(t.Context(), "main")
 	wantWord(t, err, "mint_failed")

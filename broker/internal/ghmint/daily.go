@@ -52,7 +52,7 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval) (Serve
 	}
 	// The caller's copy of the approval may be stale: a cached token is
 	// served only while the stored approval is still the one it was made for.
-	if e := approvalMatches(m.d.Store.GH(), a.Project, a.Minter, a.Digest); e != nil {
+	if e := m.approvalMatches(m.d.Store.GH(), a.Project, a.Minter, a.Digest); e != nil {
 		return Served{}, e
 	}
 	cur, s, found, fresh := m.current(func(t store.GHToken) bool {
@@ -79,7 +79,7 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval) (Serve
 				!m.d.Now().Before(now.Until) || m.lockedFor(a.Project, now) {
 				return &Error{"locked", "the daily arm ended or GitHub tokens were locked while the token was minted"}
 			}
-			return approvalMatches(*s, a.Project, a.Minter, a.Digest)
+			return m.approvalMatches(*s, a.Project, a.Minter, a.Digest)
 		},
 	}
 	if found {
@@ -96,11 +96,16 @@ var afterValueStored = func() {}
 
 // approvalMatches checks that the stored approval of project is still the
 // one a token was minted, or is about to be, from. Serving, minting and the
-// passes all ask it, so the three cannot disagree.
-func approvalMatches(st store.GHState, project, minter, digest string) *Error {
+// passes all ask it, so the three cannot disagree. An approval granted
+// against another installation than the minter is configured as now is no
+// longer the one approved.
+func (m *Manager) approvalMatches(st store.GHState, project, minter, digest string) *Error {
 	i := slices.IndexFunc(st.Scopes, func(x store.GHScopeApproval) bool { return x.Project == project })
 	if i < 0 || st.Scopes[i].Digest != digest || st.Scopes[i].Minter != minter {
 		return &Error{"scope_changed", "the approved GitHub scope of this project changed or was revoked"}
+	}
+	if !m.identityMatches(minter, st.Scopes[i].Identity) {
+		return &Error{"scope_changed", "the GitHub minter " + minter + " was re-pointed since the scope was approved; approve it again"}
 	}
 	return nil
 }
@@ -189,6 +194,7 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	summary := ghscope.Summary(ghscope.Lines(r.scope))
 	event := audit.Event{Type: "gh-mint", Project: rec.Project,
 		GH: &audit.GH{Minter: rec.Minter, Scope: summary, Change: rec.Change, Mode: rec.Mode}}
+	scopeAudit(event.GH, r.scope)
 	fail := func(e *Error) (Served, error) {
 		event.Result, event.Word, event.Detail = "failed", e.Word, what+" ("+summary+"): "+e.Detail
 		m.d.Log(event)
@@ -236,7 +242,7 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 		m.setLastMintError(rec.Minter, ge.Word+": "+ge.Detail)
 		return fail(ge)
 	}
-	rec.ID, rec.ExpiresAt, rec.Scope = newRecordID(), tok.ExpiresAt, summary
+	rec.ID, rec.ExpiresAt, rec.Scope, rec.Canonical = newRecordID(), tok.ExpiresAt, summary, r.scope.Canonical()
 	m.mu.Lock()
 	m.values[rec.ID] = tok.Value
 	m.inflight.Add(-1)

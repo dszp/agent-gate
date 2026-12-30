@@ -67,7 +67,7 @@ func (b *broker) ghWorker() {
 // per-change token is revoked at GitHub before the answer, every change
 // ends, and daily mints stop until the next arm. It runs without b.mu.
 func (b *broker) ghLockOp(caller audit.Caller) rpc.Resp {
-	if !b.ghCfg.Load().Active() {
+	if !b.ghPresent() {
 		return failure("not_found", "unknown lock target")
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, ghLockTimeout)
@@ -111,13 +111,27 @@ func (b *broker) ghShutdown() {
 	}
 }
 
+// ghPresent reports whether GitHub has anything to lock or revoke: minters
+// configured, or records left over, which outlive a config that no longer
+// names any minter. Revoking needs only the recorded token.
+func (b *broker) ghPresent() bool {
+	if b.ghCfg.Load().Active() {
+		return true
+	}
+	st := b.store.GH()
+	return len(st.Tokens) > 0 || len(st.Changes) > 0
+}
+
 // ghSealOpened runs whenever an approval or an enrolment opens the seal.
 // When records are left from an earlier run it reads the revocation key
 // now, while the seal gives it, and revokes in a goroutine, since the
 // caller holds b.mu and the seal may close before the revokes finish. The
 // goroutine owns the key copy and zeroes it. Needs b.mu.
+//
+// It depends on the records alone, not on the [github] config: a token
+// recorded before the config was removed is still revoked.
 func (b *broker) ghSealOpened() {
-	if !b.ghCfg.Load().Active() || len(b.store.GH().Tokens) == 0 {
+	if len(b.store.GH().Tokens) == 0 {
 		return
 	}
 	priv, err := b.seal.Get(ghmint.RevokeKeyName)
@@ -137,8 +151,9 @@ func (b *broker) ghSealOpened() {
 // ghStartupCleanup revokes the last run's tokens at startup. With the
 // machine wrap the seal opens for it alone and closes again; in PRF-only
 // mode it waits for the next approval that opens the seal.
+// Like ghSealOpened it runs whether or not GitHub is still configured.
 func (b *broker) ghStartupCleanup() {
-	if !b.ghCfg.Load().Active() || len(b.store.GH().Tokens) == 0 {
+	if len(b.store.GH().Tokens) == 0 {
 		return
 	}
 	b.mu.Lock()
@@ -215,8 +230,11 @@ func (b *broker) enrollGHMinter(req AdminRequest, redeem func() AdminResponse) (
 	if _, ok := b.ghMinter(name); !ok {
 		return refuse(adminError(64, "no GitHub minter is configured under that name"))
 	}
+	if len(req.Input) > ghMaxKey {
+		return refuse(adminError(64, "invalid GitHub App private key: larger than 64 KiB"))
+	}
 	input := bytes.TrimSpace(req.Input)
-	if len(input) == 0 || len(input) > ghMaxKey || bytes.IndexByte(input, 0) >= 0 {
+	if len(input) == 0 || bytes.IndexByte(input, 0) >= 0 {
 		return refuse(adminError(64, "invalid GitHub App private key"))
 	}
 	if _, err := ghapi.ParseKey(input); err != nil {
@@ -261,4 +279,45 @@ func (b *broker) enrollGHMinter(req AdminRequest, redeem func() AdminResponse) (
 // ghStatusLine is the owner-facing result of a passed verification.
 func ghStatusLine(st store.GHMinterStatus) string {
 	return "status: verified (" + st.AccountType + " " + st.Account + ", " + st.Selection + " repositories)\n"
+}
+
+// withdrawRemoteGH ends the GitHub tokens and changes of each remote the
+// config withdrew or re-defined, so a remote later defined under the same
+// name inherits none of them. Serving stops at once: the records are
+// marked here (Revoking, Locked), with no network call; the revokes run in
+// a goroutine, since the caller holds b.mu. Needs b.mu.
+func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) {
+	if len(withdrawn) == 0 {
+		return
+	}
+	var origins []string
+	err := ghUpdate(b.store, func(s *store.GHState) error {
+		seen := map[string]bool{}
+		for i, t := range s.Tokens {
+			if withdrawn[t.Origin] {
+				s.Tokens[i].Revoking, seen[t.Origin] = true, true
+			}
+		}
+		for i, c := range s.Changes {
+			if withdrawn[c.Origin] {
+				s.Changes[i].Locked, seen[c.Origin] = true, true
+			}
+		}
+		origins = slices.Sorted(maps.Keys(seen))
+		return nil
+	})
+	if err != nil {
+		b.log(audit.Event{Type: "gh-revoke", Result: "failed", Detail: "a withdrawn remote's GitHub tokens could not be marked: " + err.Error()})
+	}
+	for _, name := range slices.Sorted(maps.Keys(withdrawn)) {
+		if err != nil || slices.Contains(origins, name) {
+			b.bg.Go(func() {
+				ctx, cancel := context.WithTimeout(b.ctx, ghLockTimeout)
+				defer cancel()
+				if lerr := b.gh.LockOrigin(ctx, name); lerr != nil {
+					log.Printf("opgate: GitHub tokens of withdrawn remote %s: %s", name, ghErrText(lerr))
+				}
+			})
+		}
+	}
 }

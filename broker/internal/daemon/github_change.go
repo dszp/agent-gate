@@ -10,6 +10,7 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
 	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
@@ -26,7 +27,10 @@ const ghMaxScope = 16 << 10
 // caller (ghNoProjectKey), and the row says so. Permissions no change may
 // hold are refused before anything is queued. It answers at once with the
 // request ID: the agent learns the decision with opgate wait.
-func (b *broker) ghRequestOp(caller audit.Caller, entry config.Remote, req rpc.Req, p *manifest.Project) rpc.Resp {
+//
+// ev is the refusal event Handle writes if this refuses; it is given the
+// minter and the complete scope as soon as they are known.
+func (b *broker) ghRequestOp(caller audit.Caller, entry config.Remote, req rpc.Req, p *manifest.Project, ev *audit.Event) rpc.Resp {
 	if len(req.Args) != 2 {
 		return failure(rpc.WordBadRequest, "gh-request takes a minter and a number of hours")
 	}
@@ -51,6 +55,8 @@ func (b *broker) ghRequestOp(caller audit.Caller, entry config.Remote, req rpc.R
 		return failure(rpc.WordBadRequest, "scope minter differs from --minter")
 	}
 	s.Minter = minter
+	ev.GH = &audit.GH{Minter: minter, Mode: ghmint.ModeChange}
+	ghmint.ScopeAudit(ev.GH, s.Canonical())
 	if _, ok := cfg.Minters[minter]; !ok {
 		return failure("not_found", fmt.Sprintf("no GitHub minter %q", minter))
 	}
@@ -138,7 +144,7 @@ func (b *broker) ghChangeFor(key, repo string) (string, rpc.Resp) {
 // With repo set (the credential helper) the change must reach it. The
 // remote mapping and the token's standing are checked again after a mint,
 // which may take seconds.
-func (b *broker) ghChangeOp(ctx context.Context, caller audit.Caller, entry config.Remote, id, key, repo string) rpc.Resp {
+func (b *broker) ghChangeOp(ctx context.Context, caller audit.Caller, entry config.Remote, id, key, repo string, ev *audit.Event) rpc.Resp {
 	notFound := failure("not_found", "no such GitHub change for this caller")
 	if !changeIDRe.MatchString(id) {
 		return notFound
@@ -159,6 +165,10 @@ func (b *broker) ghChangeOp(ctx context.Context, caller audit.Caller, entry conf
 	if !found {
 		return notFound
 	}
+	// Only now, for the caller the change is bound to: another caller
+	// learns nothing about it, not even from the audit log.
+	ev.GH = &audit.GH{Minter: c.Minter, Change: id, Mode: ghmint.ModeChange}
+	ghmint.ScopeAudit(ev.GH, c.Scope)
 	if repo != "" {
 		s, err := ghscope.Parse(c.Scope)
 		if err != nil {

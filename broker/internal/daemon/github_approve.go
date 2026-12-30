@@ -22,6 +22,15 @@ type ghApproved struct {
 	row     store.Pending
 	scope   []byte // canonical
 	summary string
+	// identity is the installation the minter points at now: the approval
+	// is bound to it.
+	identity store.GHIdentity
+}
+
+// audit fills g with the complete approved scope.
+func (a ghApproved) audit(g *audit.GH) *audit.GH {
+	ghmint.ScopeAudit(g, a.scope)
+	return g
 }
 
 var errGHChanged = errors.New("a GitHub request changed; reload")
@@ -98,7 +107,8 @@ func (b *broker) prepareGH(ctx context.Context, plan *applyPlan) error {
 				return ghRefusal(err)
 			}
 		}
-		plan.gh = append(plan.gh, ghApproved{d: d, row: row, scope: s.Canonical(), summary: ghscope.Summary(ghscope.Lines(s))})
+		plan.gh = append(plan.gh, ghApproved{d: d, row: row, scope: s.Canonical(), summary: ghscope.Summary(ghscope.Lines(s)),
+			identity: ghmint.IdentityOf(cfg.Minters[d.Minter])})
 	}
 	return nil
 }
@@ -174,18 +184,18 @@ func (b *broker) commitGH(plan *applyPlan) error {
 			if a.d.Kind == "change" {
 				c := store.GHChange{ID: a.d.ID, Project: a.d.Project, Origin: a.row.Origin, Minter: a.d.Minter, Digest: a.d.Digest,
 					Scope: a.scope, Window: a.d.Window, ApprovedAt: now, Until: now.Add(a.d.Window).Truncate(time.Second),
-					Passkey: plan.pk.ID, NoProject: a.row.GHNoProject, AllEpoch: allEpoch}
+					Passkey: plan.pk.ID, NoProject: a.row.GHNoProject, AllEpoch: allEpoch, Identity: a.identity}
 				s.Changes = append(s.Changes, c)
 				changes = append(changes, c)
 				events = append(events, audit.Event{Type: "gh-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
-					Detail: a.d.ID, GH: &audit.GH{Minter: a.d.Minter, Scope: a.summary, Change: a.d.ID, Mode: ghmint.ModeChange, Expires: c.Until}})
+					Detail: a.d.ID, GH: a.audit(&audit.GH{Minter: a.d.Minter, Scope: a.summary, Change: a.d.ID, Mode: ghmint.ModeChange, Expires: c.Until})})
 				continue
 			}
 			s.Scopes = slices.DeleteFunc(s.Scopes, func(x store.GHScopeApproval) bool { return x.Project == a.d.Project })
 			s.Scopes = append(s.Scopes, store.GHScopeApproval{Project: a.d.Project, Origin: a.row.Origin, Minter: a.d.Minter,
-				Digest: a.d.Digest, Scope: a.scope, ApprovedAt: now, Passkey: plan.pk.ID})
+				Digest: a.d.Digest, Scope: a.scope, ApprovedAt: now, Passkey: plan.pk.ID, Identity: a.identity})
 			events = append(events, audit.Event{Type: "gh-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
-				Detail: a.d.ID, GH: &audit.GH{Minter: a.d.Minter, Scope: a.summary, Mode: ghmint.ModeDaily}})
+				Detail: a.d.ID, GH: a.audit(&audit.GH{Minter: a.d.Minter, Scope: a.summary, Mode: ghmint.ModeDaily})})
 		}
 		for _, project := range plan.p.GHRevoke {
 			i := slices.IndexFunc(s.Scopes, func(x store.GHScopeApproval) bool { return x.Project == project })
@@ -194,12 +204,9 @@ func (b *broker) commitGH(plan *applyPlan) error {
 			}
 			old := s.Scopes[i]
 			s.Scopes = slices.Delete(s.Scopes, i, i+1)
-			summary := ""
-			if sc, err := ghscope.Parse(old.Scope); err == nil {
-				summary = ghscope.Summary(ghscope.Lines(sc))
-			}
-			events = append(events, audit.Event{Type: "gh-scope-revoke", Result: "ok", Passkey: plan.pk.ID, Project: project,
-				GH: &audit.GH{Minter: old.Minter, Scope: summary, Mode: ghmint.ModeDaily}})
+			g := &audit.GH{Minter: old.Minter, Mode: ghmint.ModeDaily}
+			ghmint.ScopeAudit(g, old.Scope)
+			events = append(events, audit.Event{Type: "gh-scope-revoke", Result: "ok", Passkey: plan.pk.ID, Project: project, GH: g})
 		}
 		return nil
 	})

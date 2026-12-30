@@ -574,21 +574,21 @@ func TestLockCFEndingChangeIsDecision(t *testing.T) {
 func TestChangeServeNeedsAuditRecord(t *testing.T) {
 	f, fake := cfChangeFixture(t)
 	row := approvedChange(t, f, fake)
-	real := f.b.writeAudit
+	real := f.b.auditWriter()
 	f.b.mu.Lock()
-	f.b.writeAudit = func(e audit.Event) error {
+	f.b.setWriteAudit(func(e audit.Event) error {
 		if e.Type == "cf-serve" {
 			return errors.New("example: disk full")
 		}
 		return real(e)
-	}
+	})
 	f.b.mu.Unlock()
 	r := changeToken(f, row.ID)
 	if r.OK || len(r.Values) != 0 {
 		t.Fatalf("change token served without its audit record: ok=%v", r.OK)
 	}
 	f.b.mu.Lock()
-	f.b.writeAudit = real
+	f.b.setWriteAudit(real)
 	f.b.mu.Unlock()
 	wantOK(t, changeToken(f, row.ID))
 }

@@ -476,7 +476,7 @@ func TestServedAuditFailure(t *testing.T) {
 	f.approveAndArm(r.RequestID)
 	f.b.mu.Lock()
 	n := 0
-	f.b.writeAudit = func(e audit.Event) error {
+	f.b.setWriteAudit(func(e audit.Event) error {
 		if e.Type == "served" {
 			n++
 			if err := f.b.audit.Write(e); err != nil {
@@ -485,7 +485,7 @@ func TestServedAuditFailure(t *testing.T) {
 			return errors.New("rotation failed after append")
 		}
 		return nil
-	}
+	})
 	f.b.mu.Unlock()
 	r = <-f.request(testRef, 0)
 	wantWord(t, r, "internal")
@@ -901,12 +901,12 @@ storage = "sealed"
 		t.Fatalf("sign: %v", err)
 	}
 	f.b.mu.Lock()
-	f.b.writeAudit = func(e audit.Event) error {
+	f.b.setWriteAudit(func(e audit.Event) error {
 		if e.Type == "ssh-sign" && e.Result == "served" {
 			return errors.New("audit write failed")
 		}
 		return nil
-	}
+	})
 	f.b.mu.Unlock()
 	if _, err := ac.Sign(pub, data); err == nil {
 		t.Fatal("signature was served with an audit failure")

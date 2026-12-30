@@ -8,7 +8,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/ghmint"
 )
 
@@ -86,5 +88,77 @@ func TestAuditGHFields(t *testing.T) {
 	}
 	if len(seen) != 3 {
 		t.Fatalf("events seen: %v", seen)
+	}
+}
+
+// A minter re-pointed since an approval or a change was granted mints
+// nothing from either, and the pass revokes the approval's daily token.
+func TestRepointedMinterRefusesApprovalAndChange(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	c := r.addChange("c1", time.Hour)
+	s := must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	r.mu.Lock()
+	mc := r.cfg.Minters["main"]
+	mc.InstallationID++
+	r.cfg.Minters["main"] = mc
+	r.mu.Unlock()
+	_, err := r.m.Daily(t.Context(), a)
+	wantWord(t, err, "scope_changed")
+	_, err = r.m.Change(t.Context(), c.ID, project)
+	wantWord(t, err, "locked")
+	r.m.Reconcile(t.Context())
+	if r.isLive(s.Token) {
+		t.Fatal("the re-pointed minter's daily token survived a pass")
+	}
+}
+
+// LockOrigin ends one remote's tokens and changes and no one else's.
+func TestLockOrigin(t *testing.T) {
+	r := newRig(t)
+	c1 := r.addChange("c1", time.Hour)
+	c2 := r.addChange("c2", time.Hour)
+	if err := r.st.UpdateGH(func(g *ghStateAlias) error {
+		for i := range g.Changes {
+			if g.Changes[i].ID == c1.ID {
+				g.Changes[i].Origin = "mac-dev"
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s1 := must[ghmint.Served](t)(r.m.Change(t.Context(), c1.ID, project))
+	s2 := must[ghmint.Served](t)(r.m.Change(t.Context(), c2.ID, project))
+	if err := r.m.LockOrigin(t.Context(), "mac-dev"); err != nil {
+		t.Fatal(err)
+	}
+	if r.isLive(s1.Token) || !r.isLive(s2.Token) {
+		t.Fatal("LockOrigin revoked the wrong tokens")
+	}
+	_, err := r.m.Change(t.Context(), c1.ID, project)
+	wantWord(t, err, "locked")
+}
+
+// The token record keeps the complete scope, so a recovery revoke audits
+// every repository and permission.
+func TestRecoveryRevokeAuditsFullScope(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	s := must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	rec, _ := r.record(s.RecordID)
+	if len(rec.Canonical) == 0 {
+		t.Fatal("the record has no canonical scope")
+	}
+	r.build() // crash
+	r.m.SealOpened(t.Context())
+	var got *audit.GH
+	for _, e := range r.eventsCopy() {
+		if e.Type == "gh-revoke" && e.Result == "ok" {
+			got = e.GH
+		}
+	}
+	if got == nil || !slices.Contains(got.Repositories, "example-repo") || got.Permissions["contents"] != "write" {
+		t.Fatalf("recovery revoke audit: %+v", got)
 	}
 }

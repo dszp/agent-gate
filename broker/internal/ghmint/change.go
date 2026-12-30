@@ -38,6 +38,8 @@ func (m *Manager) changeEnded(c store.GHChange, arm ArmState, now time.Time) *Er
 		return &Error{"expired", "the GitHub change " + c.ID + " has ended"}
 	case c.Locked || lockedHere || c.AllEpoch != arm.AllEpoch:
 		return errChangeLocked
+	case !m.identityMatches(c.Minter, c.Identity):
+		return &Error{"locked", "the GitHub minter " + c.Minter + " was re-pointed since the change was approved; request it again"}
 	}
 	return nil
 }

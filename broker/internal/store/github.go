@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type GHScopeApproval struct {
 	Scope                           json.RawMessage
 	ApprovedAt                      time.Time
 	Passkey                         string
+	Identity                        GHIdentity
 }
 
 // GHToken is an installation token the broker still tracks. The token value
@@ -36,7 +38,26 @@ type GHToken struct {
 	// (ghscope.Summary, at most 300 bytes), for the audit log after the
 	// approval or change it came from is gone.
 	Scope string
-	Box   []byte
+	// Canonical is the token's complete scope in ghscope's canonical JSON,
+	// non-secret: the audit of a revoke, recovery included, names every
+	// repository and permission even when Scope is cut short.
+	Canonical json.RawMessage `json:",omitempty"`
+	Box       []byte
+}
+
+// GHIdentity is the minter identity an approval or a change was granted
+// against: the app, the installation and its account. A minter re-pointed
+// in the config since then no longer matches, and nothing is minted from
+// the approval until the owner approves again.
+type GHIdentity struct {
+	Account, ClientID string
+	InstallationID    int64
+}
+
+// Matches reports whether two identities name the same installation.
+// GitHub logins compare without regard to case.
+func (i GHIdentity) Matches(o GHIdentity) bool {
+	return i.ClientID == o.ClientID && i.InstallationID == o.InstallationID && strings.EqualFold(i.Account, o.Account)
 }
 
 // GHChange is an approved per-change request: tokens for Scope are minted as
@@ -53,6 +74,7 @@ type GHChange struct {
 	AllEpoch                            uint64
 	Locked                              bool
 	MintError                           string
+	Identity                            GHIdentity
 }
 
 // GHMinterStatus is the last verification result for one configured minter,
@@ -86,6 +108,7 @@ func (g GHState) clone() GHState {
 	}
 	for i := range out.Tokens {
 		out.Tokens[i].Box = slices.Clone(out.Tokens[i].Box)
+		out.Tokens[i].Canonical = slices.Clone(out.Tokens[i].Canonical)
 	}
 	for i := range out.Changes {
 		out.Changes[i].Scope = slices.Clone(out.Changes[i].Scope)

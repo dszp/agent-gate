@@ -96,7 +96,7 @@ func (m *Manager) staleWhy(st store.GHState, t store.GHToken, arm ArmState, now 
 			return "locked or re-armed since the mint"
 		case m.lockedFor(t.Project, arm):
 			return "locked"
-		case approvalMatches(st, t.Project, t.Minter, t.Digest) != nil:
+		case m.approvalMatches(st, t.Project, t.Minter, t.Digest) != nil:
 			return "its approved scope was revoked or changed"
 		}
 	case ModeChange:
@@ -189,6 +189,17 @@ func (m *Manager) LockChange(ctx context.Context, id string) error {
 	_, err := m.lock(ctx, false, "",
 		func(t store.GHToken) bool { return t.Mode == ModeChange && t.Change == id },
 		func(c store.GHChange) bool { return c.ID == id && !c.Locked })
+	return err
+}
+
+// LockOrigin revokes every token minted for origin (a remote machine's
+// name) and ends its changes, as for a remote the config withdrew. Daily
+// mints for its projects are not stopped: a withdrawn remote's caller is
+// refused before it reaches the manager.
+func (m *Manager) LockOrigin(ctx context.Context, origin string) error {
+	_, err := m.lock(ctx, false, "",
+		func(t store.GHToken) bool { return t.Origin == origin },
+		func(c store.GHChange) bool { return c.Origin == origin && !c.Locked })
 	return err
 }
 
