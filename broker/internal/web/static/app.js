@@ -418,7 +418,7 @@ function ghStatus(tokens, changes, waiting) {
   }
   // A locked daily token is minted again after the next arm; a locked change
   // never is.
-  if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'Lock revokes a project token at GitHub until the next daily arm.'));
+  if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'Lock revokes a project token at GitHub. The project gets a new one after the next daily arm.'));
   if (changes.length || tokens.some((t) => t.kind === 'change')) g.append(el('p', { class: 'hint' }, 'Lock ends a change for good.'));
   if (waiting) g.append(el('p', { class: 'hint' }, `${waiting} GitHub ${waiting === 1 ? 'token' : 'tokens'} awaiting revoke`));
   return g;
