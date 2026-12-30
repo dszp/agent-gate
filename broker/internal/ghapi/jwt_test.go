@@ -127,6 +127,8 @@ func TestParseKeyFormats(t *testing.T) {
 		"bad DER":         pemBlock("RSA PRIVATE KEY", []byte("nonsense")),
 		"two keys":        append(append([]byte{}, pkcs1...), pkcs1...),
 		"garbage":         []byte("not a key"),
+		"leading text":    append([]byte("junk\n"), pkcs1...),
+		"broken first":    append([]byte("-----BEGIN JUNK\n"), pkcs1...),
 		"empty":           nil,
 	} {
 		if _, err := ghapi.ParseKey(in); err == nil {

@@ -133,7 +133,11 @@ func (s *Server) serve(w http.ResponseWriter, req *http.Request) {
 		fail(w, st, "injected failure")
 		return
 	}
-	bearer := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	bearer, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		fail(w, 401, "Requires authentication")
+		return
+	}
 	if req.URL.Path == "/installation/token" && req.Method == http.MethodDelete {
 		s.revoke(w, bearer)
 		return
@@ -266,13 +270,39 @@ func (s *Server) createToken(w http.ResponseWriter, req *http.Request, a app) {
 	}
 	if len(in.Repositories) > 0 {
 		out["repository_selection"] = "selected"
-		var repos []map[string]string
-		for _, r := range in.Repositories {
-			repos = append(repos, map[string]string{"name": r})
+		var repos []map[string]any
+		for i, r := range in.Repositories {
+			repos = append(repos, repository(i+1, a.inst, r))
 		}
 		out["repositories"] = repos
 	}
 	reply(w, 201, out)
+}
+
+// repoLinks are the URL fields of a GitHub repository object.
+var repoLinks = strings.Fields(`archive assignees blobs branches clone collaborators comments
+	commits compare contents contributors deployments downloads events forks git_commits
+	git_refs git_tags git hooks html issue_comment issue_events issues keys labels languages
+	merges milestones mirror notifications pulls releases ssh stargazers statuses
+	subscribers subscription svn tags teams trees`)
+
+// repository is a full repository object, as large as GitHub's: a token
+// response carries one per repository, and clients must cope with the size.
+func repository(id int, inst ghapi.Installation, name string) map[string]any {
+	full := inst.Account + "/" + name
+	base := "https://api.github.invalid/repos/" + full
+	r := map[string]any{
+		"id": id, "node_id": fmt.Sprintf("R_fake_%d", id), "name": name, "full_name": full,
+		"private": true, "description": "example repository", "default_branch": "main",
+		"owner": map[string]any{"login": inst.Account, "type": inst.AccountType,
+			"url": "https://api.github.invalid/users/" + inst.Account},
+		"permissions": map[string]bool{"admin": false, "push": true, "pull": true},
+		"url":         base,
+	}
+	for _, l := range repoLinks {
+		r[l+"_url"] = base + "/" + l + "{/sha}"
+	}
+	return r
 }
 
 func (s *Server) revoke(w http.ResponseWriter, bearer string) {

@@ -27,8 +27,11 @@ const (
 // KEY") or PKCS#8 ("PRIVATE KEY"), RSA of at least 2048 bits. Its errors
 // never carry any of the input.
 func ParseKey(data []byte) (*rsa.PrivateKey, error) {
-	block, rest := pem.Decode(data)
-	if block == nil || len(bytes.TrimSpace(rest)) != 0 {
+	// pem.Decode skips whatever precedes a block it can read.
+	whole := bytes.TrimSpace(data)
+	block, rest := pem.Decode(whole)
+	if !bytes.HasPrefix(whole, []byte("-----BEGIN ")) || bytes.Count(whole, []byte("-----BEGIN ")) != 1 ||
+		block == nil || len(rest) != 0 {
 		return nil, errors.New("ghapi: the key must be a single PEM block")
 	}
 	var key *rsa.PrivateKey

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +23,10 @@ import (
 const DefaultBaseURL = "https://api.github.com"
 
 const (
-	apiVersion     = "2022-11-28"
-	maxBody        = 1 << 20
+	apiVersion = "2022-11-28"
+	// A token response lists every repository as a full object, about 6 KiB
+	// each, for up to 500 of them.
+	maxBody        = 16 << 20
 	defaultTimeout = 15 * time.Second
 	maxMessage     = 500
 )
@@ -114,19 +117,20 @@ func NewHTTP(baseURL string, hc *http.Client) *HTTP {
 }
 
 // do sends one request authenticated by bearer and decodes a 2xx answer into
-// out, unless out is nil.
-func (c *HTTP) do(ctx context.Context, bearer, method, path string, body, out any) error {
+// out, unless out is nil. For a 2xx answer it also returns whatever of the body
+// arrived, even with an error, so CreateToken can revoke a token it can't use.
+func (c *HTTP) do(ctx context.Context, bearer, method, path string, body, out any) ([]byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("ghapi: encode request: %w", err)
+			return nil, fmt.Errorf("ghapi: encode request: %w", err)
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
 	if err != nil {
-		return fmt.Errorf("ghapi: build request: %w", err)
+		return nil, fmt.Errorf("ghapi: build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -141,26 +145,30 @@ func (c *HTTP) do(ctx context.Context, bearer, method, path string, body, out an
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return &transportError{err: err}
+		return nil, &transportError{err: err}
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	// The status stands whatever happened to the body.
+	if resp.StatusCode/100 != 2 {
+		if err != nil || len(raw) > maxBody {
+			raw = nil
+		}
+		return nil, apiError(resp.StatusCode, raw, bearer)
+	}
 	if err != nil {
-		return &transportError{err: err}
+		return raw, &transportError{err: err}
 	}
 	if len(raw) > maxBody {
-		return fmt.Errorf("ghapi: response over %d bytes", maxBody)
-	}
-	if resp.StatusCode/100 != 2 {
-		return apiError(resp.StatusCode, raw, bearer)
+		return raw, fmt.Errorf("ghapi: response over %d bytes", maxBody)
 	}
 	if out == nil {
-		return nil
+		return raw, nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("ghapi: decode response (HTTP %d): %w", resp.StatusCode, err)
+		return raw, fmt.Errorf("ghapi: decode response (HTTP %d): %w", resp.StatusCode, err)
 	}
-	return nil
+	return raw, nil
 }
 
 func apiError(status int, raw []byte, bearer string) *APIError {
@@ -182,9 +190,9 @@ func apiError(status int, raw []byte, bearer string) *APIError {
 }
 
 // asApp calls an app endpoint of m's installation with a fresh JWT.
-func (c *HTTP) asApp(ctx context.Context, m Minter, method, suffix string, body, out any) error {
+func (c *HTTP) asApp(ctx context.Context, m Minter, method, suffix string, body, out any) ([]byte, error) {
 	if m.InstallationID <= 0 {
-		return errors.New("ghapi: minter has no installation ID")
+		return nil, errors.New("ghapi: minter has no installation ID")
 	}
 	now := time.Now
 	if c.Now != nil {
@@ -192,7 +200,7 @@ func (c *HTTP) asApp(ctx context.Context, m Minter, method, suffix string, body,
 	}
 	jwt, err := SignJWT(m.Key, m.ClientID, now())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	return c.do(ctx, jwt, method, "/app/installations/"+strconv.FormatInt(m.InstallationID, 10)+suffix, body, out)
 }
@@ -208,7 +216,7 @@ func (c *HTTP) Installation(ctx context.Context, m Minter) (Installation, error)
 		RepositorySelection string            `json:"repository_selection"`
 		SuspendedAt         *string           `json:"suspended_at"`
 	}
-	if err := c.asApp(ctx, m, http.MethodGet, "", nil, &w); err != nil {
+	if _, err := c.asApp(ctx, m, http.MethodGet, "", nil, &w); err != nil {
 		return Installation{}, err
 	}
 	if w.ID != m.InstallationID {
@@ -222,7 +230,8 @@ func (c *HTTP) Installation(ctx context.Context, m Minter) (Installation, error)
 }
 
 // CreateToken refuses an empty list: GitHub reads an omitted one as
-// everything the installation has.
+// everything the installation has. If GitHub answers 2xx but the token can't
+// be returned, it tries to revoke it.
 func (c *HTTP) CreateToken(ctx context.Context, m Minter, spec TokenSpec) (Token, error) {
 	if len(spec.Repositories) == 0 || len(spec.Permissions) == 0 {
 		return Token{}, errors.New("ghapi: a token needs at least one repository and one permission")
@@ -235,11 +244,12 @@ func (c *HTTP) CreateToken(ctx context.Context, m Minter, spec TokenSpec) (Token
 			Name string `json:"name"`
 		} `json:"repositories"`
 	}
-	if err := c.asApp(ctx, m, http.MethodPost, "/access_tokens", spec, &w); err != nil {
-		return Token{}, err
+	raw, err := c.asApp(ctx, m, http.MethodPost, "/access_tokens", spec, &w)
+	if err == nil && (w.Token == "" || w.ExpiresAt.IsZero()) {
+		err = errors.New("ghapi: create response had no token or expiry")
 	}
-	if w.Token == "" || w.ExpiresAt.IsZero() {
-		return Token{}, errors.New("ghapi: create response had no token or expiry")
+	if err != nil {
+		return Token{}, c.discard(ctx, raw, err)
 	}
 	t := Token{Value: w.Token, ExpiresAt: w.ExpiresAt, Permissions: w.Permissions}
 	for _, r := range w.Repositories {
@@ -248,11 +258,31 @@ func (c *HTTP) CreateToken(ctx context.Context, m Minter, spec TokenSpec) (Token
 	return t, nil
 }
 
+// tokenField finds the token in a body too broken to decode. GitHub sends it
+// first, and the closing quote shows it arrived whole.
+var tokenField = regexp.MustCompile(`"token"\s*:\s*"([A-Za-z0-9_.-]+)"`)
+
+// discard revokes the token in raw, if there is one, and returns cause.
+func (c *HTTP) discard(ctx context.Context, raw []byte, cause error) error {
+	found := tokenField.FindSubmatch(raw)
+	if found == nil {
+		return cause
+	}
+	// The caller's context may be what broke the read.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout)
+	defer cancel()
+	if err := c.Revoke(ctx, string(found[1])); err != nil {
+		return fmt.Errorf("%w (the issued token was not revoked and expires within the hour: %v)", cause, err)
+	}
+	return cause
+}
+
 // Revoke ends token. GitHub has no revoke-by-ID: the token authenticates its
 // own deletion.
 func (c *HTTP) Revoke(ctx context.Context, token string) error {
 	if token == "" {
 		return errors.New("ghapi: no token to revoke")
 	}
-	return c.do(ctx, token, http.MethodDelete, "/installation/token", nil, nil)
+	_, err := c.do(ctx, token, http.MethodDelete, "/installation/token", nil, nil)
+	return err
 }

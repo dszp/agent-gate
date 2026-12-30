@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,10 @@ type sent struct {
 }
 
 // recorder keeps a copy of every request the client sends.
-type recorder struct{ reqs []sent }
+type recorder struct {
+	reqs      []sent
+	respBytes int // size of the last response body
+}
 
 func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 	s := sent{method: req.Method, path: req.URL.Path, header: req.Header.Clone()}
@@ -46,7 +50,18 @@ func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.Body = io.NopCloser(bytes.NewReader(b))
 	}
 	r.reqs = append(r.reqs, s)
-	return http.DefaultTransport.RoundTrip(req)
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	r.respBytes = len(b)
+	resp.Body = io.NopCloser(bytes.NewReader(b))
+	return resp, nil
 }
 
 type fixture struct {
@@ -105,9 +120,13 @@ func TestInstallation(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("installation = %+v, want %+v", got, want)
 	}
+	// Print only these two: the header map also holds the app JWT.
 	h := f.rec.reqs[0].header
-	if h.Get("Accept") != "application/vnd.github+json" || h.Get("X-GitHub-Api-Version") != "2022-11-28" {
-		t.Errorf("headers = %v", h)
+	if got := h.Get("Accept"); got != "application/vnd.github+json" {
+		t.Errorf("Accept = %q", got)
+	}
+	if got := h.Get("X-GitHub-Api-Version"); got != "2022-11-28" {
+		t.Errorf("X-GitHub-Api-Version = %q", got)
 	}
 }
 
@@ -248,9 +267,13 @@ func TestErrorScrubsBearer(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	err := ghapi.NewHTTP(srv.URL, nil).Revoke(context.Background(), "ghs_fake_secret")
-	wantStatus(t, err, 403)
+	// Nothing here prints err: if scrubbing broke, it holds the token.
+	var ae *ghapi.APIError
+	if !errors.As(err, &ae) || ae.Status != 403 {
+		t.Fatal("want an APIError with status 403")
+	}
 	if strings.Contains(err.Error(), "ghs_fake_secret") {
-		t.Errorf("error carries the token")
+		t.Error("error carries the token")
 	}
 }
 
@@ -275,6 +298,108 @@ func TestMinterNeverPrintsKey(t *testing.T) {
 		}
 	}
 	if !strings.Contains(out, "[redacted]") {
-		t.Errorf("output = %s", out)
+		t.Error("redaction failed: no [redacted] marker in the printed minter")
+	}
+}
+
+func TestCreateTokenAtRepositoryLimit(t *testing.T) {
+	f := setup(t, func(i *ghapi.Installation) { i.RepositorySelection = "all" })
+	spec := narrow()
+	spec.Repositories = nil
+	for i := range 500 {
+		spec.Repositories = append(spec.Repositories, fmt.Sprintf("%s-%03d", strings.Repeat("r", 96), i))
+	}
+	tok, err := f.c.CreateToken(context.Background(), f.m, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(tok.Repositories, spec.Repositories) {
+		t.Errorf("%d repositories back, want 500", len(tok.Repositories))
+	}
+	// Guards the fake: name-only objects would not test the size limit.
+	if n := f.rec.respBytes; n < 2<<20 {
+		t.Errorf("response was %d bytes, too small to stand for real repository objects", n)
+	}
+}
+
+// broken serves status with body, then drops the connection short of the
+// declared length when cut is set.
+func broken(t *testing.T, status int, body string, cut bool, seen *[]string) *ghapi.HTTP {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			*seen = append(*seen, r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if cut {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)+100))
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return ghapi.NewHTTP(srv.URL, nil)
+}
+
+func TestErrorStatusSurvivesBadBody(t *testing.T) {
+	m := ghapi.Minter{ClientID: clientID, InstallationID: installationID, Key: testKey()}
+	for _, status := range []int{401, 403, 404, 422} {
+		for name, c := range map[string]*ghapi.HTTP{
+			"oversized":   broken(t, status, `{"message":"`+strings.Repeat("x", 17<<20), false, nil),
+			"interrupted": broken(t, status, `{"message":"cut`, true, nil),
+		} {
+			_, err := c.CreateToken(context.Background(), m, narrow())
+			var ae *ghapi.APIError
+			if !errors.As(err, &ae) || ae.Status != status || ae.Message != http.StatusText(status) {
+				t.Errorf("%d %s: error = %v", status, name, err)
+			}
+		}
+	}
+}
+
+// A token GitHub issued but the client can't return would stay live for an
+// hour with nobody able to revoke it.
+func TestUnusableCreateResponseRevokesToken(t *testing.T) {
+	m := ghapi.Minter{ClientID: clientID, InstallationID: installationID, Key: testKey()}
+	const head = `{"token":"ghs_fake_orphan","expires_at":"2031-01-01T00:00:00Z"`
+	for name, tc := range map[string]struct {
+		body string
+		cut  bool
+	}{
+		"oversized":   {head + `,"x":"` + strings.Repeat("x", 17<<20), false},
+		"interrupted": {head + `,"repositories":[`, true},
+		"malformed":   {head + `,"repositories":7}`, false},
+		"no expiry":   {`{"token":"ghs_fake_orphan"}`, false},
+	} {
+		var seen []string
+		tok, err := broken(t, 201, tc.body, tc.cut, &seen).CreateToken(context.Background(), m, narrow())
+		if err == nil || tok.Value != "" {
+			t.Errorf("%s: want an error and no token", name)
+		}
+		if !slices.Equal(seen, []string{"Bearer ghs_fake_orphan"}) {
+			t.Errorf("%s: %d revocations, want the orphan revoked once", name, len(seen))
+		}
+	}
+}
+
+func TestFakeRequiresBearerScheme(t *testing.T) {
+	f := setup(t)
+	tok, err := f.c.CreateToken(context.Background(), f.m, narrow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodDelete, f.fake.URL()+"/installation/token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", tok.Value)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 || len(f.fake.Live()) != 1 {
+		t.Errorf("status = %d, %d live; want 401 and the token kept", resp.StatusCode, len(f.fake.Live()))
 	}
 }
