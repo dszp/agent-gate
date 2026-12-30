@@ -88,6 +88,9 @@ func TestParseRejects(t *testing.T) {
 		"workflows read":       scopeJSON(one, map[string]string{"workflows": "read"}),
 		"metadata write":       scopeJSON(one, map[string]string{"metadata": "write"}),
 		"bad permission name":  scopeJSON(one, map[string]string{"con tents": "read"}),
+		"exact duplicate perm": `{"repositories":["repo-a"],"permissions":{"contents":"write","contents":"read"}}`,
+		"permissions twice":    `{"repositories":["repo-a"],"permissions":{"contents":"write"},"permissions":{"issues":"read"}}`,
+		"repositories twice":   `{"repositories":["repo-a"],"Repositories":["repo-b"],"permissions":{"contents":"read"}}`,
 		"duplicate permission": scopeJSON(one, map[string]string{"contents": "read", "Contents": "write"}),
 		"unknown key":          `{"repositories":["repo-a"],"permissions":{"contents":"read"},"owner":"example-org"}`,
 		"trailing data":        scopeJSON(one, perms) + `{}`,
@@ -137,7 +140,7 @@ func TestProjectAllows(t *testing.T) {
 
 func TestNeverRefusedEverywhere(t *testing.T) {
 	for _, perm := range []string{"administration", "secrets", "members", "team_discussions", "organization_secrets", "pages", "repository_hooks"} {
-		// workflows sorts after most of these: the refusal must still name the
+		// actions sorts before most of these: the refusal must still name the
 		// permission that no kind of request can hold.
 		s := mustParse(t, scopeJSON([]string{"repo-a"}, map[string]string{"actions": "write", perm: "read"}))
 		for label, err := range map[string]error{"project": s.ForProject(), "change": s.ForChange()} {
@@ -184,6 +187,9 @@ func TestChangeDigest(t *testing.T) {
 	}
 	if base == ghscope.ChangeDigest(c, "other", 2*time.Hour) || base == ghscope.ChangeDigest(c, "main", 3*time.Hour) {
 		t.Error("minter and window must change the digest")
+	}
+	if ghscope.ChangeDigest(c, "main", 2*time.Hour) == ghscope.ChangeDigest(c, "main", 2*time.Hour+30*time.Minute) {
+		t.Error("two windows inside the same hour share a digest")
 	}
 	before := string(c)
 	ghscope.ChangeDigest(c[:len(c):cap(c)], "main", time.Hour)

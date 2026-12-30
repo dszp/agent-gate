@@ -98,6 +98,9 @@ func (s *Scope) UnmarshalJSON(raw []byte) error {
 	if _, err := dec.Token(); err != io.EOF {
 		return badf("scope has data after the JSON value")
 	}
+	if k, ok := repeatedKey(json.NewDecoder(bytes.NewReader(raw))); ok {
+		return badf("key %q appears twice", k)
+	}
 	out := Scope(w)
 	if err := out.validate(); err != nil {
 		return err
@@ -105,6 +108,35 @@ func (s *Scope) UnmarshalJSON(raw []byte) error {
 	out.Permissions = lowerKeys(out.Permissions)
 	*s = out
 	return nil
+}
+
+// repeatedKey reads one JSON value, already known to be well formed, and
+// returns a key that some object in it holds twice. Decoding keeps only one of
+// them without saying so. Keys are compared without regard to case, as the
+// decoder matches them to fields.
+func repeatedKey(dec *json.Decoder) (string, bool) {
+	tok, _ := dec.Token()
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return "", false
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		if d == '{' {
+			t, _ := dec.Token()
+			k, _ := t.(string)
+			f := strings.ToLower(strings.ToUpper(k))
+			if seen[f] {
+				return k, true
+			}
+			seen[f] = true
+		}
+		if k, ok := repeatedKey(dec); ok {
+			return k, true
+		}
+	}
+	dec.Token() // the closing delimiter
+	return "", false
 }
 
 func lowerKeys(in map[string]string) map[string]string {
@@ -219,10 +251,10 @@ func (s Scope) Digest() string {
 }
 
 // ChangeDigest names one per-change request: its canonical scope, the minter
-// and the window in whole hours. A request that differs in any of the three is
+// and the window. A request that differs in any of the three is
 // a different request.
 func ChangeDigest(canonical []byte, minter string, window time.Duration) string {
-	sum := sha256.Sum256(fmt.Appendf(bytes.Clone(canonical), "\n%s\n%d", minter, window/time.Hour))
+	sum := sha256.Sum256(fmt.Appendf(bytes.Clone(canonical), "\n%s\n%d", minter, window))
 	return hex.EncodeToString(sum[:])
 }
 
