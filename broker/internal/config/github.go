@@ -38,7 +38,7 @@ type rawGitHub struct {
 	ChangeDefault  string                 `toml:"change_default"`
 	ChangeMax      string                 `toml:"change_max"`
 	HelperFallback string                 `toml:"helper_fallback"`
-	Minters        map[string]rawGHMinter `toml:"minters"`
+	Minter         map[string]rawGHMinter `toml:"minter"`
 }
 
 type rawGHMinter struct {
@@ -79,13 +79,13 @@ func loadGitHub(r *rawGitHub) (*GitHub, error) {
 	if g.ChangeDefault > g.ChangeMax {
 		return nil, fmt.Errorf("github: change_default %v exceeds change_max %v", g.ChangeDefault, g.ChangeMax)
 	}
-	names := make([]string, 0, len(r.Minters))
-	for n := range r.Minters {
+	names := make([]string, 0, len(r.Minter))
+	for n := range r.Minter {
 		names = append(names, n)
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		rm := r.Minters[name]
+		rm := r.Minter[name]
 		if name == "gh" {
 			return nil, fmt.Errorf("github minter %q: name is reserved", name)
 		}

@@ -8,7 +8,7 @@ import (
 )
 
 const ghMinterBody = `
-[github.minters.personal]
+[github.minter.personal]
 label = "  GitHub: personal account  "
 client_id = "<app-client-id>"
 installation_id = 12345678
@@ -18,7 +18,7 @@ account_type = "User"
 
 func TestLoadGitHub(t *testing.T) {
 	items, err := loadCF(t, ghMinterBody+`
-[github.minters.org]
+[github.minter.org]
 label = "GitHub: organization"
 client_id = "<org-app-client-id>"
 installation_id = 87654321
@@ -68,7 +68,7 @@ func TestLoadGitHubRefused(t *testing.T) {
 		return without(key) + key + " = " + value + "\n"
 	}
 	named := func(name string) string {
-		return strings.Replace(ghMinterBody, "minters.personal", "minters."+name, 1)
+		return strings.Replace(ghMinterBody, "minter.personal", "minter."+name, 1)
 	}
 	for name, c := range map[string]struct{ body, want string }{
 		"no label":              {without("label"), "label"},
@@ -94,6 +94,25 @@ func TestLoadGitHubRefused(t *testing.T) {
 		if _, err := loadCF(t, c.body); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want one naming %q", name, err, c.want)
 		}
+	}
+}
+
+// TestGitHubSpecExample loads the design spec's minter block as written.
+func TestGitHubSpecExample(t *testing.T) {
+	items, err := loadCF(t, `
+[github.minter.personal]
+label = "GitHub: personal account"
+client_id = "<app-client-id>"          # JWT issuer
+installation_id = 12345678
+account = "<account-login>"            # the installation's account
+account_type = "User"                  # or "Organization"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := GHMinter{Name: "personal", Label: "GitHub: personal account", ClientID: "<app-client-id>", InstallationID: 12345678, Account: "<account-login>", AccountType: "User"}
+	if got := items.GitHub.Minters["personal"]; got != want {
+		t.Fatalf("minter = %+v\nwant %+v", got, want)
 	}
 }
 
