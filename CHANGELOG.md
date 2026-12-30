@@ -18,6 +18,7 @@ This release adds minted GitHub App tokens and a security fix for admin requests
 - Administration, organization-level permissions, `secrets`, and any permission opgate doesn't list are refused with `scope_denied`.
 - `opgate status` and the page gain a GitHub section. Failure words are the Cloudflare ones.
 - **Linked worktrees.** A project command run in a git worktree with no manifest above it now uses the main checkout's manifest. `opgate cf draft` still reads the wrangler config of the tree you are in.
+- **Cloudflare and secret commands in linked worktrees.** `opgate cf` and the secret commands, such as `opgate read`, `opgate run` and `opgate inject`, now resolve a linked worktree to the main checkout's manifest and run as the main checkout's project. Cloudflare minting is unchanged.
 - See [`broker/deploy/README.md`](broker/deploy/README.md#12-add-github-minters-optional).
 
 **Before upgrading:**

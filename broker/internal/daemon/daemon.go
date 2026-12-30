@@ -228,6 +228,12 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	b.pusher = b.newPusher(cfg)
 	b.initCF(items)
 	b.initGH(items)
+	// GitHub grants of a remote removed or re-defined while the broker was
+	// stopped end before it serves; a failure to record that stops it.
+	if err := b.withdrawRemoteGH(cfg.Remotes, nil); err != nil {
+		al.Close()
+		return nil, err
+	}
 	go b.displayWorker()
 	return b, nil
 }
@@ -678,7 +684,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	// Its GitHub access ends first: the store write can fail, and a failure
 	// must reject the reload before any of its other effects (SSH
 	// reconciliation, the PRF switch, grant locks, cancelled requests).
-	if err := b.withdrawRemoteGH(withdrawn); err != nil {
+	if err := b.withdrawRemoteGH(cfg.Remotes, withdrawn); err != nil {
 		return err
 	}
 	if err = b.reconcileSSH(items, func() error {

@@ -110,9 +110,10 @@ func TestGHWithdrawalStoreFailureFailsReload(t *testing.T) {
 	}
 }
 
-// A remote re-defined while the broker was stopped (no reload to compare
-// against) inherits nothing: its approval and change are bound to the old
-// entry, so gh-token asks again, the change is locked, and nothing mints.
+// The binding alone, without the reload or startup withdrawal, keeps a
+// re-defined remote from inheriting anything: its approval and change are
+// bound to the old entry, so gh-token asks again, the change is locked, and
+// nothing mints.
 func TestGHRemoteRedefinedAcrossRestart(t *testing.T) {
 	f, fake := ghScopeFixture(t, ghProjectScope)
 	mapRemote(t, f)
@@ -128,8 +129,8 @@ func TestGHRemoteRedefinedAcrossRestart(t *testing.T) {
 	// The old machine also leaves a change request pending.
 	wantWord(t, ghCallAs(t, f, uid, rpc.Req{Op: "gh-request", Args: []string{"personal", "2"}, Stdin: []byte(`{"repositories":["new-repo"],"permissions":{"contents":"read"}}`)}, false), "not_approved")
 	oldRow := ghRows(f, store.KindGHChange)[0]
-	// Stand in for a restart with the edited config: publish the new entry
-	// without the live-reload withdrawal.
+	// Publish the new entry without the withdrawal, so only the binding
+	// stands between it and the old grants.
 	f.b.mu.Lock()
 	cfg := *f.b.cfg
 	cfg.Remotes = slices.Clone(cfg.Remotes)

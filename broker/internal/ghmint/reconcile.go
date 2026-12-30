@@ -192,40 +192,49 @@ func (m *Manager) LockChange(ctx context.Context, id string) error {
 	return err
 }
 
-// WithdrawOrigin ends, at once and in memory only, what origin (a remote
-// machine's name) holds: its tokens stop being served and move to the
-// revoke queue, its changes count as locked, and a mint for it still in
-// flight is refused in its record write (withdrawals). It does no network
-// or store I/O and cannot fail, so the daemon calls it before it publishes
-// a config that withdraws or re-defines the remote; the daemon then records
-// the same in the store, and a pass revokes the tokens. A remote defined
-// later under the same name starts from nothing: what it is granted after
-// this call is untouched.
-func (m *Manager) WithdrawOrigin(origin string) {
-	if origin == "" {
-		return
-	}
-	// The count moves first: a mint that writes its record after this is
+// Withdraw ends, at once and in memory only, what remote machines hold:
+// each token and change stale reports (by origin and OriginBind) stops
+// being served and moves to the revoke queue or counts as locked, and a
+// mint for one of origins (names whose config entry was removed or
+// changed) still in flight is refused in its record write (withdrawals).
+// It does no network or store I/O and cannot fail. The daemon calls it
+// once the same is recorded in the store, before it publishes the config;
+// a pass then revokes the tokens. What a remote defined later under the
+// same name is granted after this call is untouched.
+func (m *Manager) Withdraw(origins []string, stale func(origin, bind string) bool) {
+	// The counts move first: a mint that writes its record after this is
 	// refused, and one that wrote it before is in the snapshot below (the
 	// store serializes the two).
 	m.mu.Lock()
-	m.withdrawals[origin]++
+	for _, o := range origins {
+		if o != "" {
+			m.withdrawals[o]++
+		}
+	}
 	m.mu.Unlock()
 	st := m.d.Store.GH()
 	var doomed []store.GHToken
 	for _, t := range st.Tokens {
-		if t.Origin == origin {
+		if t.Origin != "" && stale(t.Origin, t.OriginBind) {
 			doomed = append(doomed, t)
 		}
 	}
 	m.mu.Lock()
 	for _, c := range st.Changes {
-		if c.Origin == origin && !c.Locked {
+		if c.Origin != "" && !c.Locked && stale(c.Origin, c.OriginBind) {
 			m.lockedChanges[c.ID] = true
 		}
 	}
 	m.mu.Unlock()
 	m.doomMem(doomed)
+}
+
+// WithdrawOrigin is Withdraw for everything origin holds.
+func (m *Manager) WithdrawOrigin(origin string) {
+	if origin == "" {
+		return
+	}
+	m.Withdraw([]string{origin}, func(o, _ string) bool { return o == origin })
 }
 
 // withdrawal returns origin's withdrawal count, for a mint to start under.

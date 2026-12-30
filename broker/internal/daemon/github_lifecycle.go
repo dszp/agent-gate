@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/config"
 	"github.com/dszp/agent-gate/broker/internal/ghapi"
 	"github.com/dszp/agent-gate/broker/internal/ghbox"
 	"github.com/dszp/agent-gate/broker/internal/ghmint"
@@ -302,46 +303,72 @@ func ghStatusLine(st store.GHMinterStatus) string {
 	return "status: verified (" + st.AccountType + " " + st.Account + ", " + st.Selection + " repositories)\n"
 }
 
-// withdrawRemoteGH ends everything GitHub granted each remote the config
-// withdrew or re-defined: its scope approvals, tokens and changes, so a
-// machine later defined under the same name inherits none of them. The
-// caller holds b.mu and calls it before the reload has any other effect,
-// and so before it publishes the new remote set. (A remote re-defined while
-// the broker was stopped is caught at serve time instead: ghRemoteBound.)
+// ghStaleOrigin reports whether a GitHub record granted to origin under
+// bind belongs to no remote configured in remotes as that machine: the
+// name is gone, or its entry differs from the one bound at approval. A
+// local record (origin "") is never stale.
+func ghStaleOrigin(remotes []config.Remote) func(origin, bind string) bool {
+	current := map[string]string{}
+	for _, r := range remotes {
+		current[r.Name] = originBind(r)
+	}
+	return func(origin, bind string) bool {
+		if origin == "" {
+			return false
+		}
+		cur, ok := current[origin]
+		return !ok || cur != bind
+	}
+}
+
+// withdrawRemoteGH ends everything GitHub granted to a remote machine that
+// remotes (the config about to apply) no longer has as that machine: its
+// scope approvals, tokens and changes (ghStaleOrigin). That covers a remote
+// the reload removes or re-defines, and one removed or re-defined while
+// the broker was stopped, at startup or at any later reload. changed names
+// the remotes whose entry this reload removes or changes; their mints in
+// flight are refused. A remote removed and restored identically while the
+// broker is stopped leaves no difference to see and keeps its grants.
 //
-// One store write removes the approvals, marks the tokens Revoking and
-// locks the changes. If it fails, nothing has changed and the error rejects
-// the whole reload. Only then does WithdrawOrigin end the same in memory
-// (no I/O, cannot fail), which also refuses a mint still in flight. In
-// between, a mint is refused by the write itself: a daily one finds no
-// approval, a change one finds its change locked, and current() serves no
-// Revoking record. The revokes run in the worker's pass, outside b.mu. If a
-// later step of the reload fails, the withdrawal stands: it only removes
-// access the rejected config also removed.
-func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) error {
-	if len(withdrawn) == 0 {
+// The reload calls it before any other effect and the startup before it
+// serves; the caller holds b.mu, or is newBroker. One store write removes
+// the approvals, marks the tokens Revoking and locks the changes. If it
+// fails, nothing has changed and the error rejects the reload or the
+// startup. Only then does Withdraw end the same in memory (no I/O, cannot
+// fail). In between, a mint is refused by the write itself: a daily one
+// finds no approval, a change one finds its change locked, and current()
+// serves no Revoking record. The revokes run in the worker's pass, outside
+// b.mu. If a later step of the reload fails, the withdrawal stands: it only
+// removes access the rejected config also removed.
+func (b *broker) withdrawRemoteGH(remotes []config.Remote, changed map[string]bool) error {
+	stale := ghStaleOrigin(remotes)
+	st := b.store.GH()
+	found := slices.ContainsFunc(st.Scopes, func(a store.GHScopeApproval) bool { return stale(a.Origin, a.OriginBind) }) ||
+		slices.ContainsFunc(st.Tokens, func(t store.GHToken) bool { return stale(t.Origin, t.OriginBind) }) ||
+		slices.ContainsFunc(st.Changes, func(c store.GHChange) bool { return stale(c.Origin, c.OriginBind) })
+	if !found && len(changed) == 0 {
 		return nil
 	}
 	var events []audit.Event
 	err := ghUpdate(b.store, func(s *store.GHState) error {
 		events = nil
 		s.Scopes = slices.DeleteFunc(s.Scopes, func(a store.GHScopeApproval) bool {
-			if !withdrawn[a.Origin] {
+			if !stale(a.Origin, a.OriginBind) {
 				return false
 			}
 			g := &audit.GH{Minter: a.Minter, Mode: ghmint.ModeDaily}
 			ghmint.ScopeAudit(g, a.Scope)
 			events = append(events, audit.Event{Type: "gh-scope-revoke", Result: "ok", Project: a.Project, GH: g,
-				Detail: "remote " + a.Origin + " was withdrawn or re-defined in the config"})
+				Detail: "remote " + a.Origin + " is no longer configured as the machine it was approved for"})
 			return true
 		})
 		for i, t := range s.Tokens {
-			if withdrawn[t.Origin] {
+			if stale(t.Origin, t.OriginBind) {
 				s.Tokens[i].Revoking = true
 			}
 		}
 		for i, c := range s.Changes {
-			if withdrawn[c.Origin] {
+			if stale(c.Origin, c.OriginBind) {
 				s.Changes[i].Locked = true
 			}
 		}
@@ -351,9 +378,7 @@ func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) error {
 		b.log(audit.Event{Type: "gh-revoke", Result: "failed", Detail: "a withdrawn remote's GitHub access could not be recorded: " + err.Error()})
 		return fmt.Errorf("a withdrawn remote's GitHub approvals could not be removed, so the config was not applied: %w", err)
 	}
-	for _, name := range slices.Sorted(maps.Keys(withdrawn)) {
-		b.gh.WithdrawOrigin(name)
-	}
+	b.gh.Withdraw(slices.Sorted(maps.Keys(changed)), stale)
 	for _, e := range events {
 		b.log(e)
 	}

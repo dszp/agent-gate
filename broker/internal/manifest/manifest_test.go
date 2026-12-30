@@ -580,3 +580,27 @@ func TestGitCommonDir(t *testing.T) {
 		t.Errorf("no repository: %q", got)
 	}
 }
+
+// mainCheckout stops at a .git it cannot inspect (any error but not-exist)
+// instead of walking past it to a worktree above: there may be another
+// repository there that it cannot see.
+func TestMainCheckoutStopsOnLstatError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	main, wt := linkedWorktree(t)
+	sub := filepath.Join(wt, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := mainCheckout(sub); !ok || got != canonical(t, main) && got != main {
+		t.Fatalf("readable: mainCheckout = %q, %v; want %q", got, ok, main)
+	}
+	if err := os.Chmod(sub, 0o600); err != nil { // no search: Lstat(sub/.git) fails with EACCES
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(sub, 0o755) })
+	if got, ok := mainCheckout(sub); ok {
+		t.Fatalf("mainCheckout walked past an uninspectable .git to %q", got)
+	}
+}

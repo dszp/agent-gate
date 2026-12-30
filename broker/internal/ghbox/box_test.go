@@ -51,8 +51,11 @@ func TestRoundTrip(t *testing.T) {
 	if bytes.Contains(box, secret) {
 		t.Fatal("box contains the plaintext")
 	}
-	if want := 1 + 32 + 12 + len(secret) + 16; len(box) != want || box[0] != 1 {
-		t.Fatalf("box length %d version %d, want %d version 1", len(box), box[0], want)
+	if want := 1 + 32 + 12 + len(secret) + 16; len(box) != want {
+		t.Fatalf("box length %d, want %d", len(box), want)
+	}
+	if box[0] != 1 {
+		t.Fatalf("box version %d, want 1", box[0])
 	}
 	got, err := Open(priv, box)
 	if err != nil {

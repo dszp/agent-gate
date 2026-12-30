@@ -515,7 +515,8 @@ marked **Superseded** no longer holds; the note says what replaced it.
 - Removing or re-defining a remote withdraws its GitHub access in one store write before the reload has any other effect, and a failed write rejects the reload.
 - A request that passed the remote check just before a withdrawal can still be approved for a re-defined remote; that is accepted, because it takes the owner's approval and delivery to the old machine is refused.
 - **Superseded:** there was to be no startup sweep of records bound to an old remote entry, since they are never served or minted. Replaced by the next decision, after a review found that a remote removed while opgate is stopped and re-added with the same name, UID and label would keep its old access.
-- A startup sweep withdraws GitHub records whose remote is unconfigured or bound differently, and a reload withdraws stored remotes that the config no longer names. It is being built in the final fix wave.
+- **Superseded:** the startup sweep was recorded as being built in the final fix wave. It is built; the next decision states the final guarantee.
+- opgate withdraws a remote's GitHub approvals, changes and tokens when it sees the remote's entry removed or changed: at a reload, against the new config, or at its next start, before it serves. A failed withdrawal write rejects the reload before any of its other effects, or stops the start. A remote removed and restored with the same name, UID and label entirely while opgate is stopped is indistinguishable from no change and keeps its grants.
 
 ### Page
 
