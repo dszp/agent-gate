@@ -28,14 +28,14 @@ If `OPGATE_REMOTE` is set in your environment, you are on a remote machine, such
 | `opgate inject [-i template] [-o file]` | Replaces each `{{ op://... }}` in the template, read from stdin without `-i`. `-o` writes a new mode-0600 file. |
 | `opgate run [--env-file f]... -- <cmd> [args]` | Runs the command with each `NAME=op://...` line set to its secret value. Other `NAME=value` lines are set as written. |
 | `opgate check` | Prints `available` if every field ref in this project's manifest can be served now. Item-level entries (`op://vault/item`) only declare which fields the project may read, so `check` skips them. |
-| `opgate ref-id <ref>...` | Prints the ID form of each ref, one per line. Needs Daily Arm or open access. In a sensitive vault, only the field may be a name. |
+| `opgate ref-id <ref>...` | Prints the ID form of each ref, one per line. Needs Daily Arm or open access. In a sensitive vault, the vault and item must be IDs. At most 64 refs per call. |
 | `opgate ref-id --rewrite <file>` | Replaces every name ref in the file with its ID form, keeping the file mode. |
 | `opgate ref-id --keep-field ...` | Same, but keeps the field name you wrote: `op://<vaultid>/<itemid>/<field name>`. Ask the user first (see below). |
 | `opgate whoami` | Shows the service account. |
 | `opgate status [--json]` | Shows what is unlocked and until when, one line each: `Daily arm`, `Open access`, `Items`, `SSH groups` (`off` when nothing is unlocked). Then it lists the items and SSH groups that are locked and can be requested, the per-use ones, and the opgate page address (`Page:`). `--json` prints the raw status. |
 | `opgate request-unlock arm\|<item or SSH group>` | Asks the owner to turn on the daily arm, or to unlock one item or SSH group. Needs `OPGATE_REASON`. Prints the request ID and its link, and returns at once; see [Ask the owner to unlock](#ask-the-owner-to-unlock). |
 | `opgate wait [--timeout <d>] <request-id>...` | Waits until the owner has decided every listed request, then prints `<id> <state>` for each: `approved`, `denied`, `expired`, `pending` (still open when the wait ended) or `unknown`. Exits 0 only if all were approved. Grants nothing. See [Wait for the owner's decision](#wait-for-the-owners-decision). |
-| `opgate lock [arm\|open\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
+| `opgate lock [arm\|open\|cf\|<item or SSH group>\|all]` | Locks now. With no argument it locks everything, including SSH groups. Locking never needs approval. |
 | `opgate cf run\|token\|draft\|request` | Cloudflare tokens that opgate mints for this project. See [Cloudflare](#cloudflare). |
 
 Env files for `run`: one `NAME=value` per line. `export ` prefixes, surrounding whitespace and one pair of matching quotes are removed. Comments, blank lines and lines without `=` are skipped.
@@ -105,7 +105,7 @@ Connect through a group's socket: `ssh -o IdentityAgent=/run/opgate/ssh-<group>.
 
 ### Git tags
 
-If the repository signs tags through opgate (`gpg.ssh.program` is `opgate-git-sign`), `git tag -s` and `git tag -a` send each tag to the owner for approval and block until they decide, up to 5 minutes. git shows you nothing while it waits. So before you run it, tell the owner in one line which tag needs approval, with the page address from `opgate status` on a line of its own. Don't run `git tag` again while it waits, and don't loop on a refusal: if the tag was denied or the wait ran out, the tag was not created, so ask the owner before you try again. When the command ends without an approval, its request is withdrawn from the page, and `opgate wait <id>` reports it `expired`. Denying one tag denies the item's other pending tags too. Only tags are signed; opgate refuses commits.
+If the repository signs tags through opgate (`gpg.ssh.program` is `opgate-git-sign`), `git tag -s` (and `git tag -a` when `tag.gpgsign` is set) sends each tag to the owner for approval and blocks until they decide, up to 5 minutes. git shows you nothing while it waits. So before you run it, tell the owner in one line which tag needs approval, with the page address from `opgate status` on a line of its own. Don't run `git tag` again while it waits, and don't loop on a refusal: if the tag was denied or the wait ran out, the tag was not created, so ask the owner before you try again. When the command ends without an approval, its request is withdrawn from the page, and `opgate wait <id>` reports it `expired`. Denying one tag denies the item's other pending tags too. Only tags are signed; opgate refuses commits.
 
 ## Give a reason
 
@@ -119,9 +119,9 @@ OPGATE_REASON="deploy staging API: needs the database password" opgate read 'op:
 
 Write refs as `op://<vaultid>/<itemid>/<fieldid>`, with 1Password IDs (26 lowercase letters and digits). The field can also be a built-in name: `password`, `credential`, `username`, `notesPlain`, `private_key` or `public_key` (the field IDs; the labels `private key` and `public key` are names). An approval binds to the resolved account, vault, item and field, and an ID cannot be redirected by renaming an item. Projects and sensitive items refuse a vault or item name with `name_ref`.
 
-The field may be a name, such as `op://<vaultid>/<itemid>/Client ID`, as long as the vault and item (and any section) are IDs. A field name only picks a field within the one item the IDs fix, and opgate resolves it to the field ID before anything is approved, so the approval binds to that ID. Resolving a field name inside a project needs Daily Arm, or for a sensitive item the item's own unlock.
+The field may be a name, such as `op://<vaultid>/<itemid>/Client ID`, as long as the vault and item (and any section) are IDs. A field name only picks a field within the one item the IDs fix, and opgate resolves it to the field ID before anything is approved, so the approval binds to that ID. Resolving a field name inside a project needs Daily Arm, or for a sensitive item the item's own unlock (a per-use item needs none).
 
-To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name/field'`. To convert every name ref in a file (a `.env`, a compose file, a template), run `opgate ref-id --rewrite <file>`; it fails without changing the file if any ref can't be resolved or parsed. `ref-id` returns only IDs, but it needs Daily Arm or open access, and fails with `locked` otherwise. In a sensitive vault it never resolves a vault or item name and answers `name_ref`: ask the owner for the item's ID ref. There a field name in an ID ref resolves only from a project the item lists, while the item is unlocked. Each caller can convert up to 256 refs a minute; past that it answers `unavailable` until the minute ends. Refs are at most 256 bytes.
+To turn a name ref into an ID ref, run `opgate ref-id 'op://Vault Name/Item Name/field'`. To convert every name ref in a file (a `.env`, a compose file, a template), run `opgate ref-id --rewrite <file>`; it fails without changing the file if any ref can't be resolved or parsed. `ref-id` returns only IDs, but it needs Daily Arm or open access, and fails with `locked` otherwise. In a sensitive vault it never resolves a vault or item name and answers `name_ref`: ask the owner for the item's ID ref. There a field name in an ID ref resolves only from a project the item lists, while the item is unlocked (a per-use item needs no unlock). Each caller can convert up to 256 refs a minute; past that it answers `unavailable` until the minute ends. Refs are at most 256 bytes.
 
 A field created from an item JSON template keeps the ID the template chose, such as `client-id`, and `ref-id` prints that ID.
 
@@ -137,7 +137,7 @@ A project lists the refs it needs in `.agents/vault.json` at its root:
 { "secrets": ["op://<vaultid>/<itemid>/password"] }
 ```
 
-opgate finds the nearest manifest above the working directory. The file must be a regular file you own, not a symlink, and not writable by group or others. Run project commands from inside the project. A project may only `read`, `inject`, `run` and `check`, and only refs in its manifest. The project label (the root path) is at most 64 characters.
+opgate finds the nearest manifest above the working directory. The file must be a regular file you own, not a symlink, and not writable by group or others. Run project commands from inside the project. A project may only `read`, `inject`, `run` and `check`, and only refs in its manifest. The project label (the root path) is at most 256 characters.
 
 There are two kinds of approval:
 
@@ -303,7 +303,7 @@ Asking in chat is also how you remind the owner of something you will need soon,
 
 ## When to wait
 
-Use `--wait` only when the owner is in this session with you and has said they will approve. To learn the decision on a request you already queued, use `opgate wait` instead; it holds nothing open on the request. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients can wait at once. Waiting may also send the owner a notification, subject to their settings and rate limits.
+Use `--wait` only when the owner is in this session with you and has said they will approve. To learn the decision on a request you already queued, use `opgate wait` instead; it holds nothing open on the request. In an unattended run, take the refusal, tell the owner what is pending, and carry on with other work. At most 3 clients per machine can wait at once, fewer if the owner set `max_waiters` lower. Waiting may also send the owner a notification, subject to their settings and rate limits.
 
 Use `--once` for a single read of a sensitive secret that the owner has agreed to approve now. A one-time approval is delivered only on the connection that asked for it. If that command ended (timeout, interrupt), the approval is gone: agree with the owner first, then make a new `--once` request.
 
@@ -321,8 +321,8 @@ opgate prints one line on stderr, `opgate: <word>: <detail>`, and exits with the
 | `name_ref` | 68 | A project or sensitive ref named its vault, item or section. | Rewrite the ref with `opgate ref-id`, then run the command once more. For a sensitive vault, ask the owner for the ID ref. |
 | `no_manifest` | 66 | The command needs a project and none was found above the working directory. | Run it from inside the project, or ask the owner to add `.agents/vault.json`. |
 | `not_found` | 67 | The vault, item or command does not exist, or is outside what you can reach. | Check the ref. Don't guess other refs. |
-| `bad_request` | 67 | A ref over 256 bytes, a project label over 64 characters, or invalid characters in a ref. | Fix the input. |
-| `ambiguous` | 72 | More than one account matches: a vault name in several accounts, or a `whoami` or write that could use more than one. | Use the vault ID, or pass `--account <name>`. |
+| `bad_request` | 67 | A ref over 256 bytes, a project label over 256 characters, or invalid characters in a ref. | Fix the input. |
+| `ambiguous` | 72 | More than one match: a vault name in several accounts, a `whoami` or write that could use more than one account, or a field name or ID that matches more than one field. | For accounts, use the vault ID or pass `--account <name>`. For fields, use the field ID, add the section ID, or ask the owner to give the field a unique ID; the detail says which. |
 | `unsupported` | 64 | Bad arguments, an unknown verb, or something opgate does not allow, such as a write from a project or `item template`. | Fix the command. Don't work around the refusal with another tool. |
 | `unavailable` | 71 | opgate is not running, its socket is not the opgate broker, 1Password could not be reached, or the approval queue is full. | Tell the owner. Don't loop. |
 | `internal` | 70 | An opgate bug. | Tell the owner, with the full error line. |

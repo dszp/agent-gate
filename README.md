@@ -4,7 +4,12 @@ New here? Start with [docs/how-it-works.md](docs/how-it-works.md).
 
 ## What it is
 
-agent-gate is a set of shell commands that let an AI agent use SSH keys, 1Password, and other secrets without ever holding them itself. The owner unlocks a gate by typing a passphrase for a limited time; while it's unlocked, the agent can use the secret through a small set of wrapper commands, and once it expires (or the owner locks it early) the agent has nothing again. See [`docs/security-model.md`](docs/security-model.md) for what this does and doesn't protect against.
+agent-gate controls when an AI agent can use SSH keys, 1Password secrets and Cloudflare API tokens, and for how long. It has two parts:
+
+- **opgate**, in [`broker/`](broker/), is a broker that runs as its own Unix user, so the agent never holds the keys and tokens that grant access. It holds the 1Password service-account tokens, SSH keys and Cloudflare minting tokens, and answers an agent's request with one secret value, one SSH or git tag signature, or one Cloudflare token minted for the job. The owner approves grants with a passkey on a web page that opgate serves on the tailnet, and chooses how long each lasts. opgate logs every decision and every serve. See [opgate](#opgate), and [Approval page examples](docs/client-approval-examples.md) for screenshots.
+- **The passphrase gates** are the original shell commands: `unlock`, `lock`, `gate-ssh` and `1p`. The owner types a passphrase to unlock a gate for a limited time, and the agent uses it through the wrapper commands until it expires or the owner locks it. The SSH gate keeps its key inside `ssh-agent`; a 1Password or `secret` gate decrypts its token into a file the owner's user, and so the agent, can read while it is unlocked. While opgate runs, `1p` sends its requests to opgate, and `gate-ssh` can too. `secret` gates and gates you add yourself always use passphrases.
+
+See [`docs/security-model.md`](docs/security-model.md) for what each part does and doesn't protect against.
 
 ## Requirements
 
@@ -27,6 +32,14 @@ Bash ≥ 4.4, GNU coreutils (`readlink -f`, `stat`, `shred`, `timeout`), `openss
 
 ## Install
 
+### opgate
+
+As root, install opgate from a checkout you have reviewed, as [`broker/deploy/README.md`](broker/deploy/README.md) describes; it builds itself from source in a sandbox. To upgrade, pass `opgate-admin install` the commit that a signed release tag points to, after reading that release's **Before upgrading** list in [`CHANGELOG.md`](CHANGELOG.md).
+
+Also install the passphrase gates below for each user whose agents use opgate through `1p` or `gate-ssh`. Agents that call `opgate` directly don't need them.
+
+### Passphrase gates
+
 ```bash
 git clone <this-repo> agent-gate && cd agent-gate
 ./install.sh
@@ -41,7 +54,9 @@ git clone <this-repo> agent-gate && cd agent-gate
 
 ## Daily use
 
-The owner runs these. They all prompt for a passphrase except where noted.
+With opgate, the owner unlocks on the opgate page: the daily arm, open access, sensitive items and SSH groups (see [Unlocks](#unlocks)). `opgate status` shows what is unlocked and prints the page address. `opgate lock` locks everything at once, without a passkey.
+
+For the passphrase gates, the owner runs these commands. `unlock ssh` and `unlock 1p` prompt for a passphrase; a `secret` gate prompts only when it can't read its value from 1Password.
 
 | Command | Does |
 |---|---|
@@ -60,11 +75,11 @@ The agent never runs `unlock`. It calls the gated wrappers, which work only whil
 - `gate-ssh user@host 'cmd'`: SSH through the gated key. This is what serves the built-in `ssh` gate — there's no other command for it. It runs `ssh -F /dev/null`, so `~/.ssh/config` is ignored: host aliases, `ProxyJump` and per-host options don't apply. Use the full hostname.
 - `1p read op://vault/item/field`: read a 1Password secret (also `inject`, `whoami`, and `item`/`document` get/list/create/edit/delete). `run`, `signin`, and the account-admin verbs stay blocked regardless of unlock state.
 
-If opgate runs on the host, `1p` passes these verbs to it instead, unless the owner set `GATE_1P_OPGATE=off` (see [opgate](#opgate)).
+If opgate runs on the host, `1p` passes these verbs to it instead, unless the owner set `GATE_1P_OPGATE=off` (see [opgate](#opgate)). Agents also call `opgate` directly, for example `opgate run` to start a command with secrets in its environment, `opgate cf run` for Cloudflare tools, and `opgate request-unlock` to ask the owner for a locked item.
 
 With opgate, give every agent the opgate skill, [`broker/skill/opgate.md`](broker/skill/opgate.md). It lists the commands, tells the agent to give a reason with each request and to use ID-only refs and project manifests, and says what each refusal (`not_approved`, `locked`, `no_reason` and the rest) means and whether to wait, retry or ask you. Without it, an agent has no way to act on those refusals. For Claude Code, link it as `~/.claude/skills/opgate/SKILL.md`; for other agents, add its contents to their instructions.
 
-If a gate isn't unlocked, the wrapper refuses and names who to ask:
+If a passphrase gate isn't unlocked, the wrapper refuses and names who to ask:
 
 ```
 LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
@@ -72,7 +87,7 @@ LOCKED — no key loaded. Ask the owner to run: unlock ssh [timeout]
 
 ## opgate
 
-opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user, `opgate`. It holds the 1Password service-account tokens and SSH keys, so no file the agent's user can read contains the ones it manages. Agents ask it over a Unix socket for one secret value, one SSH signature or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet name, and opgate logs every decision. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
+opgate, in [`broker/`](broker/), is a secrets broker that runs as its own Unix user, `opgate`. It holds the 1Password service-account tokens, SSH keys and Cloudflare minting tokens, so no file the agent's user can read contains the ones it manages. Agents ask it over a Unix socket for one secret value, one SSH or git tag signature, one minted Cloudflare token or one allowed 1Password operation. The owner approves with a passkey on a web page that opgate serves from its own tailnet name, and opgate logs every decision and serve. Root installs it; see [`broker/deploy/README.md`](broker/deploy/README.md).
 
 opgate was inspired by [sesam](https://github.com/inlet/sesam), which gives coding agents only the 1Password entries approved for their project, asks for a reason with every request and logs each one. opgate uses none of sesam's code.
 
@@ -150,7 +165,7 @@ A project lists the refs it needs in `.agents/vault.json` at its root:
 { "secrets": ["op://<vault-id>/<item-id>/<field-id>"] }
 ```
 
-Refs in a manifest name the vault and item by 1Password ID, so a committed manifest names no account, vault or item. The field may be a name; opgate resolves it to the field ID before approval. `opgate ref-id` converts name refs to their ID form, and `opgate ref-id --rewrite <file>` converts every name ref in a file in place (`--keep-field` keeps field names). It returns only IDs, but a successful lookup confirms that the named vault, item and field exist, so it needs Daily Arm or open access. In a sensitive vault it resolves no vault or item name: the ref must give both as IDs, and only a field name is looked up, in a project the item lists while the item is unlocked. Each caller may convert up to 256 refs a minute.
+Refs in a manifest name the vault and item by 1Password ID, so a committed manifest names no account, vault or item. The field may be a name; opgate resolves it to the field ID before approval. A section appears in a ref only by its generated 26-character ID; a field in a section without one, such as the 1Password app's default section, is named by its field ID alone. `opgate ref-id` converts name refs to their ID form, and `opgate ref-id --rewrite <file>` converts every name ref in a file in place (`--keep-field` keeps field names). It returns only IDs, but a successful lookup confirms that the named vault, item and field exist, so it needs Daily Arm or open access. In a sensitive vault it resolves no vault or item name: the ref must give both as IDs, and only a field name is looked up, in a project the item lists, while the item is unlocked or if it is a per-use item. Each caller may convert up to 256 refs a minute.
 
 The first time a project asks for a ref, opgate refuses, queues the ref for approval and lists it on the page with the agent's reason. The owner approves each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, with no further prompt.
 
@@ -160,11 +175,11 @@ A project's identity is the path the client sends. Every agent runs as the same 
 
 #### Cloudflare tokens
 
-opgate can replace `wrangler login` with Cloudflare tokens that it mints for one job at a time. It holds a minting token (a minter) in its sealed store and never serves it. A project declares the Cloudflare access it needs under a `cloudflare` key in `.agents/vault.json`; the owner approves the scope once, by name, on the page; and `opgate cf run -- wrangler deploy` then mints a token for that scope while the daily arm is on. For wider work, `opgate cf request` asks for a token of its own, with a lifetime in hours and a Lock button. `opgate cf draft` proposes a scope from `wrangler.toml`. Stored mode, for jobs that need a longer-lived token, writes it to a project vault. A built-in deny list refuses permission groups such as API tokens, billing and account roles. Cloudflare stays off until you configure a minter under `[cloudflare]` in `items.toml`; see [`broker/examples/items.toml`](broker/examples/items.toml), [How opgate works](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).
+opgate can replace `wrangler login` with Cloudflare tokens that it mints for one job at a time. It holds a minting token (a minter) in its sealed store and never serves it. A project declares the Cloudflare access it needs under a `cloudflare` key in `.agents/vault.json`; the owner approves the scope once, by name, on the page; and `opgate cf run -- wrangler deploy` then mints a token for that scope while the daily arm is on. For wider work, `opgate cf request` asks for a token of its own, with a lifetime in hours and a Lock button. `opgate cf draft` proposes a scope from `wrangler.jsonc`, `wrangler.json` or `wrangler.toml`. Stored mode, for jobs that need a longer-lived token, writes it to a project vault. A built-in deny list refuses permission groups such as API tokens, billing and account roles. Cloudflare stays off until you configure a minter under `[cloudflare]` in `items.toml`; see [`broker/examples/items.toml`](broker/examples/items.toml), [How opgate works](docs/how-it-works.md#cloudflare-tokens), [`broker/deploy/README.md`](broker/deploy/README.md#11-add-cloudflare-minters-optional) and [Cloudflare minters](docs/security-model.md#cloudflare-minters).
 
 #### The approval page
 
-The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.
+[Approval page examples](docs/client-approval-examples.md) has screenshots. The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.
 
 - Every pending request on the open tab is pre-ticked, including requests to unlock an item or turn on the daily arm, which carry their default duration. Untick what you don't want, one by one or with **Untick all**. The manual unlock controls (arm, open access, items) start off. An admin request is approved on its own: while one is pending, only the newest admin request is ticked.
 - A sticky bar at the bottom shows a summary, built by opgate, of exactly what the passkey will sign. **Approve** (or Return when no field has focus) approves everything ticked with one passkey assertion.
@@ -176,13 +191,11 @@ The page shows what is unlocked, the pending requests, the unlocks, the approved
 
 #### Remote machines
 
-A Mac, or another machine you develop on, can use this opgate over SSH. On the opgate host, give each machine a system user named `opgate-r-<name>` with one key restricted to `opgate relay`, and add a `[remote.<name>]` entry (`uid`, `label`) to `opgate.toml`. On the Mac, build the client with `GOOS=darwin GOARCH=arm64 go build ./cmd/opgate` and set `OPGATE_REMOTE=<ssh host alias>`. The commands are the same. Approvals stay on this page, which gets a tab per machine; a machine's projects are `remote:<name>:<path>`, kept apart from local ones; and open access is per machine. `vault-pass` is refused for remote callers, and SSH groups can't be reached from a remote machine (its key can't forward the agent socket). A remote `request-unlock <group>` still works and unlocks the group on this host. See [`broker/deploy/README.md`](broker/deploy/README.md#10-add-a-remote-machine-optional) for the steps and [Remote clients](docs/security-model.md#remote-clients) for the trust model.
+A Mac, or another machine you develop on, can use this opgate over SSH. On the opgate host, give each machine a system user named `opgate-r-<name>` with one key restricted to `opgate relay`, and add a `[remote.<name>]` entry (`uid`, `label`) to `opgate.toml`. On the Mac, build the client with `GOOS=darwin GOARCH=arm64 go build ./cmd/opgate` and set `OPGATE_REMOTE=<ssh host alias>`. The commands are the same. Approvals stay on this page, which gets a tab per machine; a machine's projects are `remote:<name>:<path>`, kept apart from local ones; and open access is per machine. `vault-pass` is refused for remote callers, and SSH groups can't be reached from a remote machine (its key can't forward the agent socket). A remote `request-unlock <group>` still works and unlocks the group on this host. On the Mac, `opgate serve`, `opgate admin` and `opgate relay` print that they run only on Linux. See [`broker/deploy/README.md`](broker/deploy/README.md#10-add-a-remote-machine-optional) for the steps and [Remote clients](docs/security-model.md#remote-clients) for the trust model.
 
 #### Logs
 
 opgate appends every event to `/var/log/opgate/audit.jsonl`, which your user can read but not change; refusals past a per-caller rate limit are counted in one summary line instead. Approvals, unlocks, revokes, locks and admin actions are also copied to `decisions.jsonl` in the same directory, and every secret, signature and token served to `serves.jsonl`. Each file rotates on its own, so an agent using a grant cannot push your decisions out.
-
-On the Mac, `opgate serve`, `opgate admin` and `opgate relay` print that they run only on Linux.
 
 ### How `1p` and `gate-ssh` reach opgate
 
@@ -193,8 +206,6 @@ Your user must be in the `opgate-clients` group to reach the socket. If `/run/op
 `gate-ssh` can use an opgate SSH group instead of the old `ssh` gate. Set `GATE_SSH_OPGATE_GROUP=<group>` in `~/.config/agent-gate/config`. While opgate is usable and `/run/opgate/ssh-<group>.sock` is a socket that the `opgate` user owns, `gate-ssh` uses that socket as its agent and runs `ssh` with the same options. It selects the key with `-i <GATE_SSH_KEY>.pub`, or `-i <GATE_SSH_KEY>` if no readable `.pub` file exists, so the group must hold the same key. If neither file is readable, `gate-ssh` exits 2 without running `ssh`. The group route needs the fixed `/run/opgate/opgate.sock`; an `OPGATE_SOCKET` override does not count. There is no `LOCKED` check: when the group is locked, opgate refuses to sign, `ssh` exits 255, and `gate-ssh` adds a line telling you to unlock the group on the opgate page. If the group's socket is not usable, `gate-ssh` says so in one line and uses the old gate. A group name that is not 1 to 64 letters, digits, `_`, `.` or `-`, starting with a letter or digit, is ignored with a warning. While the route is active, `unlock status` shows the `ssh` row as `OPGATE <group>` with the group's state.
 
 Messages that send you to the opgate page end with ` Page: <url>` when `/etc/opgate/opgate.toml` has an `origin = "https://..."` line. The first such line whose value is `https://` with a host and an optional port is used; other values are skipped. A config file that contains a NUL byte gives no URL.
-
-Give agents [`broker/skill/opgate.md`](broker/skill/opgate.md). It tells them when to give a reason, how to write ID-only refs, when to wait for approval, and what each failure word means.
 
 ## Adding your own gate
 
@@ -226,7 +237,7 @@ Read [`docs/security-model.md`](docs/security-model.md) before pointing this at 
 bash tests/run.sh
 ```
 
-Dependency-free: every external binary the gates touch (`ssh-agent`, `ssh-add`, `op`, `systemctl`, `systemd-run`) is stubbed on a temporary `PATH`.
+The shell tests are dependency-free: every external binary the gates touch (`ssh-agent`, `ssh-add`, `op`, `systemctl`, `systemd-run`) is stubbed on a temporary `PATH`. When `go` is on the `PATH`, the script also runs opgate's Go tests, builds the client for macOS on arm64 and amd64, and vets the client packages for macOS.
 
 ## Changelog
 

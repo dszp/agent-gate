@@ -6,6 +6,7 @@ Throwaway test page for the opgate broker design. It checks, per platform:
 - whether a server-side signature over a request-bound challenge verifies
 - whether the WebAuthn PRF extension is supported (`prf_enabled` at registration, `prf: present|absent` on approve)
 - whether PRF returns identical bytes for the same salt across approvals (`prf_stable: first|true|false`, tracked per credential and platform)
+- whether one credential returns the same PRF bytes on different platforms (`prf_cross_platform: n/a|match|differ`)
 
 The PRF output is never logged or returned. The server keeps only a SHA-256 of the last output per credential and platform, in memory.
 
