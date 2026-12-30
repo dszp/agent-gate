@@ -1,6 +1,6 @@
 # opgate: minted GitHub App installation tokens
 
-Status: proposed, not built. Date: 2026-12-29. Follows the pattern of
+Status: built, not yet released; see [Decisions made during the build](#decisions-made-during-the-build). Date: 2026-12-29. Follows the pattern of
 `2026-12-08-opgate-cloudflare-tokens-design.md`; terms defined there (daily
 arm, per-change token, minter, sealed store, deny list) mean the same here.
 
@@ -330,9 +330,10 @@ GitHub only, clears any helper set before it, and turns on
 On `get`, the helper takes `owner/repo` from `path` and finds the project
 from the working directory, as every project command does. In a linked
 worktree whose tree has no manifest above it (the manifest is often
-gitignored), it uses the main checkout's manifest, found through
-`git rev-parse --git-common-dir` (the owner's decision, 2026-12-29). The
-other project commands resolve worktrees the same way.
+gitignored), it uses the main checkout's manifest (the owner's decision,
+2026-12-29). opgate finds the main checkout by reading git's files (`.git`,
+`commondir`, `gitdir`); it never runs git. The other project commands resolve
+worktrees the same way.
 
 - **Inside a project whose approved scope covers that repository:** it
   returns `username=x-access-token` and the token.
@@ -478,3 +479,39 @@ key.
 - How `gh draft` handles remotes with non-`github.com` hosts or SSH URLs
   (propose the HTTPS form).
 - Page layout within the sections listed above.
+
+## Decisions made during the build
+
+Where these differ from the text above, these apply.
+
+### Configuration and storage
+
+- GitHub settings load from `[github]` in `items.toml`, beside Cloudflare's, with minters as `[github.minter.<name>]` tables, so both minter kinds are configured in one place.
+- The per-change window keys are `change_default` and `change_max`, the same keys Cloudflare uses; "default" and "max" above are shorthand for them.
+- The revocation key pair is stored in the seal (`gh-revoke-pub` readable while locked, `gh-revoke-key` readable only unsealed), both created at the first enrolment, so the owner has no extra file to manage.
+- Each token record keeps a non-secret scope summary, so that audit events written after a restart can still name the scope.
+- The audit log records the complete repositories and permissions, and the one-line summary is for display only, because the audit requirement needs the full scope.
+
+### Projects and worktrees
+
+- A linked worktree is resolved by reading git's files and never by running git, both for the manifest and for `gh draft`, so drafting works in worktrees too.
+- A relative `gitdir` resolves against the directory of the `.git` file, as git does, and an unresolvable one counts as no worktree.
+- A worktree counts only when its git directory names that `.git` file back, so a hand-written `.git` file can't borrow another project's approval.
+- A `.git` that is a symlink is refused, because it would claim another checkout's repository.
+
+### Tokens and revocation
+
+- A replaced token usually expires before its 15-minute grace ends; that is accepted, because an expired token needs no revoke.
+- When a replacement mint fails, the caller gets the error rather than the old token's last minutes, which keeps serving simple.
+
+### Remote machines
+
+- A GitHub approval, change or token is bound to a digest of the remote's config entry (name, UID and label), so a re-defined remote inherits nothing, even across a restart.
+- Removing or re-defining a remote withdraws its GitHub access in one store write before the reload has any other effect, and a failed write rejects the reload.
+- opgate runs no startup sweep for records bound to an old remote entry: they are never served or minted, daily tokens are revoked by the periodic pass, and change tokens stay unserved until their window ends.
+- A request that passed the remote check just before a withdrawal can still be approved for a re-defined remote; that is accepted, because it takes the owner's approval and delivery to the old machine is refused.
+- A later review found that a remote removed while opgate is stopped and re-added with the same name, UID and label would keep its old GitHub access, so a startup sweep and a reload that withdraws remotes absent from the config were decided on. They are queued for the final review fixes.
+
+### Page
+
+- The page keeps the GitHub section while tokens or approvals remain with no minter configured, so the owner can still lock or revoke them.
