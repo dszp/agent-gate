@@ -13,9 +13,10 @@ import (
 )
 
 var (
-	errArmOff   = &Error{"locked", "daily arm is off"}
-	errStopped  = &Error{"unavailable", "opgate is stopping"}
-	errGHLocked = &Error{"locked", "GitHub tokens were locked; they mint again after the next daily arm"}
+	errArmOff    = &Error{"locked", "daily arm is off"}
+	errStopped   = &Error{"unavailable", "opgate is stopping"}
+	errGHLocked  = &Error{"locked", "GitHub tokens were locked; they mint again after the next daily arm"}
+	errWithdrawn = &Error{"locked", "the remote machine was withdrawn from the config while the token was minted"}
 )
 
 // Daily serves the project's daily token for an approved scope. While the
@@ -31,16 +32,18 @@ func (m *Manager) Daily(ctx context.Context, a store.GHScopeApproval) (Served, e
 	if m.d.Arm().Until.IsZero() {
 		return Served{}, errArmOff
 	}
+	withdrawal := m.withdrawal(a.Origin)
 	release, err := m.takeTurn(ctx, a.Project)
 	if err != nil {
 		return Served{}, err
 	}
 	defer release()
-	return m.dailyHeld(ctx, a)
+	return m.dailyHeld(ctx, a, withdrawal)
 }
 
 // dailyHeld serves or mints a's token; the caller holds the project's turn.
-func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval) (Served, error) {
+// withdrawal is a's origin's withdrawal count when the request arrived.
+func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval, withdrawal uint64) (Served, error) {
 	// Another caller may have minted, or the arm ended, while this one
 	// waited.
 	arm, now := m.d.Arm(), m.d.Now()
@@ -72,7 +75,8 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval) (Serve
 	req := mintReq{
 		rec: store.GHToken{Minter: a.Minter, Project: a.Project, Origin: a.Origin, Mode: ModeDaily,
 			WindowEnd: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, Digest: a.Digest},
-		scope: scope,
+		scope:      scope,
+		withdrawal: withdrawal,
 		admit: func(s *store.GHState) *Error {
 			now := m.d.Arm()
 			if now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() ||
@@ -180,6 +184,9 @@ type mintReq struct {
 	// before the revoke leaves it for SealOpened; otherwise admit may update
 	// the state the record joins.
 	admit func(s *store.GHState) *Error
+	// withdrawal is the origin's withdrawal count when the request arrived
+	// (WithdrawOrigin); a different count at the record write refuses it.
+	withdrawal uint64
 }
 
 // mint creates a token, records it with its revocation box and serves it.
@@ -263,6 +270,8 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 		refused = nil
 		if m.isStopped() {
 			refused = errStopped
+		} else if m.withdrawal(r.rec.Origin) != r.withdrawal {
+			refused = errWithdrawn
 		} else {
 			refused = r.admit(s)
 		}

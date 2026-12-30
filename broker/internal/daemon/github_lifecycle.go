@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"slices"
@@ -281,43 +282,56 @@ func ghStatusLine(st store.GHMinterStatus) string {
 	return "status: verified (" + st.AccountType + " " + st.Account + ", " + st.Selection + " repositories)\n"
 }
 
-// withdrawRemoteGH ends the GitHub tokens and changes of each remote the
-// config withdrew or re-defined, so a remote later defined under the same
-// name inherits none of them. Serving stops at once: the records are
-// marked here (Revoking, Locked), with no network call; the revokes run in
-// a goroutine, since the caller holds b.mu. Needs b.mu.
-func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) {
+// withdrawRemoteGH ends everything GitHub granted each remote the config
+// withdrew or re-defined: its scope approvals, tokens and changes, so a
+// machine later defined under the same name inherits none of them. The
+// caller holds b.mu and calls it before it publishes the new remote set.
+//
+// Serving and minting stop first, in memory (WithdrawOrigin: no I/O, cannot
+// fail), which also refuses a mint already in flight. One store write then
+// removes the approvals, marks the tokens Revoking and locks the changes.
+// If that write fails the error fails the reload, so the remote is never
+// replaced while its approvals stand; what WithdrawOrigin ended stays ended
+// (fail closed), and the passes record the locks and revoke the tokens.
+func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) error {
 	if len(withdrawn) == 0 {
-		return
+		return nil
 	}
-	var origins []string
+	for _, name := range slices.Sorted(maps.Keys(withdrawn)) {
+		b.gh.WithdrawOrigin(name)
+	}
+	defer b.kickGH() // the revokes run in the worker's pass, outside b.mu
+	var events []audit.Event
 	err := ghUpdate(b.store, func(s *store.GHState) error {
-		seen := map[string]bool{}
+		events = nil
+		s.Scopes = slices.DeleteFunc(s.Scopes, func(a store.GHScopeApproval) bool {
+			if !withdrawn[a.Origin] {
+				return false
+			}
+			g := &audit.GH{Minter: a.Minter, Mode: ghmint.ModeDaily}
+			ghmint.ScopeAudit(g, a.Scope)
+			events = append(events, audit.Event{Type: "gh-scope-revoke", Result: "ok", Project: a.Project, GH: g,
+				Detail: "remote " + a.Origin + " was withdrawn or re-defined in the config"})
+			return true
+		})
 		for i, t := range s.Tokens {
 			if withdrawn[t.Origin] {
-				s.Tokens[i].Revoking, seen[t.Origin] = true, true
+				s.Tokens[i].Revoking = true
 			}
 		}
 		for i, c := range s.Changes {
 			if withdrawn[c.Origin] {
-				s.Changes[i].Locked, seen[c.Origin] = true, true
+				s.Changes[i].Locked = true
 			}
 		}
-		origins = slices.Sorted(maps.Keys(seen))
 		return nil
 	})
 	if err != nil {
-		b.log(audit.Event{Type: "gh-revoke", Result: "failed", Detail: "a withdrawn remote's GitHub tokens could not be marked: " + err.Error()})
+		b.log(audit.Event{Type: "gh-revoke", Result: "failed", Detail: "a withdrawn remote's GitHub access could not be recorded: " + err.Error()})
+		return fmt.Errorf("a withdrawn remote's GitHub approvals could not be removed, so the config was not applied: %w", err)
 	}
-	for _, name := range slices.Sorted(maps.Keys(withdrawn)) {
-		if err != nil || slices.Contains(origins, name) {
-			b.bg.Go(func() {
-				ctx, cancel := context.WithTimeout(b.ctx, ghLockTimeout)
-				defer cancel()
-				if lerr := b.gh.LockOrigin(ctx, name); lerr != nil {
-					log.Printf("opgate: GitHub tokens of withdrawn remote %s: %s", name, ghErrText(lerr))
-				}
-			})
-		}
+	for _, e := range events {
+		b.log(e)
 	}
+	return nil
 }

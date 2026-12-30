@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -120,6 +121,12 @@ func TestRelayManifestFileProperties(t *testing.T) {
 			return
 		}
 		defer mf.Close()
+		// Read the request line before replying, as the daemon does: a
+		// reply sent first races the relay's write of it (broken pipe).
+		if _, err := bufio.NewReader(c).ReadString('\n'); err != nil {
+			got <- err
+			return
+		}
 		// Already on the wire, so the directory must be gone: nothing may
 		// sit on disk during an approval wait.
 		if left, _ := filepath.Glob(filepath.Join(tmp, "opgate-relay-*")); len(left) != 0 {

@@ -95,8 +95,9 @@ func TestGHRefusalAuditMetadata(t *testing.T) {
 	f, _ := ghScopeFixture(t, ghProjectScope)
 	wantWord(t, ghToken(f), "not_approved")
 	ref := ghEventsAll(t, f, "gh-refused")
+	// A requested scope is refused with its summary only (github_fix2_test.go).
 	if len(ref) != 1 || ref[0].GH == nil || ref[0].GH.Minter != "personal" || ref[0].GH.Mode != "daily" ||
-		!slices.Equal(ref[0].GH.Repositories, []string{ghRepo}) || ref[0].GH.Permissions["contents"] != "write" {
+		ref[0].GH.Scope == "" || ref[0].GH.Repositories != nil {
 		t.Fatalf("scope refusal audit: %+v", ref)
 	}
 	id := ghRequestApproved(t, f)
@@ -122,7 +123,7 @@ func TestGHRefusalAuditMetadata(t *testing.T) {
 		t.Fatalf("change refusal audit: %+v", ref)
 	}
 	if requestRef == nil || requestRef.GH == nil || requestRef.GH.Minter != "personal" || requestRef.GH.Mode != "change" ||
-		!slices.Equal(requestRef.GH.Repositories, []string{ghRepo}) {
+		!strings.Contains(requestRef.GH.Scope, "example-repo") || requestRef.GH.Repositories != nil {
 		t.Fatalf("request refusal audit: %+v", requestRef)
 	}
 	if otherRef == nil || otherRef.GH != nil {

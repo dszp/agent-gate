@@ -728,6 +728,11 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 			b.grants.Lock(grants.OpenTier(r.Name))
 		}
 	}
+	// GitHub access of a withdrawn remote ends before the new remote set is
+	// published; a failure to record that fails the reload.
+	if err := b.withdrawRemoteGH(withdrawn); err != nil {
+		return err
+	}
 	if b.cfg.PushoverUser != cfg.PushoverUser || b.cfg.NotifyMax != cfg.NotifyMax || b.cfg.NotifyWindow != cfg.NotifyWindow {
 		b.pusher = b.newPusher(cfg)
 	}
@@ -737,7 +742,6 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	b.ghCfg.Store(items.GitHub)
 	b.userNames = nil
 	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
-	b.withdrawRemoteGH(withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are
 	// checked against the new allowed_nodes.
 	b.events.Reset()

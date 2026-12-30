@@ -130,6 +130,17 @@ func (b *broker) checkGHRequest(p *manifest.Project) (ghRequestEntry, rpc.Resp) 
 	return ghRequestEntry{scope: s, canonical: s.Canonical(), digest: s.Digest()}, rpc.Resp{}
 }
 
+// ghRequestedAudit is the GitHub part of a refusal of a requested scope:
+// the minter, which the caller has already been checked to name as a
+// configured one, the mode, and the scope's display summary (at most
+// ghscope.SummaryMax bytes), never the full scope. The scope is the
+// caller's own text, up to 16 KiB; a refused request grants nothing, and a
+// caller sending many must not fill the audit log with it. The full scope
+// is audited once approved, on every event about what it grants.
+func ghRequestedAudit(s ghscope.Scope, mode string) *audit.GH {
+	return &audit.GH{Minter: s.Minter, Mode: mode, Scope: ghscope.Summary(ghscope.Lines(s))}
+}
+
 // ghMinter returns a configured minter. It reads the published config, so
 // it needs no lock.
 func (b *broker) ghMinter(name string) (config.GHMinter, bool) {
@@ -256,8 +267,7 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 			b.mu.Unlock()
 			return res
 		}
-		ev.GH = &audit.GH{Minter: r.scope.Minter, Mode: ghmint.ModeDaily}
-		ghmint.ScopeAudit(ev.GH, r.canonical)
+		ev.GH = ghRequestedAudit(r.scope, ghmint.ModeDaily)
 		approved, found := b.ghApproval(p.Root)
 		// An approval granted against another installation than the minter
 		// points at now is not this scope's approval: it is asked again.

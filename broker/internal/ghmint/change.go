@@ -60,16 +60,19 @@ func (m *Manager) Change(ctx context.Context, changeID, project string) (Served,
 	if e := m.changeEnded(c, m.d.Arm(), m.d.Now()); e != nil {
 		return Served{}, e
 	}
+	withdrawal := m.withdrawal(c.Origin)
 	release, err := m.takeTurn(ctx, ChangeReason(changeID))
 	if err != nil {
 		return Served{}, err
 	}
 	defer release()
-	return m.changeHeld(ctx, changeID)
+	return m.changeHeld(ctx, changeID, withdrawal)
 }
 
 // changeHeld serves or mints change id's token; the caller holds its turn.
-func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
+// withdrawal is the change's origin's withdrawal count when the request
+// arrived.
+func (m *Manager) changeHeld(ctx context.Context, id string, withdrawal uint64) (Served, error) {
 	c, ok := m.findChange(id)
 	if !ok {
 		return Served{}, &Error{"not_found", "no GitHub change " + id}
@@ -96,7 +99,8 @@ func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
 	req := mintReq{
 		rec: store.GHToken{Minter: c.Minter, Project: c.Project, Origin: c.Origin, Change: c.ID, Mode: ModeChange,
 			WindowEnd: c.Until, AllEpoch: arm.AllEpoch, Digest: c.Digest},
-		scope: scope,
+		scope:      scope,
+		withdrawal: withdrawal,
 		admit: func(s *store.GHState) *Error {
 			i := slices.IndexFunc(s.Changes, func(x store.GHChange) bool { return x.ID == c.ID })
 			if i < 0 {

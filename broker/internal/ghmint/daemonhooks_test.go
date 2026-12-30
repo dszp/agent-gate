@@ -113,8 +113,9 @@ func TestRepointedMinterRefusesApprovalAndChange(t *testing.T) {
 	}
 }
 
-// LockOrigin ends one remote's tokens and changes and no one else's.
-func TestLockOrigin(t *testing.T) {
+// WithdrawOrigin ends one remote's tokens and changes and no one else's,
+// before any store write or revoke, and a pass revokes its tokens.
+func TestWithdrawOrigin(t *testing.T) {
 	r := newRig(t)
 	c1 := r.addChange("c1", time.Hour)
 	c2 := r.addChange("c2", time.Hour)
@@ -130,14 +131,50 @@ func TestLockOrigin(t *testing.T) {
 	}
 	s1 := must[ghmint.Served](t)(r.m.Change(t.Context(), c1.ID, project))
 	s2 := must[ghmint.Served](t)(r.m.Change(t.Context(), c2.ID, project))
-	if err := r.m.LockOrigin(t.Context(), "mac-dev"); err != nil {
-		t.Fatal(err)
-	}
-	if r.isLive(s1.Token) || !r.isLive(s2.Token) {
-		t.Fatal("LockOrigin revoked the wrong tokens")
+	r.m.WithdrawOrigin("mac-dev")
+	if ghmint.Servable(r.m, s1.RecordID) || !ghmint.Servable(r.m, s2.RecordID) {
+		t.Fatal("WithdrawOrigin stopped serving the wrong tokens")
 	}
 	_, err := r.m.Change(t.Context(), c1.ID, project)
 	wantWord(t, err, "locked")
+	r.m.Reconcile(t.Context())
+	if r.isLive(s1.Token) || !r.isLive(s2.Token) {
+		t.Fatal("the pass after WithdrawOrigin revoked the wrong tokens")
+	}
+	if !r.change(c1.ID).Locked {
+		t.Fatal("the pass did not record the withdrawn change as locked")
+	}
+}
+
+// A daily mint in flight when its remote is withdrawn is refused in its
+// record write and revoked: it never becomes servable, and nothing stays
+// live at GitHub.
+func TestWithdrawOriginDuringDailyMint(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	if err := r.st.UpdateGH(func(g *ghStateAlias) error { g.Scopes[0].Origin = "mac-dev"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	a.Origin = "mac-dev"
+	arrived, release := r.fake.BlockCreate()
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.m.Daily(t.Context(), a)
+		done <- err
+	}()
+	<-arrived
+	r.m.WithdrawOrigin("mac-dev")
+	release()
+	wantWord(t, <-done, "locked")
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatalf("a token minted across the withdrawal is live: %d", len(live))
+	}
+	if len(r.tokens()) != 0 {
+		t.Fatal("record kept for the revoked token")
+	}
+	// A remote defined later under the same name is not held back.
+	must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
 }
 
 // The token record keeps the complete scope, so a recovery revoke audits

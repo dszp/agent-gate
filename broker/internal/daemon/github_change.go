@@ -54,12 +54,11 @@ func (b *broker) ghRequestOp(caller audit.Caller, entry config.Remote, req rpc.R
 	case s.Minter != "" && s.Minter != minter:
 		return failure(rpc.WordBadRequest, "scope minter differs from --minter")
 	}
-	s.Minter = minter
-	ev.GH = &audit.GH{Minter: minter, Mode: ghmint.ModeChange}
-	ghmint.ScopeAudit(ev.GH, s.Canonical())
 	if _, ok := cfg.Minters[minter]; !ok {
 		return failure("not_found", fmt.Sprintf("no GitHub minter %q", minter))
 	}
+	s.Minter = minter
+	ev.GH = ghRequestedAudit(s, ghmint.ModeChange)
 	window, res := ghChangeHours(hoursArg, cfg)
 	if res.Word != "" {
 		return res

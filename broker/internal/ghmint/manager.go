@@ -132,9 +132,14 @@ type Manager struct {
 	// lockedChanges are changes a lock ended whose Locked flag is not yet
 	// written. They count as locked everywhere; a pass writes them.
 	lockedChanges map[string]bool
-	stopped       bool // Shutdown ran: nothing more is minted or served
-	seq           atomic.Uint64
-	inflight      atomic.Int64 // mints between their gate and their outcome
+	// withdrawals counts, by origin (a remote machine's name), how often the
+	// config withdrew or re-defined it. A mint for an origin records the
+	// count it started under and is refused if it changed before its record
+	// is written.
+	withdrawals map[string]uint64
+	stopped     bool // Shutdown ran: nothing more is minted or served
+	seq         atomic.Uint64
+	inflight    atomic.Int64 // mints between their gate and their outcome
 
 	// retry holds, by record ID, when a failed revoke may next be tried by
 	// a pass. Guarded by pass.
@@ -154,7 +159,7 @@ func New(d Deps) *Manager {
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
 		values: map[string]string{}, turns: map[string]chan struct{}{}, locked: map[string]uint64{},
-		revoking: map[string]pending{}, lockedChanges: map[string]bool{},
+		revoking: map[string]pending{}, lockedChanges: map[string]bool{}, withdrawals: map[string]uint64{},
 		retry: map[string]time.Time{}}
 }
 

@@ -192,15 +192,47 @@ func (m *Manager) LockChange(ctx context.Context, id string) error {
 	return err
 }
 
-// LockOrigin revokes every token minted for origin (a remote machine's
-// name) and ends its changes, as for a remote the config withdrew. Daily
-// mints for its projects are not stopped: a withdrawn remote's caller is
-// refused before it reaches the manager.
-func (m *Manager) LockOrigin(ctx context.Context, origin string) error {
-	_, err := m.lock(ctx, false, "",
-		func(t store.GHToken) bool { return t.Origin == origin },
-		func(c store.GHChange) bool { return c.Origin == origin && !c.Locked })
-	return err
+// WithdrawOrigin ends, at once and in memory only, what origin (a remote
+// machine's name) holds: its tokens stop being served and move to the
+// revoke queue, its changes count as locked, and a mint for it still in
+// flight is refused in its record write (withdrawals). It does no network
+// or store I/O and cannot fail, so the daemon calls it before it publishes
+// a config that withdraws or re-defines the remote; the daemon then records
+// the same in the store, and a pass revokes the tokens. A remote defined
+// later under the same name starts from nothing: what it is granted after
+// this call is untouched.
+func (m *Manager) WithdrawOrigin(origin string) {
+	if origin == "" {
+		return
+	}
+	// The count moves first: a mint that writes its record after this is
+	// refused, and one that wrote it before is in the snapshot below (the
+	// store serializes the two).
+	m.mu.Lock()
+	m.withdrawals[origin]++
+	m.mu.Unlock()
+	st := m.d.Store.GH()
+	var doomed []store.GHToken
+	for _, t := range st.Tokens {
+		if t.Origin == origin {
+			doomed = append(doomed, t)
+		}
+	}
+	m.mu.Lock()
+	for _, c := range st.Changes {
+		if c.Origin == origin && !c.Locked {
+			m.lockedChanges[c.ID] = true
+		}
+	}
+	m.mu.Unlock()
+	m.doomMem(doomed)
+}
+
+// withdrawal returns origin's withdrawal count, for a mint to start under.
+func (m *Manager) withdrawal(origin string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.withdrawals[origin]
 }
 
 // LockAll revokes every daily and change token, ends every change and
