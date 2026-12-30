@@ -482,11 +482,13 @@ key.
 
 ## Decisions made during the build
 
-Where these differ from the text above, these apply.
+Where the product decisions differ from the text above, they apply. A decision
+marked **Superseded** no longer holds; the note says what replaced it.
 
 ### Configuration and storage
 
-- GitHub settings load from `[github]` in `items.toml`, beside Cloudflare's, with minters as `[github.minter.<name>]` tables, so both minter kinds are configured in one place.
+- GitHub settings load from `[github]` in `items.toml`, beside Cloudflare's, so both minter kinds are configured in one place.
+- Minters are `[github.minter.<name>]` tables, as this document says; an implementation instruction that said `minters` was wrong and was corrected.
 - The per-change window keys are `change_default` and `change_max`, the same keys Cloudflare uses; "default" and "max" above are shorthand for them.
 - The revocation key pair is stored in the seal (`gh-revoke-pub` readable while locked, `gh-revoke-key` readable only unsealed), both created at the first enrolment, so the owner has no extra file to manage.
 - Each token record keeps a non-secret scope summary, so that audit events written after a restart can still name the scope.
@@ -494,9 +496,11 @@ Where these differ from the text above, these apply.
 
 ### Projects and worktrees
 
-- A linked worktree is resolved by reading git's files and never by running git, both for the manifest and for `gh draft`, so drafting works in worktrees too.
+- A linked worktree is resolved by reading git's files and never by running git, so the `git rev-parse --git-common-dir` wording this document first used was replaced.
+- `gh draft` resolves a linked worktree the same way as the manifest search, because drafting would otherwise fail in the worktrees this design supports.
 - A relative `gitdir` resolves against the directory of the `.git` file, as git does, and an unresolvable one counts as no worktree.
-- A worktree counts only when its git directory names that `.git` file back, so a hand-written `.git` file can't borrow another project's approval.
+- **Superseded:** a hand-written `.git` file that names another project's worktree directory was first accepted, since the same user can already work in that checkout. Replaced by the next decision, as a cheap defence.
+- A worktree counts only when its git directory names that `.git` file back.
 - A `.git` that is a symlink is refused, because it would claim another checkout's repository.
 
 ### Tokens and revocation
@@ -506,12 +510,23 @@ Where these differ from the text above, these apply.
 
 ### Remote machines
 
+- **Superseded:** a daily mint still in flight when its remote was withdrawn was first accepted as left unserved until it expired. Reversed: opgate refuses such a mint and revokes the token.
 - A GitHub approval, change or token is bound to a digest of the remote's config entry (name, UID and label), so a re-defined remote inherits nothing, even across a restart.
 - Removing or re-defining a remote withdraws its GitHub access in one store write before the reload has any other effect, and a failed write rejects the reload.
-- opgate runs no startup sweep for records bound to an old remote entry: they are never served or minted, daily tokens are revoked by the periodic pass, and change tokens stay unserved until their window ends.
 - A request that passed the remote check just before a withdrawal can still be approved for a re-defined remote; that is accepted, because it takes the owner's approval and delivery to the old machine is refused.
-- A later review found that a remote removed while opgate is stopped and re-added with the same name, UID and label would keep its old GitHub access, so a startup sweep and a reload that withdraws remotes absent from the config were decided on. They are queued for the final review fixes.
+- **Superseded:** there was to be no startup sweep of records bound to an old remote entry, since they are never served or minted. Replaced by the next decision, after a review found that a remote removed while opgate is stopped and re-added with the same name, UID and label would keep its old access.
+- A startup sweep withdraws GitHub records whose remote is unconfigured or bound differently, and a reload withdraws stored remotes that the config no longer names. It is being built in the final fix wave.
 
 ### Page
 
-- The page keeps the GitHub section while tokens or approvals remain with no minter configured, so the owner can still lock or revoke them.
+- The page keeps the GitHub section while tokens or approvals remain with no minter configured, so the owner can still lock or revoke them, which differs from the Cloudflare section.
+
+### Implementation and process
+
+- On the owner's instruction, Codex reviewed the tasks in place of Claude reviewers.
+- Commit trailers name the model that wrote the commit, for accurate attribution.
+- The check that refuses a config change to a minter with live tokens was built with the daemon work rather than the config work, because it is daemon code.
+- The `opgate-admin` path for `enroll-gh-minter`, which must carry a multi-line PEM, was a gap in the plan and was added as a follow-up.
+- A race in the audit test hook was fixed in a seam that Cloudflare's tests share, because it changes no behaviour.
+- The page tests written after the code were accepted once mutation checks showed that they fail when the code is broken.
+- README.md and the how-it-works and security model documents gained GitHub coverage in addition to the planned documents, so that the documentation is current.

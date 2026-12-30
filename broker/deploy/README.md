@@ -489,7 +489,13 @@ Where your plan allows rulesets, add one to each repository's default branch and
 Until you remove every other credential that agents can reach, opgate guards one way in while others stay open. On the host and each remote machine:
 
 1. Run `gh auth logout`.
-2. Delete `~/.git-credentials` and any other stored GitHub token.
+2. Remove the stored GitHub logins, and keep the logins for other hosts. For git's file store (`~/.git-credentials`), this command removes only the `github.com` entries:
+
+   ```bash
+   printf 'protocol=https\nhost=github.com\n\n' | git credential-store erase
+   ```
+
+   Also remove any GitHub token kept elsewhere, such as in the operating system's keychain.
 3. Remove `GH_TOKEN` and `GITHUB_TOKEN` from shell profiles and env files.
 4. In VS Code, turn off `git.terminalAuthentication` and `github.gitAuthentication`.
 5. Switch remotes to HTTPS, and make sure no SSH key with GitHub access is reachable from agent sessions, including through a forwarded agent.

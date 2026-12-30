@@ -303,18 +303,28 @@ When you change the `github` entry, the next call answers `scope_changed` and qu
 
 ### A token for one change
 
-Ask for a token of its own when the work needs a repository or permission outside the project scope. Changing files under `.github/workflows/` needs this: `workflows`, `environments` and `actions` write are allowed only in a per-change token. Write a scope file in the same shape as the manifest entry (the `minter` key is optional here) and request it:
+Ask for a token of its own when the work needs a repository or permission outside the project scope. `workflows`, `environments` and `actions` write are allowed only in a per-change token. A scope file has the same shape as the manifest entry (the `minter` key is optional here). For example, to push a change to a file under `.github/workflows/`, write this as `scope.json`:
 
-```bash
-OPGATE_REASON="update the release workflow" opgate gh request --minter personal --hours 2 -i scope.json
+```json
+{
+  "repositories": ["<repo-name>"],
+  "permissions": { "contents": "write", "workflows": "write" }
+}
 ```
 
-The command prints the request ID on stdout and returns at once. Give the owner the link, then run `opgate wait <id>` in the background. After the owner approves, use the token:
+Then request it:
 
 ```bash
-opgate gh run --change <id> -- gh workflow run release.yml
+OPGATE_REASON="push a change to the release workflow" opgate gh request --minter personal --hours 2 -i scope.json
+```
+
+The command prints the request ID on stdout and returns at once. Give the owner the link, then run `opgate wait <id>` in the background. After the owner approves, push with the token:
+
+```bash
 OPGATE_GH_CHANGE=<id> git push
 ```
+
+To run `gh` or another tool with a change token, use `opgate gh run --change <id> -- <command>`.
 
 git picks a change token by itself when the project scope doesn't cover the repository and exactly one live change does. If the project scope covers the repository, or several changes do, set `OPGATE_GH_CHANGE`. A push that changes a workflow file needs it.
 

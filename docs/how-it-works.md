@@ -45,6 +45,7 @@ An agent never gets a service-account token or a private key. Through the `opgat
 - one signature on a git release tag, approved tag by tag
 - one allowed 1Password operation, such as listing or creating an item
 - a scoped Cloudflare API token, for a scope you approved (see [Cloudflare tokens](#cloudflare-tokens))
+- a GitHub token that lasts at most one hour, for a scope you approved (see [GitHub tokens](#github-tokens))
 
 opgate answers only within what you have approved. You approve on a page that opgate serves on its own tailnet name, for example `https://opgate.example.ts.net`, and only to the devices you list. Each approval is one passkey assertion that covers exactly what the page showed you. Locking never needs a passkey, and restarting opgate locks everything.
 
@@ -62,7 +63,7 @@ Each 1Password account that opgate serves has up to three sets of vaults. Each s
 
 | Unlock | Serves | Default / maximum |
 |---|---|---|
-| **Daily arm** | Project refs you have already approved, read-only, from the `shared` and `project` sets. Also needed to mint or refresh approved Cloudflare tokens and to run `opgate ref-id`. | 10h / 24h |
+| **Daily arm** | Project refs you have already approved, read-only, from the `shared` and `project` sets. Also needed to mint or refresh approved Cloudflare tokens, to mint approved GitHub project tokens, and to run `opgate ref-id`. | 10h / 24h |
 | **Open access** | Reads and writes in the `shared` set, the `project` set or both, for any agent, without a project. | 2h / 12h |
 | **Sensitive items** | One named item each, such as an Ansible vault password, and only for the projects that item lists. A preset unlocks several at once. | Set per item |
 | **SSH groups** | One SSH key per group. opgate signs logins while the group is unlocked. | Set per group |
@@ -102,6 +103,7 @@ Your agents need to know how to work with opgate, and they learn it from [`broke
 - what each failure word means and what to do about it
 - when to suggest moving a settled project's secrets into the `project` vault
 - how to get Cloudflare tokens with `opgate cf`, instead of `wrangler login`
+- how to use git and `gh` with opgate's GitHub tokens, instead of `gh auth login`
 
 The file is a Claude Code skill. For Claude Code, link it as `~/.claude/skills/opgate/SKILL.md`, so it stays current when you update the checkout. For another agent, add its contents to that agent's instructions.
 
@@ -195,6 +197,23 @@ opgate mints the token and writes it as an API Credential item in that vault, wi
 - **Unclear writes.** When `op` times out, opgate can't tell whether it wrote the item, so it keeps the new token and records it. Each hour that `op` keeps timing out leaves one more live stored token, all recorded, and the first successful write retires every one. An unclear item create can leave a duplicate item that holds a dead token; delete it by hand. A crash can leave a stored-named token at Cloudflare until it expires.
 
 The audit log records a failed stored mint as `cf-mint failed` with a fixed detail. 1Password errors appear only as a class, such as `op timed out` or `item not found`, never as `op`'s output.
+
+## GitHub tokens
+
+A `gh auth login` token, a `~/.git-credentials` file or an SSH key for GitHub is a standing credential that any agent running as you can use. opgate replaces it with GitHub App **installation tokens**, which GitHub expires after one hour.
+
+opgate holds a **minter** for each installation of a GitHub App: the app's private key, sealed like a service-account token and never served, with the app's client ID, installation ID and account from `items.toml`. The app's permissions and the installation's repository selection bound everything opgate can grant. opgate checks at enrolment and at each daily arm that the installation belongs to the configured account and isn't suspended. Pushes, pull requests and releases made with these tokens show the app's bot as the actor.
+
+Agents get tokens in two ways:
+
+- **A project's token (daily mode).** The project declares its repositories and permissions under a `github` key in `.agents/vault.json`. The first use, and every change to the entry, queues a request that you approve with a passkey. After that, opgate mints a token for the approved scope while the daily arm is on. It serves the same token again while more than 10 minutes remain, and then mints a new one. When the arm ends or you lock, opgate revokes the token at GitHub. A manifest that no longer matches the approval answers `scope_changed`.
+- **A token for one change.** `opgate gh request --minter <name> --hours <n> -i scope.json` asks for wider or different work, including the `workflows`, `environments` and `actions` write permissions that a project scope can't hold. The window defaults to 2 hours and is at most `change_max` (12 hours at most); you can shorten it. Only the requesting project can use the token, or, for a request made outside any project, the same user on the same machine. opgate mints a new one-hour token as needed until the window ends. A change has its own Lock button and outlives the daily arm, but not a restart.
+
+git gets its token from `opgate gh git-credential`, a credential helper for `https://github.com`. git passes it the repository path, and the helper returns the project's token, or a change token, only if its scope covers that repository. Otherwise it tells git to stop, so git asks no other helper or prompt, unless you set `helper_fallback = "askpass"`. `gh` and other tools run through `opgate gh run`, which sets `GH_TOKEN` and `GITHUB_TOKEN` for that command.
+
+**Custody and revocation.** GitHub revokes a token only when the call is made with that token, so opgate keeps each live token in memory, and an encrypted copy on disk for revoking after a crash. The copy is encrypted to a public key; the private key is in the sealed store, so the copies can be read only while the store is open. `opgate lock gh`, `lock all`, the end of an arm or a change window, and a clean stop revoke the tokens. After a crash, opgate revokes what is left the next time the store opens, and GitHub ends each token within the hour regardless. A revoke that fails is retried.
+
+[`broker/deploy/README.md`](../broker/deploy/README.md#12-add-github-minters-optional) has the setup, and [GitHub tokens](security-model.md#github-tokens) in the security model covers the limits.
 
 ## One request, start to finish
 
@@ -334,5 +353,6 @@ You set opgate up once per host, as root, from a login that does not come from y
 10. Give your agents the opgate skill, [`broker/skill/opgate.md`](../broker/skill/opgate.md), as described in [The agent skill](#the-agent-skill).
 11. Optionally, [add a remote machine](#remote-machines).
 12. Optionally, [add Cloudflare minters](../broker/deploy/README.md#11-add-cloudflare-minters-optional) (see [Cloudflare tokens](#cloudflare-tokens)), so agents deploy with minted tokens instead of `wrangler login`.
+13. Optionally, [add GitHub minters](../broker/deploy/README.md#12-add-github-minters-optional) (see [GitHub tokens](#github-tokens)), so agents push and use `gh` with minted tokens instead of a stored login.
 
 Before you point opgate at an agent you don't fully trust, read [`docs/security-model.md`](security-model.md). It covers what opgate protects, what it needs from the host, and what it can't stop.
