@@ -1,0 +1,280 @@
+package ghmint
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/ghbox"
+	"github.com/dszp/agent-gate/broker/internal/ghscope"
+	"github.com/dszp/agent-gate/broker/internal/store"
+)
+
+var (
+	errArmOff   = &Error{"locked", "daily arm is off"}
+	errStopped  = &Error{"unavailable", "opgate is stopping"}
+	errGHLocked = &Error{"locked", "GitHub tokens were locked; they mint again after the next daily arm"}
+)
+
+// Daily serves the project's daily token for an approved scope. While the
+// daily arm is on it reuses the project's token if it has more than
+// ReuseMin left (or lasts until the arm ends); otherwise it mints one, once
+// per project at a time. A token minted to replace one running low leaves
+// the old one ReplaceGrace before a pass revokes it. The token's record and
+// revocation box are written before Daily returns.
+func (m *Manager) Daily(ctx context.Context, a store.GHScopeApproval) (Served, error) {
+	if m.isStopped() {
+		return Served{}, errStopped
+	}
+	if m.d.Arm().Until.IsZero() {
+		return Served{}, errArmOff
+	}
+	release, err := m.takeTurn(ctx, a.Project)
+	if err != nil {
+		return Served{}, err
+	}
+	defer release()
+	return m.dailyHeld(ctx, a)
+}
+
+// dailyHeld serves or mints a's token; the caller holds the project's turn.
+func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval) (Served, error) {
+	// Another caller may have minted, or the arm ended, while this one
+	// waited.
+	arm, now := m.d.Arm(), m.d.Now()
+	if arm.Until.IsZero() || !now.Before(arm.Until) {
+		return Served{}, errArmOff
+	}
+	if m.lockedFor(a.Project, arm) {
+		return Served{}, errGHLocked
+	}
+	cur, s, found, fresh := m.current(func(t store.GHToken) bool {
+		return t.Mode == ModeDaily && t.Project == a.Project && t.Minter == a.Minter && t.Digest == a.Digest &&
+			t.ArmEpoch == arm.Epoch && t.AllEpoch == arm.AllEpoch
+	}, arm.Until)
+	if fresh {
+		return s, nil
+	}
+	scope, err := ghscope.Parse(a.Scope)
+	if err == nil {
+		err = scope.ForProject()
+	}
+	if err != nil {
+		return Served{}, &Error{"mint_failed", "the approved scope can no longer be minted: " + err.Error()}
+	}
+	req := mintReq{
+		rec: store.GHToken{Minter: a.Minter, Project: a.Project, Origin: a.Origin, Mode: ModeDaily,
+			WindowEnd: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, Digest: a.Digest},
+		scope: scope,
+		admit: func(s *store.GHState) *Error {
+			now := m.d.Arm()
+			if now.Epoch != arm.Epoch || now.AllEpoch != arm.AllEpoch || now.Until.IsZero() ||
+				!m.d.Now().Before(now.Until) || m.lockedFor(a.Project, now) {
+				return &Error{"locked", "the daily arm ended or GitHub tokens were locked while the token was minted"}
+			}
+			i := slices.IndexFunc(s.Scopes, func(x store.GHScopeApproval) bool { return x.Project == a.Project })
+			if i < 0 || s.Scopes[i].Digest != a.Digest || s.Scopes[i].Minter != a.Minter {
+				return &Error{"scope_changed", "the approved scope changed while the token was minted"}
+			}
+			return nil
+		},
+	}
+	if found {
+		req.replaces = cur.ID
+	}
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MintTimeout)
+	defer cancel()
+	return m.mint(mctx, req)
+}
+
+// lockedFor reports whether a lock stopped daily mints for project under
+// this arm epoch.
+func (m *Manager) lockedFor(project string, arm ArmState) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range []string{"", project} {
+		if e, ok := m.locked[k]; ok && e == arm.Epoch {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isStopped() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopped
+}
+
+// takeTurn waits for key's one-slot turn (a project's daily mint, or one
+// change's). A caller stops waiting when its own context ends.
+func (m *Manager) takeTurn(ctx context.Context, key string) (release func(), err error) {
+	m.mu.Lock()
+	turn := m.turns[key]
+	if turn == nil {
+		turn = make(chan struct{}, 1)
+		m.turns[key] = turn
+	}
+	m.mu.Unlock()
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, &Error{"unavailable", "connection closed"}
+	}
+}
+
+// current finds a servable record that match accepts: not being revoked
+// or replaced, unexpired, its value in memory. fresh reports that it may
+// be served as it is: it has more than ReuseMin left, or lasts until
+// windowEnd. found without fresh names a token to replace.
+func (m *Manager) current(match func(store.GHToken) bool, windowEnd time.Time) (rec store.GHToken, s Served, found, fresh bool) {
+	now := m.d.Now()
+	for _, t := range m.d.Store.GH().Tokens {
+		if !match(t) || t.Revoking || !t.GraceUntil.IsZero() || !now.Before(t.ExpiresAt) {
+			continue
+		}
+		m.mu.Lock()
+		v, ok := m.values[t.ID]
+		m.mu.Unlock()
+		if !ok {
+			continue
+		}
+		s = Served{Token: v, ExpiresAt: earlier(t.ExpiresAt, windowEnd), RecordID: t.ID}
+		return t, s, true, t.ExpiresAt.Sub(now) > ReuseMin || !t.ExpiresAt.Before(windowEnd)
+	}
+	return store.GHToken{}, Served{}, false, false
+}
+
+// mintReq is one mint, daily or per-change.
+type mintReq struct {
+	rec      store.GHToken // what to record, less ID, expiry and box
+	scope    ghscope.Scope
+	replaces string // a record whose grace starts with this record
+	// admit runs inside the store write that makes the record visible. A
+	// refusal there still writes the record, marked Revoking, so a crash
+	// before the revoke leaves it for SealOpened; otherwise admit may update
+	// the state the record joins.
+	admit func(s *store.GHState) *Error
+}
+
+// mint creates a token, records it with its revocation box and serves it.
+// A token that cannot be recorded, or that a lock, a changed scope or an
+// ended window overtook while it was minted, is revoked and not served.
+func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
+	rec := r.rec
+	label := fmt.Sprintf("minter %s, %s token", rec.Minter, rec.Mode)
+	if rec.Change != "" {
+		label += ", change " + rec.Change
+	}
+	summary := ghscope.Summary(ghscope.Lines(r.scope))
+	event := audit.Event{Type: "gh-mint", Project: rec.Project}
+	fail := func(e *Error) (Served, error) {
+		event.Result, event.Word, event.Detail = "failed", e.Word, label+" ("+summary+"): "+e.Detail
+		m.d.Log(event)
+		return Served{}, e
+	}
+	mc, gerr := m.mintAllowed(rec.Minter)
+	if gerr != nil {
+		return fail(gerr)
+	}
+	// Without the public key no record could be written: nothing is minted.
+	pub, err := m.d.SealedAlways(RevokePubName)
+	if err != nil || len(pub) == 0 {
+		return fail(&Error{"unavailable", "the GitHub revocation key is not available; nothing was minted"})
+	}
+	reason := fmt.Sprintf("mint#%d", m.seq.Add(1))
+	if err := m.Load(rec.Minter, reason); err != nil {
+		return fail(err.(*Error))
+	}
+	defer m.Release(rec.Minter, reason)
+	am, err := m.apiMinter(mc)
+	if err != nil {
+		return fail(err.(*Error))
+	}
+	// Shared with every mint; SealOpened waits until this token's value is
+	// in memory beside its record.
+	m.gate.RLock()
+	defer m.gate.RUnlock()
+
+	tok, err := m.d.API.CreateToken(ctx, am, r.scope.Spec())
+	if err != nil {
+		ge := ghError(err, "the token")
+		m.setLastMintError(rec.Minter, ge.Word+": "+ge.Detail)
+		return fail(ge)
+	}
+	rec.ID, rec.ExpiresAt = newRecordID(), tok.ExpiresAt
+	m.mu.Lock()
+	m.values[rec.ID] = tok.Value
+	m.mu.Unlock()
+	event.Result, event.Detail = "ok", describe(rec)+" ("+summary+")"
+	m.d.Log(event)
+
+	box, err := ghbox.Seal(pub, []byte(tok.Value))
+	if err != nil {
+		m.discard(ctx, rec, false, "its revocation record could not be sealed")
+		return Served{}, &Error{"unavailable", "the token's revocation record could not be sealed"}
+	}
+	rec.Box = box
+	var refused *Error
+	werr := m.d.Store.UpdateGH(func(s *store.GHState) error {
+		refused = nil
+		if m.isStopped() {
+			refused = errStopped
+		} else {
+			refused = r.admit(s)
+		}
+		if refused != nil {
+			doomed := rec
+			doomed.Revoking = true
+			s.Tokens = append(s.Tokens, doomed)
+			return nil
+		}
+		if r.replaces != "" {
+			if j := slices.IndexFunc(s.Tokens, func(t store.GHToken) bool { return t.ID == r.replaces }); j >= 0 {
+				s.Tokens[j].GraceUntil = m.d.Now().Add(ReplaceGrace)
+			}
+		}
+		s.Tokens = append(s.Tokens, rec)
+		return nil
+	})
+	switch {
+	case werr != nil:
+		m.discard(ctx, rec, false, "its record could not be written")
+		return Served{}, &Error{"unavailable", "the token record could not be written"}
+	case refused != nil:
+		m.discard(ctx, rec, true, refused.Detail)
+		return Served{}, refused
+	}
+	return Served{Token: tok.Value, ExpiresAt: earlier(rec.ExpiresAt, rec.WindowEnd), RecordID: rec.ID}, nil
+}
+
+// discard revokes a token that is not to be served. If GitHub refuses, a
+// recorded token stays for the passes to retry; an unrecorded one is kept
+// in memory for them.
+func (m *Manager) discard(ctx context.Context, rec store.GHToken, recorded bool, why string) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
+	defer cancel()
+	m.pass.Lock()
+	defer m.pass.Unlock()
+	if ok, _ := m.revoke(dctx, rec, why); !ok && !recorded {
+		rec.Revoking = true
+		m.mu.Lock()
+		m.unrecorded[rec.ID] = rec
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) setLastMintError(minter, msg string) {
+	_ = m.d.Store.UpdateGH(func(s *store.GHState) error {
+		if s.Minters == nil {
+			s.Minters = map[string]store.GHMinterStatus{}
+		}
+		st := s.Minters[minter]
+		st.LastMintError = msg
+		s.Minters[minter] = st
+		return nil
+	})
+}

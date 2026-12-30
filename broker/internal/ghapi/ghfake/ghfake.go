@@ -52,6 +52,12 @@ type Server struct {
 	calls      []string
 	failStatus int
 	now        time.Time // zero means the real clock
+	block      *blocker  // holds the next token create, once
+}
+
+type blocker struct {
+	arrived, release chan struct{}
+	once             sync.Once
 }
 
 func New(t testing.TB) *Server {
@@ -100,6 +106,17 @@ func (s *Server) SetNow(now time.Time) {
 	s.now = now
 }
 
+// BlockCreate holds the next token create before the fake handles it, so a
+// test can act while a mint is in flight. arrived closes once that request
+// is in; release lets it through and may be called more than once.
+func (s *Server) BlockCreate() (arrived <-chan struct{}, release func()) {
+	b := &blocker{arrived: make(chan struct{}), release: make(chan struct{})}
+	s.mu.Lock()
+	s.block = b
+	s.mu.Unlock()
+	return b.arrived, func() { b.once.Do(func() { close(b.release) }) }
+}
+
 // Calls returns every request received, as "METHOD /path".
 func (s *Server) Calls() []string {
 	s.mu.Lock()
@@ -125,6 +142,16 @@ func fail(w http.ResponseWriter, status int, msg string) {
 }
 
 func (s *Server) serve(w http.ResponseWriter, req *http.Request) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/access_tokens") {
+		s.mu.Lock()
+		b := s.block
+		s.block = nil
+		s.mu.Unlock()
+		if b != nil {
+			close(b.arrived)
+			<-b.release
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, req.Method+" "+req.URL.Path)
