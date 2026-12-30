@@ -323,9 +323,12 @@ const FOLD_AFTER = 5;
 // foldRows returns rows as they are, or folded behind a summary line when there
 // are more than FOLD_AFTER of them, so a busy day doesn't push the rest of the
 // page down. `key` keeps the fold open across refreshes once the owner opens it.
-function foldRows(key, summary, rows) {
+// `alert` (a count of rows with a failure or from a removed remote) shows on the
+// summary line, so folding never hides a warning.
+function foldRows(key, summary, rows, alert) {
   if (rows.length <= FOLD_AFTER) return rows;
-  const d = el('details', { class: 'fold-group' }, el('summary', {}, summary), ...rows);
+  const d = el('details', { class: 'fold-group' },
+    el('summary', {}, summary, alert ? el('span', { class: 'bad' }, ` · ${alert} ${alert === 1 ? 'needs' : 'need'} attention`) : null), ...rows);
   d.open = openFolds.has(key);
   d.addEventListener('toggle', () => (d.open ? openFolds.add(key) : openFolds.delete(key)));
   return [d];
@@ -405,7 +408,9 @@ function cfStatus(tokens, changes, waiting) {
         c.origin && !configured(c.origin) && el('div', { class: 'meta' }, `from ${c.origin} (remote, not configured)`)),
       el('button', { type: 'button', onclick: () => lock('cf-change', c.id, CF_UNMINTED_LOCKED) }, 'Lock')));
   }
-  g.append(...foldRows('status-cf', `${plural(tokens.length, 'live token', 'live tokens')}${changes.length ? `, ${plural(changes.length, 'change', 'changes')} not minted` : ''}`, rows));
+  const cfAlert = tokens.filter((t) => t.origin && !configured(t.origin)).length
+    + changes.filter((c) => c.error || (c.origin && !configured(c.origin))).length;
+  g.append(...foldRows('status-cf', `${plural(tokens.length, 'live token', 'live tokens')}${changes.length ? `, ${plural(changes.length, 'change', 'changes')} not minted` : ''}`, rows, cfAlert));
   // A locked daily token is minted again after the next arm; a locked
   // change token never is (ruling F16).
   if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'A locked project token is deleted at Cloudflare. Minting resumes at the next daily arm.'));
@@ -437,7 +442,9 @@ function ghStatus(tokens, changes, waiting) {
         gone(c)),
       el('button', { type: 'button', onclick: () => lock('gh-change', c.id, GH_CHANGE_LOCKED) }, 'Lock')));
   }
-  g.append(...foldRows('status-gh', `${plural(tokens.length, 'live token', 'live tokens')}${changes.length ? `, ${plural(changes.length, 'change', 'changes')} without one` : ''}`, rows));
+  const ghAlert = tokens.filter((t) => t.origin && !configured(t.origin)).length
+    + changes.filter((c) => c.error || (c.origin && !configured(c.origin))).length;
+  g.append(...foldRows('status-gh', `${plural(tokens.length, 'live token', 'live tokens')}${changes.length ? `, ${plural(changes.length, 'change', 'changes')} without one` : ''}`, rows, ghAlert));
   // A locked daily token is minted again after the next arm; a locked change
   // never is.
   if (tokens.some((t) => t.kind !== 'change')) g.append(el('p', { class: 'hint' }, 'Lock revokes a project token at GitHub. The project gets a new one after the next daily arm.'));
@@ -620,7 +627,7 @@ function renderUnlock() {
   }
   b.append(unlockRow('Daily arm', `Project refs and shared vaults; up to ${u.arm.max}`, sel.arm, u.arm.chips));
   b.append(openRow('', `Any agent, without a project; up to ${u.open.max}`));
-  // Presets come first: one tick unlocks the usual set (David, 2026-12-30).
+  // Presets come first: one tick unlocks the usual set.
   if (u.presets.length) b.append(el('h3', {}, 'Presets'));
   for (const p of u.presets) {
     sel.presets[p.name] ||= { on: false, dur: null };
@@ -687,7 +694,9 @@ function renderCloudflare() {
   }
   if (!cf) return;
   const sb = section('cf-scopes');
-  $('cf-scopes-title').textContent = cf.scopes.length ? `Approved Cloudflare scopes — ${cf.scopes.length}` : 'Approved Cloudflare scopes';
+  const cfGone = cf.scopes.filter((sc) => sc.origin && !configured(sc.origin)).length;
+  $('cf-scopes-title').textContent = (cf.scopes.length ? `Approved Cloudflare scopes — ${cf.scopes.length}` : 'Approved Cloudflare scopes')
+    + (cfGone ? ` (${cfGone} from a removed remote)` : '');
   if (!cf.scopes.length) sb.append(el('p', { class: 'empty' }, 'No Cloudflare scopes are approved.'));
   for (const sc of cf.scopes) {
     const where = sc.origin ? `${originLabel(sc.origin)}${configured(sc.origin) ? '' : ' (remote, not configured)'}: ${sc.title}` : sc.title;
@@ -728,7 +737,9 @@ function renderGitHub() {
   $('gh-minters').hidden = !gh || !gh.minters.length;
   const sb = section('gh-scopes'), mb = section('gh-minters');
   if (!gh) return;
-  $('gh-scopes-title').textContent = gh.scopes.length ? `Approved GitHub scopes — ${gh.scopes.length}` : 'Approved GitHub scopes';
+  const ghGone = gh.scopes.filter((sc) => sc.origin && !configured(sc.origin)).length;
+  $('gh-scopes-title').textContent = (gh.scopes.length ? `Approved GitHub scopes — ${gh.scopes.length}` : 'Approved GitHub scopes')
+    + (ghGone ? ` (${ghGone} from a removed remote)` : '');
   if (!gh.scopes.length) sb.append(el('p', { class: 'empty' }, 'No GitHub scopes are approved.'));
   for (const sc of gh.scopes) {
     const where = sc.origin ? `${originLabel(sc.origin)}${configured(sc.origin) ? '' : ' (remote, not configured)'}: ${sc.title}` : sc.title;

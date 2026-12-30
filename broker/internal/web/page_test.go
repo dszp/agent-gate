@@ -267,7 +267,7 @@ func TestPageFoldsLongGitHubLists(t *testing.T) {
 		}
 		return v.Text
 	}
-	if got := read("section status"); !strings.Contains(got, "8 live tokens, 1 change without one") || !strings.Contains(got, "/work/p5") {
+	if got := read("section status"); !strings.Contains(got, "8 live tokens, 1 change without one · 1 needs attention") || !strings.Contains(got, "/work/p5") {
 		t.Errorf("status: %s", got)
 	}
 	if got := read("text gh-scopes-title"); got != "Approved GitHub scopes — 1" {
