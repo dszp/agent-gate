@@ -26,6 +26,12 @@ This release adds minted GitHub App tokens and a security fix for admin requests
 - The item name `gh` is now reserved. If `items.toml` has an item named `gh`, rename it, or opgate does not load the items.
 - A command in a linked worktree that answered `no_manifest` now runs as the main checkout's project, with that project's approvals.
 
+### Approval page
+
+- Approved refs, Approved Cloudflare scopes and Approved GitHub scopes start folded, with the count in the heading. The page polls without closing a section you opened.
+- In Status, the Cloudflare and GitHub groups fold behind one line ("8 live tokens") once they have more than five rows; an opened group stays open across refreshes.
+- Presets are listed above Sensitive items.
+
 ### Security fixes
 
 - **A queued admin request no longer goes to `decisions.jsonl`.** Anyone with the `deploy` key can queue admin requests, and each one was copied there, so an agent holding that key could rotate the owner's decisions off disk at up to 30 events a minute. Queued requests now stay in `audit.jsonl` only. Approving a request and the operation that runs are still decisions.

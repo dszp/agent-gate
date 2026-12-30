@@ -87,6 +87,11 @@ button:disabled { opacity: .45; cursor: default; }
 
 .signed-details { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 45vh; overflow: auto; }
 #activity summary { font-size: 1.05rem; font-weight: 700; margin: 1.5rem 0 .5rem; cursor: pointer; }
+/* A long list section folded behind its heading; the heading carries the count. */
+.fold > summary { margin: 1.5rem 0 .5rem; cursor: pointer; }
+.fold > summary h2 { display: inline; margin: 0; }
+/* A long group inside Status, folded past a few rows. */
+.fold-group > summary { cursor: pointer; padding: .2rem 0; }
 
 /* One tab per machine; a dot marks a tab with pending rows. */
 .tabs { display: flex; gap: .35rem; overflow-x: auto; margin-top: .75rem; padding-bottom: .1rem; border-bottom: 1px solid var(--line); }

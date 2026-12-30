@@ -319,7 +319,7 @@ After the approval, Status shows the daily arm and when it ends. Each unlock has
 
 ![The Status section showing "Daily arm, until 01:00 AM (10h 0m left)" with a Lock button, and a Lock all button below.](images/how-it-works/desktop-status-armed.png)
 
-Approved refs lists every approval by project. Each ref has one status line: "Served now" with what serves it and until when, or "Not served" with what is missing, such as "Daily arm off".
+Approved refs starts folded behind its heading, which counts the refs and projects; open it to see every approval by project. Approved Cloudflare scopes and Approved GitHub scopes fold the same way. Each ref has one status line: "Served now" with what serves it and until when, or "Not served" with what is missing, such as "Daily arm off".
 
 ![The Approved refs section. /home/alex/projects/infra has monitoring-api / credential in Agents-Shared, and /home/alex/projects/webshop has smtp-relay / credential and staging-db / password in Agents-Projects. Each ref shows "Served now · Daily arm until 01:00" and a Revoke button.](images/how-it-works/desktop-approved-refs.png)
 

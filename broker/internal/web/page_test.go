@@ -3,6 +3,7 @@ package web
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -233,5 +235,42 @@ func TestPageGitHub(t *testing.T) {
 	b := l.begin(json.RawMessage(last))
 	if !strings.Contains(b.Payload, `"window_ns":3600000000000`) || !strings.Contains(b.Payload, `"id":"`+row.ID+`"`) {
 		t.Fatalf("payload = %s", b.Payload)
+	}
+}
+
+// A busy Status folds its GitHub tokens behind one line, and the approved
+// GitHub scopes heading carries the count while the section is folded.
+func TestPageFoldsLongGitHubLists(t *testing.T) {
+	l := newGHLive(t)
+	l.withPasskey()
+	l.seedState()
+	end := t0.Add(5 * time.Hour)
+	for i := 0; i < 6; i++ {
+		l.snap.Tokens = append(l.snap.Tokens, store.GHToken{ID: fmt.Sprintf("ght_x%d", i), Minter: "main",
+			Project: fmt.Sprintf("/work/p%d", i), Mode: ghmint.ModeDaily, WindowEnd: end})
+	}
+	p := l.page()
+	p.send("wait 1500")
+
+	read := func(cmd string) string {
+		t.Helper()
+		var v struct {
+			Text   string   `json:"text"`
+			Errors []string `json:"errors"`
+		}
+		if err := json.Unmarshal(p.send(cmd), &v); err != nil {
+			t.Fatal(err)
+		}
+		p.out.Scan() // the "done" line
+		if len(v.Errors) > 0 {
+			t.Fatalf("%s: %v", cmd, v.Errors)
+		}
+		return v.Text
+	}
+	if got := read("section status"); !strings.Contains(got, "8 live tokens, 1 change without one") || !strings.Contains(got, "/work/p5") {
+		t.Errorf("status: %s", got)
+	}
+	if got := read("text gh-scopes-title"); got != "Approved GitHub scopes — 1" {
+		t.Errorf("gh-scopes heading: %q", got)
 	}
 }
