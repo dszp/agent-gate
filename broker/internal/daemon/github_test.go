@@ -279,6 +279,14 @@ func TestGHScopeQueuedThenServed(t *testing.T) {
 		}
 	}
 	st := f.send(rpc.Req{Op: "status"})
+	if len(st.GHMinters) == 0 {
+		t.Fatalf("status names no GitHub minters: %+v", st)
+	}
+	for name, account := range st.GHMinters {
+		if mc, ok := f.b.ghMinter(name); !ok || account == "" || account != mc.Account {
+			t.Fatalf("minter %s account %q", name, account)
+		}
+	}
 	if !st.GHConfigured || len(st.GH) != 1 || st.GH[0].Kind != "daily" || st.GH[0].Project != "/example" || st.GH[0].Until.IsZero() {
 		t.Fatalf("status: %+v", st.GH)
 	}

@@ -73,8 +73,11 @@ type Resp struct {
 	GHConfigured bool
 	GH           []GHStatus
 	GHFallback   string
-	PageURL      string // the opgate page address when configured: status gives the page, a queued request its row
-	RequestID    string // set when a request was queued (only when Wait was 0)
+	// GHMinters maps every configured GitHub minter's name to its account;
+	// status only. opgate gh draft picks a minter by a remote's owner.
+	GHMinters map[string]string
+	PageURL   string // the opgate page address when configured: status gives the page, a queued request its row
+	RequestID string // set when a request was queued (only when Wait was 0)
 }
 
 // CFStatus is one live Cloudflare token as status shows it: never its value.
