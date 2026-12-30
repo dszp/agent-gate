@@ -1,6 +1,10 @@
 package ghmint_test
 
 import (
+	"context"
+	"errors"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,8 +130,11 @@ func TestRevokeFailureKeepsRecord(t *testing.T) {
 	if !ok || !rec.Revoking {
 		t.Fatalf("record after a failed revoke = %+v (present %v)", rec, ok)
 	}
-	if ghmint.ValueCount(r.m) != 1 {
-		t.Fatal("value dropped after a failed revoke")
+	if ghmint.ValueCount(r.m) != 1 || ghmint.Servable(r.m, d.RecordID) {
+		t.Fatal("after a failed revoke the value must stay in memory, not servable")
+	}
+	if strings.Contains(r.stateText(), fakePrefix) {
+		t.Fatal("state files hold a token value while a revoke is retried")
 	}
 	if _, err := r.m.Daily(t.Context(), a); err == nil {
 		t.Fatal("served after its lock")
@@ -159,4 +166,99 @@ func TestShutdownRevokesAll(t *testing.T) {
 	}
 	_, err := r.m.Daily(t.Context(), a)
 	wantWord(t, err, "unavailable")
+}
+
+func TestShutdownDrainsInFlightMint(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	arrived, release := r.fake.BlockCreate()
+	defer release()
+	done := make(chan error, 1)
+	go func() { _, err := r.m.Daily(t.Context(), a); done <- err }()
+	<-arrived
+	shut := make(chan int, 1)
+	go func() { shut <- r.m.Shutdown(t.Context()) }()
+	for !ghmint.Stopped(r.m) {
+		runtime.Gosched()
+	}
+	select {
+	case <-shut:
+		t.Fatal("Shutdown returned with a mint in flight")
+	default:
+	}
+	release()
+	if n := <-shut; n != 0 {
+		t.Fatalf("Shutdown reported %d failures", n)
+	}
+	// Checked before the mint's caller is heard from: Shutdown waited.
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatal("Shutdown returned with the in-flight token live")
+	}
+	wantWord(t, <-done, "unavailable")
+	if _, err := r.m.Daily(t.Context(), a); err == nil || r.calls("POST") != 1 {
+		t.Fatal("a mint started after shutdown")
+	}
+}
+
+func TestShutdownTimeoutCountsInFlight(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	arrived, release := r.fake.BlockCreate()
+	defer release()
+	done := make(chan error, 1)
+	go func() { _, err := r.m.Daily(t.Context(), a); done <- err }()
+	<-arrived
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if n := r.m.Shutdown(ctx); n != 1 {
+		t.Fatalf("Shutdown reported %d, want the 1 mint in flight", n)
+	}
+	release()
+	wantWord(t, <-done, "unavailable")
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatal("token minted during shutdown is live")
+	}
+}
+
+// A lock whose store write fails still stops serving and revokes, and
+// says it was not recorded; a later pass records it.
+func TestLockWriteFailureStillRevokes(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	c1, c2 := r.addChange("c1", time.Hour), r.addChange("c2", time.Hour)
+	d := must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	t1 := must[ghmint.Served](t)(r.m.Change(t.Context(), c1.ID, project))
+	t2 := must[ghmint.Served](t)(r.m.Change(t.Context(), c2.ID, project))
+
+	restore := ghmint.FailWrites(t, errors.New("injected write failure"))
+	wantWord(t, r.m.LockChange(t.Context(), c1.ID), "unavailable")
+	if r.isLive(t1.Token) || !r.isLive(t2.Token) || !r.isLive(d.Token) {
+		t.Fatal("LockChange with a failed write revoked the wrong tokens")
+	}
+	_, err := r.m.Change(t.Context(), c1.ID, project)
+	wantWord(t, err, "locked")
+
+	_, err = r.m.LockAll(t.Context())
+	wantWord(t, err, "unavailable")
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatalf("%d tokens live after LockAll with a failed write", len(live))
+	}
+	_, err = r.m.Daily(t.Context(), a)
+	wantWord(t, err, "locked")
+	_, err = r.m.Change(t.Context(), c2.ID, project)
+	wantWord(t, err, "locked")
+
+	restore()
+	r.m.Reconcile(t.Context())
+	if !r.change(c1.ID).Locked || !r.change(c2.ID).Locked {
+		t.Fatal("a pass did not record the locks")
+	}
+	if n := len(r.tokens()); n != 0 {
+		t.Fatalf("%d records left after the pass", n)
+	}
+	if n := ghmint.ValueCount(r.m); n != 0 {
+		t.Fatalf("%d values left in memory", n)
+	}
+	_, err = r.m.Change(t.Context(), c1.ID, project)
+	wantWord(t, err, "locked")
 }

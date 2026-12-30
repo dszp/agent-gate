@@ -103,3 +103,20 @@ func TestSnapshot(t *testing.T) {
 		t.Fatal("minter status missing")
 	}
 }
+
+// A refused installation lookup keeps its word for the mints that follow.
+func TestVerifyLookupFailureKeepsWord(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	key, _ := testKey(t)
+	moved := installation(false)
+	moved.ID = 87654321 // GitHub answers 404 for the configured installation
+	r.fake.AddApp(clientID, &key.PublicKey, moved, repo)
+	_, err := r.m.Verify(t.Context(), "main")
+	wantWord(t, err, "scope_unsupported")
+	_, err = r.m.Daily(t.Context(), a)
+	wantWord(t, err, "scope_unsupported")
+	if n := r.calls("POST"); n != 0 {
+		t.Fatalf("%d creates after a failed verification", n)
+	}
+}

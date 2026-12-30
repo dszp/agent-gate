@@ -27,12 +27,16 @@ func (m *Manager) findChange(id string) (store.GHChange, bool) {
 	return store.GHChange{}, false
 }
 
-// changeEnded says why c can no longer be served or minted, or nil.
-func changeEnded(c store.GHChange, arm ArmState, now time.Time) *Error {
+// changeEnded says why c can no longer be served or minted, or nil. A
+// change a lock ended counts as locked before its Locked flag is written.
+func (m *Manager) changeEnded(c store.GHChange, arm ArmState, now time.Time) *Error {
+	m.mu.Lock()
+	lockedHere := m.lockedChanges[c.ID]
+	m.mu.Unlock()
 	switch {
 	case !now.Before(c.Until):
 		return &Error{"expired", "the GitHub change " + c.ID + " has ended"}
-	case c.Locked || c.AllEpoch != arm.AllEpoch:
+	case c.Locked || lockedHere || c.AllEpoch != arm.AllEpoch:
 		return errChangeLocked
 	}
 	return nil
@@ -51,7 +55,7 @@ func (m *Manager) Change(ctx context.Context, changeID, project string) (Served,
 	if !ok || c.Project != project {
 		return Served{}, &Error{"not_found", "no GitHub change " + changeID + " for this project"}
 	}
-	if e := changeEnded(c, m.d.Arm(), m.d.Now()); e != nil {
+	if e := m.changeEnded(c, m.d.Arm(), m.d.Now()); e != nil {
 		return Served{}, e
 	}
 	release, err := m.takeTurn(ctx, ChangeReason(changeID))
@@ -69,7 +73,7 @@ func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
 		return Served{}, &Error{"not_found", "no GitHub change " + id}
 	}
 	arm := m.d.Arm()
-	if e := changeEnded(c, arm, m.d.Now()); e != nil {
+	if e := m.changeEnded(c, arm, m.d.Now()); e != nil {
 		return Served{}, e
 	}
 	cur, s, found, fresh := m.current(func(t store.GHToken) bool {
@@ -96,7 +100,7 @@ func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
 			if i < 0 {
 				return &Error{"not_found", "the GitHub change " + c.ID + " was removed while the token was minted"}
 			}
-			if e := changeEnded(s.Changes[i], m.d.Arm(), m.d.Now()); e != nil {
+			if e := m.changeEnded(s.Changes[i], m.d.Arm(), m.d.Now()); e != nil {
 				return e
 			}
 			s.Changes[i].MintError = ""
@@ -118,7 +122,7 @@ func (m *Manager) changeHeld(ctx context.Context, id string) (Served, error) {
 
 // setMintError records a failed mint on the change, for the page.
 func (m *Manager) setMintError(id string, e *Error) {
-	_ = m.d.Store.UpdateGH(func(s *store.GHState) error {
+	_ = updateGH(m.d.Store, func(s *store.GHState) error {
 		if i := slices.IndexFunc(s.Changes, func(c store.GHChange) bool { return c.ID == id }); i >= 0 {
 			s.Changes[i].MintError = e.Word + ": " + e.Detail
 		}

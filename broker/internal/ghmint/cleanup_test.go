@@ -1,6 +1,7 @@
 package ghmint_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -59,30 +60,89 @@ func TestSealOpenedKeepsLiveTokens(t *testing.T) {
 	}
 }
 
+// A value recovered from a box is never served, even when its record
+// cannot be marked and its revoke fails; a pass revokes it later.
+func TestSealOpenedRecoveredNeverServed(t *testing.T) {
+	r := newRig(t)
+	c := r.addChange("c1", 3*time.Hour)
+	old := must[ghmint.Served](t)(r.m.Change(t.Context(), c.ID, project))
+	r.build() // crash
+	restore := ghmint.FailWrites(t, errors.New("injected write failure"))
+	r.fake.FailNext(502)
+	r.m.SealOpened(t.Context())
+	restore()
+	if !r.isLive(old.Token) {
+		t.Fatal("the injected revoke failure did not happen")
+	}
+	if ghmint.Servable(r.m, old.RecordID) {
+		t.Fatal("a recovered value is servable")
+	}
+	next := must[ghmint.Served](t)(r.m.Change(t.Context(), c.ID, project))
+	if next.Token == old.Token {
+		t.Fatal("a recovered value was served")
+	}
+	r.advance(ghmint.RetryEvery)
+	r.m.Reconcile(t.Context())
+	if r.isLive(old.Token) {
+		t.Fatal("the pass did not retry the recovered token's revoke")
+	}
+	if _, ok := r.record(old.RecordID); ok {
+		t.Fatal("recovered record kept after its revoke")
+	}
+	if !r.isLive(next.Token) {
+		t.Fatal("the pass revoked the live token")
+	}
+}
+
 func TestAuditNoTokenValue(t *testing.T) {
 	r := newRig(t)
 	a := r.approve(projectScope)
 	c := r.addChange("c1", time.Hour)
 	must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
 	must[ghmint.Served](t)(r.m.Change(t.Context(), c.ID, project))
+	if strings.Contains(r.stateText(), fakePrefix) {
+		t.Fatal("state files hold a token value while tokens are live")
+	}
 	r.advance(51 * time.Minute)
 	must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
 	r.fake.FailNext(502)
 	_, _ = r.m.LockAll(t.Context())
+	if strings.Contains(r.stateText(), fakePrefix) {
+		t.Fatal("state files hold a token value while a revoke is retried")
+	}
 	r.advance(ghmint.RetryEvery)
 	r.m.Reconcile(t.Context())
 	r.m.Shutdown(t.Context())
 
-	events := r.auditJSON()
-	for _, typ := range []string{`"gh-mint"`, `"gh-revoke"`} {
-		if !strings.Contains(events, typ) {
-			t.Fatalf("no %s event in %s", typ, events)
-		}
-	}
-	if strings.Contains(events, fakePrefix) {
-		t.Fatalf("audit holds a token value: %s", events)
+	if strings.Contains(r.auditJSON(), fakePrefix) {
+		t.Fatal("audit events hold a token value")
 	}
 	if strings.Contains(r.stateText(), fakePrefix) {
 		t.Fatal("state files hold a token value")
+	}
+	// Every mint and revoke names the scope and the expiry; the
+	// verification names the installation and what it grants.
+	seen := map[string]bool{}
+	for _, e := range r.eventsCopy() {
+		seen[e.Type] = true
+		switch e.Type {
+		case "gh-mint", "gh-revoke":
+			for _, want := range []string{"repository example-repo", "contents: write", "expires 2026-12-30T", "minter main"} {
+				if !strings.Contains(e.Detail, want) {
+					t.Errorf("%s event (%s) lacks %q: %s", e.Type, e.Result, want, e.Detail)
+				}
+			}
+		case "gh-minter-verify":
+			for _, want := range []string{"installation 12345678", "Organization example-org", "contents: write"} {
+				if !strings.Contains(e.Detail, want) {
+					t.Errorf("verify event lacks %q: %s", want, e.Detail)
+				}
+			}
+		}
+	}
+	for _, typ := range []string{"gh-mint", "gh-revoke", "gh-minter-verify"} {
+		if !seen[typ] {
+			t.Errorf("no %s event", typ)
+		}
 	}
 }

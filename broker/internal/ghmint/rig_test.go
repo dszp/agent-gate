@@ -248,6 +248,12 @@ func (r *rig) calls(prefix string) int {
 	return n
 }
 
+func (r *rig) eventsCopy() []audit.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.events)
+}
+
 func (r *rig) auditJSON() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

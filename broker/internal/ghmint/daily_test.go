@@ -1,7 +1,7 @@
 package ghmint_test
 
 import (
-	"os"
+	"errors"
 	"testing"
 	"time"
 
@@ -159,10 +159,7 @@ func TestArmEndRevokes(t *testing.T) {
 func TestRecordWrittenBeforeServe(t *testing.T) {
 	r := newRig(t)
 	a := r.approve(projectScope)
-	if err := os.Chmod(r.dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(r.dir, 0o700) })
+	ghmint.FailWrites(t, errors.New("injected write failure"))
 	_, err := r.m.Daily(t.Context(), a)
 	wantWord(t, err, "unavailable")
 	if n := r.calls("POST"); n != 1 {
@@ -193,6 +190,7 @@ func TestDailyScopeChangedDuringMint(t *testing.T) {
 	r := newRig(t)
 	a := r.approve(projectScope)
 	arrived, release := r.fake.BlockCreate()
+	defer release()
 	done := make(chan error, 1)
 	go func() { _, err := r.m.Daily(t.Context(), a); done <- err }()
 	<-arrived
@@ -206,5 +204,43 @@ func TestDailyScopeChangedDuringMint(t *testing.T) {
 	}
 	if len(r.tokens()) != 0 {
 		t.Fatal("record kept for a revoked token")
+	}
+}
+
+// Near the arm's end the threshold still holds: a token with under
+// ReuseMin left is replaced, even though it outlasts the arm.
+func TestDailyShortArmWindowReplaces(t *testing.T) {
+	r := newRig(t)
+	r.setArm(ghmint.ArmState{Until: r.clock().Add(57 * time.Minute), Epoch: 1, AllEpoch: 1})
+	a := r.approve(projectScope)
+	old := must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	r.advance(51 * time.Minute) // 9 minutes left on the token, 6 on the arm
+	next := must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	if next.Token == old.Token {
+		t.Fatal("token with under 10 minutes left reused near the arm's end")
+	}
+	if !next.ExpiresAt.Equal(r.arm.Until) {
+		t.Fatalf("served expiry %v, want the arm's end", next.ExpiresAt)
+	}
+}
+
+// A cached token is not served once the stored approval changed or went,
+// whatever approval the caller holds.
+func TestDailyApprovalChangedBetweenCalls(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	if err := r.st.UpdateGH(func(g *ghStateAlias) error { g.Scopes[0].Digest = "changed"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.m.Daily(t.Context(), a)
+	wantWord(t, err, "scope_changed")
+	if err := r.st.UpdateGH(func(g *ghStateAlias) error { g.Scopes = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.m.Daily(t.Context(), a)
+	wantWord(t, err, "scope_changed")
+	if n := r.calls("POST"); n != 1 {
+		t.Fatalf("%d creates, want 1", n)
 	}
 }

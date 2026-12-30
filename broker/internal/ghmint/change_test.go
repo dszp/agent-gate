@@ -32,7 +32,7 @@ func TestChangeWindowRemints(t *testing.T) {
 	if !s3.ExpiresAt.Equal(c.Until) {
 		t.Fatalf("served expiry %v, want the window's end %v", s3.ExpiresAt, c.Until)
 	}
-	// Under 10 minutes left, but it lasts the window: reused.
+	// Ample time left: reused, its expiry capped at the window's end.
 	r.advance(13 * time.Minute)
 	if s := must[ghmint.Served](t)(r.m.Change(t.Context(), c.ID, project)); s != s3 {
 		t.Fatal("a token that lasts the window was replaced")

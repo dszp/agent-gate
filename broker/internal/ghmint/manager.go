@@ -17,8 +17,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,16 +115,27 @@ type Manager struct {
 	mu     sync.Mutex
 	loaded map[string][]byte              // decrypted app keys, PEM
 	holds  map[string]map[string]struct{} // minter -> reasons to keep its key
-	values map[string]string              // record ID -> token value
-	turns  map[string]chan struct{}       // one mint at a time per project or change
+	// values holds the value of each token that may be served, by record
+	// ID. A token to be ended moves to revoking before anything else, so
+	// serving stops even when the store cannot record it.
+	values map[string]string
+	// revoking holds tokens to revoke and never serve: doomed ones, ones
+	// recovered from boxes (which prove nothing about who wrote them) and
+	// ones whose record could not be written. A pass retries each until it
+	// is revoked and its record removed, or it has expired.
+	revoking map[string]pending
+	// summaries holds each minted token's scope summary, for the audit log.
+	summaries map[string]string
+	turns     map[string]chan struct{} // one mint at a time per project or change
 	// locked holds the arm epoch under which a lock stopped daily mints, by
 	// project; "" is every project. A new arm epoch lifts it.
 	locked map[string]uint64
-	// unrecorded are tokens whose record could not be written and whose
-	// revoke failed; a pass retries them from memory.
-	unrecorded map[string]store.GHToken
-	stopped    bool // Shutdown ran: nothing more is minted or served
-	seq        atomic.Uint64
+	// lockedChanges are changes a lock ended whose Locked flag is not yet
+	// written. They count as locked everywhere; a pass writes them.
+	lockedChanges map[string]bool
+	stopped       bool // Shutdown ran: nothing more is minted or served
+	seq           atomic.Uint64
+	inflight      atomic.Int64 // mints between their gate and their outcome
 
 	// retry holds, by record ID, when a failed revoke may next be tried by
 	// a pass. Guarded by pass.
@@ -142,8 +155,18 @@ func New(d Deps) *Manager {
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
 		values: map[string]string{}, turns: map[string]chan struct{}{}, locked: map[string]uint64{},
-		unrecorded: map[string]store.GHToken{}, retry: map[string]time.Time{}}
+		revoking: map[string]pending{}, summaries: map[string]string{}, lockedChanges: map[string]bool{},
+		retry: map[string]time.Time{}}
 }
+
+// pending is a token to revoke: its record and its value.
+type pending struct {
+	rec   store.GHToken
+	value string
+}
+
+// updateGH writes the GitHub state. A test replaces it to make writes fail.
+var updateGH = func(s *store.Store, f func(*store.GHState) error) error { return s.UpdateGH(f) }
 
 // Load puts the minter's key in memory and records reason as a reason to
 // keep it there, in one step. It reads the seal only when the key is not
@@ -273,9 +296,10 @@ func (m *Manager) Verify(ctx context.Context, minter string) (store.GHMinterStat
 	}
 	st.OK = fail == nil
 	if fail != nil {
-		st.Error = fail.Detail
+		// The word leads, so mintAllowed refuses with the same one.
+		st.Error = fail.Word + ": " + fail.Detail
 	}
-	if werr := m.d.Store.UpdateGH(func(s *store.GHState) error {
+	if werr := updateGH(m.d.Store, func(s *store.GHState) error {
 		if s.Minters == nil {
 			s.Minters = map[string]store.GHMinterStatus{}
 		}
@@ -285,9 +309,13 @@ func (m *Manager) Verify(ctx context.Context, minter string) (store.GHMinterStat
 	}); werr != nil {
 		return st, &Error{"unavailable", "could not record the minter status"}
 	}
-	ev := audit.Event{Type: "gh-minter-verify", Result: "ok", Detail: "minter " + minter + ": installation verified"}
+	what := fmt.Sprintf("minter %s, installation %d", minter, mc.InstallationID)
+	if err == nil {
+		what += fmt.Sprintf(" (%s %s, %s repositories, permissions %s)", st.AccountType, st.Account, st.Selection, permSummary(st.Permissions))
+	}
+	ev := audit.Event{Type: "gh-minter-verify", Result: "ok", Detail: what + ": verified"}
 	if fail != nil {
-		ev.Result, ev.Word, ev.Detail = "failed", fail.Word, "minter "+minter+": "+fail.Detail
+		ev.Result, ev.Word, ev.Detail = "failed", fail.Word, what+": "+fail.Detail
 		m.d.Log(ev)
 		return st, fail
 	}
@@ -307,10 +335,12 @@ func (m *Manager) mintAllowed(minter string) (config.GHMinter, *Error) {
 	switch {
 	case st.Checked.IsZero():
 		return mc, &Error{"mint_failed", "the GitHub minter " + minter + " has not been verified"}
-	case !st.OK && st.Suspended:
-		return mc, &Error{"scope_unsupported", "the GitHub minter " + minter + " is not usable: " + st.Error}
 	case !st.OK:
-		return mc, &Error{"mint_failed", "the GitHub minter " + minter + " is not usable: " + st.Error}
+		word, detail, ok := strings.Cut(st.Error, ": ")
+		if !ok || (word != "scope_unsupported" && word != "mint_failed") {
+			word, detail = "mint_failed", st.Error
+		}
+		return mc, &Error{word, "the GitHub minter " + minter + " is not usable: " + detail}
 	case !strings.EqualFold(st.Account, mc.Account) || st.AccountType != mc.AccountType:
 		return mc, &Error{"mint_failed", "the GitHub minter " + minter + "'s configured account changed since it was verified; verify it again"}
 	}
@@ -363,6 +393,15 @@ func describe(t store.GHToken) string {
 		s += ", change " + t.Change
 	}
 	return s
+}
+
+// permSummary is "contents: write, metadata: read", sorted by name.
+func permSummary(p map[string]string) string {
+	parts := make([]string, 0, len(p))
+	for _, k := range slices.Sorted(maps.Keys(p)) {
+		parts = append(parts, k+": "+p[k])
+	}
+	return strings.Join(parts, ", ")
 }
 
 func earlier(a, b time.Time) time.Time {

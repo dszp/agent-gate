@@ -3,30 +3,31 @@ package ghmint
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
 // Reconcile runs one pass over the token records. It never reads the seal
 // and needs no app key: a token authenticates its own revoke. In order:
 //
+//  0. locks whose Locked flag could not be written are written;
 //  1. records past GitHub's expiry are dropped, with no call;
-//  2. records that are to end are marked Revoking, which ends serving, and
-//     revoked: those already marked, those past their replacement grace,
-//     daily ones whose arm ended, moved epoch or was locked, or whose
-//     approval changed, and change ones whose change ended or was locked.
-//     A record whose value is not in memory (an earlier run's) waits for
+//  2. records that are to end are ended (staleWhy) and revoked. A record
+//     whose value is not in memory (an earlier run's) waits for
 //     SealOpened. A failed revoke is retried at most once per RetryEvery;
-//  3. failed revokes of tokens that never got a record are retried;
+//  3. every other token waiting in memory to be revoked is retried: one
+//     whose record could not be marked, written or removed, or one
+//     recovered from a box;
 //  4. changes past their Until with no record left are forgotten;
 //  5. key holds of ended changes are released.
 func (m *Manager) Reconcile(ctx context.Context) {
 	m.pass.Lock()
 	defer m.pass.Unlock()
+	m.persistLocks()
 	now, arm := m.d.Now(), m.d.Arm()
 	st := m.d.Store.GH()
 	var expired, doomed []store.GHToken
@@ -41,15 +42,45 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	}
 	m.dropExpired(expired)
 	m.revokeAll(ctx, doomed, func(t store.GHToken) string { return whys[t.ID] }, false)
-	m.retryUnrecorded(ctx, false)
+	m.retryPending(ctx, false)
 	m.pruneChanges(now)
 	m.dropIdle()
 }
 
+// persistLocks writes the Locked flag of each change a lock ended but
+// could not record. The caller holds m.pass.
+func (m *Manager) persistLocks() {
+	m.mu.Lock()
+	ids := slices.Collect(maps.Keys(m.lockedChanges))
+	m.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	if err := updateGH(m.d.Store, func(s *store.GHState) error {
+		for i := range s.Changes {
+			if slices.Contains(ids, s.Changes[i].ID) {
+				s.Changes[i].Locked = true
+			}
+		}
+		return nil
+	}); err != nil {
+		m.logWriteFailure("the lock of a GitHub change", err)
+		return
+	}
+	m.mu.Lock()
+	for _, id := range ids {
+		delete(m.lockedChanges, id)
+	}
+	m.mu.Unlock()
+}
+
 // staleWhy says why a pass ends t, or "" when t lives on.
 func (m *Manager) staleWhy(st store.GHState, t store.GHToken, arm ArmState, now time.Time) string {
+	m.mu.Lock()
+	_, doomedHere := m.revoking[t.ID]
+	m.mu.Unlock()
 	switch {
-	case t.Revoking:
+	case t.Revoking || doomedHere:
 		return "marked for revoke"
 	case !t.GraceUntil.IsZero() && !now.Before(t.GraceUntil):
 		return "replaced; grace period over"
@@ -65,9 +96,7 @@ func (m *Manager) staleWhy(st store.GHState, t store.GHToken, arm ArmState, now 
 			return "locked or re-armed since the mint"
 		case m.lockedFor(t.Project, arm):
 			return "locked"
-		}
-		i := slices.IndexFunc(st.Scopes, func(a store.GHScopeApproval) bool { return a.Project == t.Project })
-		if i < 0 || st.Scopes[i].Digest != t.Digest || st.Scopes[i].Minter != t.Minter {
+		case approvalMatches(st, t.Project, t.Minter, t.Digest) != nil:
 			return "its approved scope was revoked or changed"
 		}
 	case ModeChange:
@@ -78,7 +107,7 @@ func (m *Manager) staleWhy(st store.GHState, t store.GHToken, arm ArmState, now 
 		if i < 0 {
 			return "its change was removed"
 		}
-		if e := changeEnded(st.Changes[i], arm, now); e != nil {
+		if e := m.changeEnded(st.Changes[i], arm, now); e != nil {
 			if e.Word == "expired" {
 				return "the change window closed"
 			}
@@ -88,157 +117,6 @@ func (m *Manager) staleWhy(st store.GHState, t store.GHToken, arm ArmState, now 
 		return "unknown token mode " + t.Mode
 	}
 	return ""
-}
-
-// markRevoking marks recs Revoking in one write, so none is served again.
-func (m *Manager) markRevoking(recs []store.GHToken) error {
-	ids := map[string]bool{}
-	for _, t := range recs {
-		if !t.Revoking {
-			ids[t.ID] = true
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	return m.d.Store.UpdateGH(func(s *store.GHState) error {
-		for i := range s.Tokens {
-			if ids[s.Tokens[i].ID] {
-				s.Tokens[i].Revoking = true
-			}
-		}
-		return nil
-	})
-}
-
-// revokeAll marks recs Revoking, then revokes each. Without force a record
-// whose revoke failed less than RetryEvery ago is left, and counted as
-// failed. waiting counts records whose value is not in memory: an earlier
-// run's, which only SealOpened can revoke. The caller holds m.pass.
-func (m *Manager) revokeAll(ctx context.Context, recs []store.GHToken, why func(store.GHToken) string, force bool) (failed, waiting int) {
-	if len(recs) == 0 {
-		return 0, 0
-	}
-	// A failed write still revokes: serving checks Revoking, but the tokens
-	// end at GitHub either way.
-	_ = m.markRevoking(recs)
-	now := m.d.Now()
-	for _, t := range recs {
-		if !force && now.Before(m.retry[t.ID]) {
-			failed++
-			continue
-		}
-		switch ok, noValue := m.revoke(ctx, t, why(t)); {
-		case noValue:
-			waiting++
-		case !ok:
-			failed++
-		}
-	}
-	return failed, waiting
-}
-
-// revoke ends t at GitHub with its value in memory. noValue reports that
-// the value is not in memory. The caller holds m.pass.
-func (m *Manager) revoke(ctx context.Context, t store.GHToken, why string) (ok, noValue bool) {
-	m.mu.Lock()
-	v, have := m.values[t.ID]
-	m.mu.Unlock()
-	if !have {
-		return false, true
-	}
-	return m.revokeValue(ctx, t, v, why), false
-}
-
-// revokeValue revokes the token v of record t. On success, or when GitHub
-// no longer accepts the token, the record and the value go; on failure
-// both stay and the failure is audited. The caller holds m.pass.
-func (m *Manager) revokeValue(ctx context.Context, t store.GHToken, v, why string) bool {
-	event := audit.Event{Type: "gh-revoke", Result: "ok", Project: t.Project, Detail: describe(t) + ": " + why}
-	err := m.d.API.Revoke(ctx, v)
-	if err != nil && !tokenGone(err) {
-		event.Result, event.Detail = "failed", event.Detail+"; revoke failed: "+scrub(err.Error(), v)
-		m.d.Log(event)
-		m.retry[t.ID] = m.d.Now().Add(RetryEvery)
-		return false
-	}
-	if err != nil {
-		event.Detail += "; GitHub no longer accepts the token"
-	}
-	m.d.Log(event)
-	m.forget(t.ID)
-	return true
-}
-
-// forget drops a revoked token's record and value. If the record cannot
-// be removed the value stays, so a pass revokes again, finds the token
-// gone and retries the removal. The caller holds m.pass.
-func (m *Manager) forget(id string) {
-	if slices.ContainsFunc(m.d.Store.GH().Tokens, func(t store.GHToken) bool { return t.ID == id }) {
-		if m.d.Store.UpdateGH(func(s *store.GHState) error {
-			s.Tokens = slices.DeleteFunc(s.Tokens, func(t store.GHToken) bool { return t.ID == id })
-			return nil
-		}) != nil {
-			return
-		}
-	}
-	m.mu.Lock()
-	delete(m.values, id)
-	delete(m.unrecorded, id)
-	m.mu.Unlock()
-	delete(m.retry, id)
-}
-
-// dropExpired forgets records past GitHub's expiry, with no call: GitHub
-// has ended them. The caller holds m.pass.
-func (m *Manager) dropExpired(recs []store.GHToken) {
-	if len(recs) == 0 {
-		return
-	}
-	ids := map[string]bool{}
-	for _, t := range recs {
-		ids[t.ID] = true
-	}
-	if m.d.Store.UpdateGH(func(s *store.GHState) error {
-		s.Tokens = slices.DeleteFunc(s.Tokens, func(t store.GHToken) bool { return ids[t.ID] })
-		return nil
-	}) != nil {
-		return
-	}
-	for _, t := range recs {
-		m.mu.Lock()
-		delete(m.values, t.ID)
-		m.mu.Unlock()
-		delete(m.retry, t.ID)
-		m.d.Log(audit.Event{Type: "gh-revoke", Result: "dropped", Project: t.Project,
-			Detail: describe(t) + ": expired at GitHub; record dropped with no revoke sent"})
-	}
-}
-
-// retryUnrecorded retries the revoke of each token that never got a
-// record, until it expires. It returns how many are still live. The caller
-// holds m.pass.
-func (m *Manager) retryUnrecorded(ctx context.Context, force bool) (failed int) {
-	m.mu.Lock()
-	recs := make([]store.GHToken, 0, len(m.unrecorded))
-	for _, t := range m.unrecorded {
-		recs = append(recs, t)
-	}
-	m.mu.Unlock()
-	now := m.d.Now()
-	for _, t := range recs {
-		switch {
-		case !now.Before(t.ExpiresAt):
-			m.forget(t.ID)
-		case !force && now.Before(m.retry[t.ID]):
-			failed++
-		default:
-			if ok, _ := m.revoke(ctx, t, "its record could not be written"); !ok {
-				failed++
-			}
-		}
-	}
-	return failed
 }
 
 // pruneChanges forgets each change past its Until whose tokens are all
@@ -252,7 +130,7 @@ func (m *Manager) pruneChanges(now time.Time) {
 	if !slices.ContainsFunc(st.Changes, func(c store.GHChange) bool { return over(c, st.Tokens) }) {
 		return
 	}
-	_ = m.d.Store.UpdateGH(func(s *store.GHState) error {
+	_ = updateGH(m.d.Store, func(s *store.GHState) error {
 		s.Changes = slices.DeleteFunc(s.Changes, func(c store.GHChange) bool { return over(c, s.Tokens) })
 		return nil
 	})
@@ -264,7 +142,7 @@ func (m *Manager) dropIdle() {
 	arm, now := m.d.Arm(), m.d.Now()
 	live := map[string]bool{}
 	for _, c := range m.d.Store.GH().Changes {
-		if changeEnded(c, arm, now) == nil {
+		if m.changeEnded(c, arm, now) == nil {
 			live[ChangeReason(c.ID)] = true
 		}
 	}
@@ -323,10 +201,13 @@ func (m *Manager) LockAll(ctx context.Context) (changed bool, err error) {
 		func(c store.GHChange) bool { return !c.Locked })
 }
 
-// lock marks the selected records Revoking and the selected changes Locked
-// in one write, then revokes the records. With stop set it also stops daily
-// mints until the next arm epoch, for stopKey's project or, with "", for
-// every project.
+// lock ends the selected records and changes, then revokes the records.
+// Serving stops first, in memory: values move to revoking and changes to
+// lockedChanges before the store write that records the lock. A failed
+// write still revokes everything selected, and the lock is returned as
+// unavailable; a pass writes the Locked flags later. With stop set it also
+// stops daily mints until the next arm epoch, for stopKey's project or,
+// with "", for every project.
 func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected func(store.GHToken) bool, lockedChange func(store.GHChange) bool) (changed bool, err error) {
 	// A mint in flight checks the stop inside its record write, so it either
 	// lands before the write below (and is marked there) or is revoked. A
@@ -340,29 +221,57 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 		m.locked[stopKey] = arm.Epoch
 		m.mu.Unlock()
 	}
+	// From the snapshot first, so a failed write below still ends them.
 	var marked []store.GHToken
-	var ended bool
+	var changes []string
+	ended := false
 	cur := m.d.Store.GH()
-	if slices.ContainsFunc(cur.Tokens, selected) || slices.ContainsFunc(cur.Changes, lockedChange) {
-		if err := m.d.Store.UpdateGH(func(s *store.GHState) error {
-			marked, ended = nil, false
+	for _, t := range cur.Tokens {
+		if selected(t) {
+			ended = ended || !t.Revoking
+			marked = append(marked, t)
+		}
+	}
+	for _, c := range cur.Changes {
+		if lockedChange(c) {
+			ended = true
+			changes = append(changes, c.ID)
+		}
+	}
+	m.mu.Lock()
+	for _, id := range changes {
+		m.lockedChanges[id] = true
+	}
+	m.mu.Unlock()
+	m.doomMem(marked)
+	var werr error
+	if len(marked) > 0 || len(changes) > 0 {
+		werr = updateGH(m.d.Store, func(s *store.GHState) error {
 			for i, t := range s.Tokens {
 				if selected(t) {
-					ended = ended || !t.Revoking
 					s.Tokens[i].Revoking = true
-					marked = append(marked, s.Tokens[i])
 				}
 			}
 			for i, c := range s.Changes {
-				if lockedChange(c) {
-					ended = true
+				if slices.Contains(changes, c.ID) || lockedChange(c) {
 					s.Changes[i].Locked = true
 				}
 			}
 			return nil
-		}); err != nil {
-			return changed, &Error{"unavailable", "the GitHub token records could not be written"}
+		})
+	}
+	if werr == nil {
+		m.mu.Lock()
+		for _, id := range changes {
+			delete(m.lockedChanges, id)
 		}
+		m.mu.Unlock()
+		// A record written after the snapshot saw the lock in its admit.
+	} else {
+		m.logWriteFailure("the GitHub lock", werr)
+	}
+	for i := range marked {
+		marked[i].Revoking = true // marked above, or retried by the passes
 	}
 	changed = changed || ended
 	m.pass.Lock()
@@ -376,6 +285,8 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 	failed, waiting := m.revokeAll(ctx, marked, func(store.GHToken) string { return "locked" }, true)
 	m.dropIdle()
 	switch {
+	case werr != nil:
+		return changed, &Error{"unavailable", fmt.Sprintf("the lock could not be recorded; its tokens are no longer served and %d could not be revoked yet", failed+waiting)}
 	case waiting > 0:
 		return changed, &Error{"unavailable", fmt.Sprintf("%s no longer served but cannot be revoked until the seal opens; GitHub ends each within the hour", tokensWord(waiting+failed))}
 	case failed > 0:
