@@ -40,11 +40,12 @@ for _ in $(seq 100); do [[ -s "$TMP/addr" ]] && break; sleep 0.1; done
 [[ -s "$TMP/addr" ]] || { echo "gh_helper: server did not start"; cat "$TMP/server.log"; exit 1; }
 
 # The stub opgate: records what git asked, then answers as the helper does.
+# Only get's non-secret attributes are kept: store and erase carry the password.
 cat > "$TMP/bin/opgate" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$STUB_DIR/args"
-cat >> "$STUB_DIR/stdin"
-[[ "$*" == "gh git-credential get" ]] || exit 0
+if [[ "$*" != "gh git-credential get" ]]; then cat >/dev/null; exit 0; fi
+grep -E '^(protocol|host|path)=' >> "$STUB_DIR/stdin"
 case "$STUB_MODE" in
     token)   printf 'username=x-access-token\npassword=%s\n' "$STUB_TOKEN" ;;
     refuse)  echo "opgate: not_approved: queued for the owner" >&2; echo quit=true ;;
@@ -94,6 +95,9 @@ assert_contains "git passes the host" "$(cat "$STUB_DIR/stdin")" "host=github.co
 assert_absent "no prompt" "$STUB_DIR/asked"
 assert_absent "earlier helpers are reset" "$STUB_DIR/earlier"
 assert_not_contains "token not in git's output" "$OUT" "$TOKEN"
+# git follows a successful get with store, which carries the password.
+assert_contains "git stores after success" "$(cat "$STUB_DIR/args")" "gh git-credential store"
+assert_not_contains "token not captured on disk" "$(grep -rlF -- "$TOKEN" "$STUB_DIR" "$TMP/clone")" "/"
 
 clone refuse
 if [[ $RC != 0 ]]; then ok; else bad "a refused clone succeeded"; fi

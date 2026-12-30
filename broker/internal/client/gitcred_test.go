@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -105,10 +106,34 @@ func TestCredentialWrongHost(t *testing.T) {
 }
 
 func TestCredentialStoreErase(t *testing.T) {
+	// The password is part of the request: it precedes the blank line.
+	in := strings.TrimSuffix(credIn, "\n") + "password=ghs-example\n\n"
 	for _, op := range []string{"store", "erase", "capability"} {
-		r, reqs := cred(t, ghServed, nil, credIn+"password=ghs-example\n", op)
-		if r.code != 0 || r.stdout != "" || r.err != "" || len(reqs) != 0 {
-			t.Errorf("%s: %+v reqs %d", op, r, len(reqs))
+		h := &recordHandler{resp: ghServed}
+		sock := serve(t, h)
+		stdin := strings.NewReader(in)
+		var out, errb bytes.Buffer
+		code := Run([]string{"gh", "git-credential", op}, Env{Stdin: stdin, Stdout: &out, Stderr: &errb, Cwd: project(t),
+			Getenv: func(k string) string { return map[string]string{"OPGATE_SOCKET": sock}[k] }})
+		h.mu.Lock()
+		n := len(h.reqs)
+		h.mu.Unlock()
+		if code != 0 || out.Len() != 0 || errb.Len() != 0 || n != 0 || stdin.Len() != 0 {
+			t.Errorf("%s: code %d stdout %q stderr %q reqs %d unread %d", op, code, out.String(), errb.String(), n, stdin.Len())
+		}
+	}
+}
+
+// Input over the limit is refused whole: the part that fits is never used.
+func TestCredentialOversizedInput(t *testing.T) {
+	prefix := strings.TrimSuffix(credIn, "\n")
+	for name, in := range map[string]string{
+		"many short lines": prefix + strings.Repeat("x=y\n", maxCredentialInput/4),
+		"one long line":    prefix + "x=" + strings.Repeat("y", maxCredentialInput),
+	} {
+		r, reqs := cred(t, ghServed, nil, in, "get")
+		if r.code != 0 || r.stdout != "quit=true\n" || len(reqs) != 0 || !strings.Contains(r.err, "cannot read git's request") {
+			t.Errorf("%s: %+v reqs %d", name, r, len(reqs))
 		}
 	}
 }

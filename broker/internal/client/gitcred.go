@@ -98,14 +98,20 @@ func (s *session) credentialToken(path string) (rpc.Resp, error) {
 }
 
 // credentialInput reads git's key=value lines up to a blank line or the end.
-// A later value of a key replaces an earlier one, as in git.
+// A later value of a key replaces an earlier one, as in git. Input over the
+// limit is an error, so a request is never answered from the part that fit.
 func credentialInput(r io.Reader) (map[string]string, error) {
 	attrs := map[string]string{}
-	sc := bufio.NewScanner(io.LimitReader(r, maxCredentialInput))
+	// One byte past the limit, so reaching it shows there was more.
+	lr := &io.LimitedReader{R: r, N: maxCredentialInput + 1}
+	sc := bufio.NewScanner(lr)
 	for sc.Scan() && sc.Text() != "" {
 		if k, v, ok := strings.Cut(sc.Text(), "="); ok {
 			attrs[k] = v
 		}
+	}
+	if lr.N <= 0 {
+		return attrs, fmt.Errorf("it is over %d bytes", maxCredentialInput)
 	}
 	return attrs, sc.Err()
 }

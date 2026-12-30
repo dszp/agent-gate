@@ -2,8 +2,10 @@ package client
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/url"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 )
@@ -106,6 +109,10 @@ func (s *session) printDraft(remotes []gitRemote, minters map[string]string) err
 	if minter == "" {
 		return fail("not_found", "no remote's owner matches a GitHub minter")
 	}
+	if len(repos) > ghscope.MaxRepos {
+		return fail("bad_request", "the remotes name %d repositories of minter %s; an entry holds at most %d: remove remotes, or write the entry by hand with the repositories you need",
+			len(repos), minter, ghscope.MaxRepos)
+	}
 	var entry struct {
 		GitHub struct {
 			Minter       string            `json:"minter"`
@@ -135,8 +142,14 @@ func readRemotes(cwd string) ([]gitRemote, error) {
 	}
 	// The nearest .git decides the repository, as it does for git.
 	for {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+		_, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err == nil {
 			break
+		}
+		// Only a missing .git sends the search upward: after any other
+		// error, an enclosing repository might not be the one meant.
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fail("unsupported", "cannot look for the git repository: %v", err)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

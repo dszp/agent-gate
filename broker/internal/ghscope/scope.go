@@ -36,8 +36,8 @@ const (
 const SummaryMax = 300
 
 const (
-	maxRaw         = 64 * 1024 // room for maxRepos names of full length
-	maxRepos       = 500       // GitHub's limit for one token
+	maxRaw         = 64 * 1024 // room for MaxRepos names of full length
+	MaxRepos       = 500       // GitHub's limit for one token
 	maxPermissions = 64
 	manyRepos      = 10
 
@@ -151,8 +151,8 @@ func (s Scope) validate() error {
 	switch {
 	case len(s.Repositories) == 0:
 		return badf("scope names no repositories")
-	case len(s.Repositories) > maxRepos:
-		return badf("scope names %d repositories; the limit is %d", len(s.Repositories), maxRepos)
+	case len(s.Repositories) > MaxRepos:
+		return badf("scope names %d repositories; the limit is %d", len(s.Repositories), MaxRepos)
 	case len(s.Permissions) == 0:
 		return badf("scope grants nothing")
 	case len(s.Permissions) > maxPermissions:

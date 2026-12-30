@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -228,6 +229,45 @@ func TestDraftRefusals(t *testing.T) {
 	r = do(t, serve(t, &recordHandler{resp: rpc.Resp{OK: true}}), repo(t, remote("origin", "https://github.com/example-org/x")), nil, "", "gh", "draft")
 	if r.code != rpc.ExitCode("not_found") || !strings.Contains(r.err, "not configured") {
 		t.Errorf("unconfigured: %+v", r)
+	}
+}
+
+// An entry holds at most 500 repositories: a larger draft would be refused
+// by the daemon, so none is printed.
+func TestDraftRepositoryLimit(t *testing.T) {
+	cfg := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(remote(fmt.Sprintf("r%d", i), fmt.Sprintf("https://github.com/example-org/repo-%d", i)))
+		}
+		return b.String()
+	}
+	var want []string
+	for i := range 500 {
+		want = append(want, fmt.Sprintf("repo-%d", i))
+	}
+	checkDraft(t, draft(t, repo(t, cfg(500))), "org", want...)
+	r := draft(t, repo(t, cfg(501)))
+	if r.code != rpc.ExitCode("bad_request") || r.stdout != "" || !strings.Contains(r.err, "501 repositories") ||
+		!strings.Contains(r.err, "at most 500") || !strings.Contains(r.err, "by hand") {
+		t.Errorf("501: code %d stdout %d bytes stderr %q", r.code, len(r.stdout), r.err)
+	}
+}
+
+// A .git that cannot be examined is an error, never a reason to draft from
+// an enclosing repository.
+func TestDraftUnreadableGitEntry(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root is not refused")
+	}
+	sub := filepath.Join(repo(t, remote("origin", "https://github.com/example-org/outer")), "sub")
+	if err := os.Mkdir(sub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(sub, 0o700) })
+	r := draft(t, sub)
+	if r.code == 0 || r.stdout != "" || !strings.Contains(r.err, "permission denied") {
+		t.Errorf("got %+v", r)
 	}
 }
 
