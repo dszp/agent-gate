@@ -60,8 +60,12 @@ func TestGHStateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("github.json mode = %v, %v", info.Mode(), err)
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("github.json mode = %v, want 0600", info.Mode())
 	}
 	boom := errors.New("boom")
 	err = s.UpdateGH(func(g *GHState) error { g.Tokens = nil; return boom })
@@ -133,6 +137,19 @@ func TestAddPendingGHKinds(t *testing.T) {
 		if got := add(none); got.ID == first.ID {
 			t.Errorf("%s: a no-project request merged into a project's row", kind)
 		}
+	}
+
+	// A different window is a different request: merged, it would keep the
+	// first window under the latest reason.
+	long := Pending{Kind: KindGHChange, Project: "/work/w", GHMinter: "personal", Digest: "d1", GHWindow: 12 * time.Hour, Reason: "long"}
+	short := long
+	short.GHWindow, short.Reason = time.Hour, "short"
+	first, second := add(long), add(short)
+	if second.ID == first.ID || second.Count != 1 || second.GHWindow != time.Hour {
+		t.Errorf("a 1h request merged into a 12h row: %+v", second)
+	}
+	if again := add(long); again.ID != first.ID || again.Count != 2 || again.GHWindow != 12*time.Hour || again.Reason != "long" {
+		t.Errorf("identical 12h request did not merge into its own row: %+v", again)
 	}
 
 	rows := s.Pending()

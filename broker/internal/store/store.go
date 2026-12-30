@@ -620,7 +620,7 @@ func (s *Store) AdminRequests() []Pending {
 
 func samePending(a, b Pending) bool {
 	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin || a.CFMinter != b.CFMinter ||
-		a.GHMinter != b.GHMinter || a.GHNoProject != b.GHNoProject {
+		a.GHMinter != b.GHMinter || a.GHNoProject != b.GHNoProject || a.GHWindow != b.GHWindow {
 		return false
 	}
 	if a.Kind == KindAction || a.Kind == KindUnlock {
