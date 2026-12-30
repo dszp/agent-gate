@@ -22,7 +22,7 @@ func sampleGH() GHState {
 		Tokens: []GHToken{{
 			ID: "t1", Minter: "personal", Project: "/work/p", Change: "c1", Mode: "change",
 			ExpiresAt: t0.Add(time.Hour), WindowEnd: t0.Add(2 * time.Hour), GraceUntil: t0.Add(15 * time.Minute),
-			ArmEpoch: 3, AllEpoch: 2, Revoking: true, Digest: "d1", Box: []byte{1, 2, 3},
+			ArmEpoch: 3, AllEpoch: 2, Revoking: true, Digest: "d1", Scope: "contents: write; repository r", Box: []byte{1, 2, 3},
 		}},
 		Changes: []GHChange{{
 			ID: "c1", Project: "/work/p", Minter: "personal", Digest: "d2", Scope: json.RawMessage(`{"k":2}`),

@@ -42,7 +42,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	}
 	m.dropExpired(expired)
 	m.revokeAll(ctx, doomed, func(t store.GHToken) string { return whys[t.ID] }, false)
-	m.retryPending(ctx, false)
+	m.retryPending(ctx, false, "retried")
 	m.pruneChanges(now)
 	m.dropIdle()
 }
@@ -221,34 +221,31 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 		m.locked[stopKey] = arm.Epoch
 		m.mu.Unlock()
 	}
-	// From the snapshot first, so a failed write below still ends them.
-	var marked []store.GHToken
+	// The changes are ended in memory first: from then on a mint for one is
+	// refused in its record write, so the token snapshot below misses none.
 	var changes []string
-	ended := false
-	cur := m.d.Store.GH()
-	for _, t := range cur.Tokens {
-		if selected(t) {
-			ended = ended || !t.Revoking
-			marked = append(marked, t)
-		}
-	}
-	for _, c := range cur.Changes {
+	for _, c := range m.d.Store.GH().Changes {
 		if lockedChange(c) {
-			ended = true
 			changes = append(changes, c.ID)
 		}
 	}
+	afterChangeSnapshot()
 	m.mu.Lock()
 	for _, id := range changes {
 		m.lockedChanges[id] = true
 	}
 	m.mu.Unlock()
+	marked := selectTokens(m.d.Store.GH().Tokens, selected)
+	ended := len(changes) > 0 || slices.ContainsFunc(marked, func(t store.GHToken) bool { return !t.Revoking })
 	m.doomMem(marked)
 	var werr error
 	if len(marked) > 0 || len(changes) > 0 {
+		var inWrite []store.GHToken
 		werr = updateGH(m.d.Store, func(s *store.GHState) error {
+			inWrite = nil
 			for i, t := range s.Tokens {
 				if selected(t) {
+					inWrite = append(inWrite, t)
 					s.Tokens[i].Revoking = true
 				}
 			}
@@ -259,6 +256,16 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 			}
 			return nil
 		})
+		if werr == nil {
+			// Whatever the write found joins the list, by ID.
+			for _, t := range inWrite {
+				if !slices.ContainsFunc(marked, func(x store.GHToken) bool { return x.ID == t.ID }) {
+					ended = ended || !t.Revoking
+					marked = append(marked, t)
+				}
+			}
+			m.doomMem(marked)
+		}
 	}
 	if werr == nil {
 		m.mu.Lock()
@@ -266,9 +273,12 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 			delete(m.lockedChanges, id)
 		}
 		m.mu.Unlock()
-		// A record written after the snapshot saw the lock in its admit.
 	} else {
 		m.logWriteFailure("the GitHub lock", werr)
+		// The in-memory lock stands; a fresh snapshot catches any record
+		// that landed meanwhile.
+		marked = selectTokens(m.d.Store.GH().Tokens, selected)
+		m.doomMem(marked)
 	}
 	for i := range marked {
 		marked[i].Revoking = true // marked above, or retried by the passes
@@ -293,6 +303,21 @@ func (m *Manager) lock(ctx context.Context, stop bool, stopKey string, selected 
 		return changed, &Error{"unavailable", fmt.Sprintf("%s no longer served but could not be revoked yet; the revokes are retried", tokensWord(failed))}
 	}
 	return changed, nil
+}
+
+// afterChangeSnapshot runs in lock between choosing the changes and ending
+// them in memory, where a mint can still commit. A test replaces it to land
+// one there.
+var afterChangeSnapshot = func() {}
+
+func selectTokens(toks []store.GHToken, selected func(store.GHToken) bool) []store.GHToken {
+	var out []store.GHToken
+	for _, t := range toks {
+		if selected(t) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // tokensWord is "1 GitHub token is" or "N GitHub tokens are".

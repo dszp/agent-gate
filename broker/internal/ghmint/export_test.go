@@ -34,3 +34,11 @@ func FailWrites(t *testing.T, err error) (restore func()) {
 	t.Cleanup(restore)
 	return restore
 }
+
+// AfterChangeSnapshot runs f inside lock, after it chose the changes and
+// before it ends them in memory.
+func AfterChangeSnapshot(t *testing.T, f func()) {
+	prev := afterChangeSnapshot
+	afterChangeSnapshot = f
+	t.Cleanup(func() { afterChangeSnapshot = prev })
+}

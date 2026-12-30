@@ -200,23 +200,77 @@ func TestShutdownDrainsInFlightMint(t *testing.T) {
 	}
 }
 
+// A mint stuck in flight cannot use up Shutdown's deadline before the
+// recorded tokens are revoked.
 func TestShutdownTimeoutCountsInFlight(t *testing.T) {
 	r := newRig(t)
 	a := r.approve(projectScope)
+	c := r.addChange("c1", time.Hour)
+	recorded := must[ghmint.Served](t)(r.m.Change(t.Context(), c.ID, project))
 	arrived, release := r.fake.BlockCreate()
 	defer release()
 	done := make(chan error, 1)
 	go func() { _, err := r.m.Daily(t.Context(), a); done <- err }()
 	<-arrived
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
 	if n := r.m.Shutdown(ctx); n != 1 {
 		t.Fatalf("Shutdown reported %d, want the 1 mint in flight", n)
+	}
+	if r.isLive(recorded.Token) {
+		t.Fatal("recorded token live after a Shutdown that timed out waiting")
 	}
 	release()
 	wantWord(t, <-done, "unavailable")
 	if live := r.fake.Live(); len(live) != 0 {
 		t.Fatal("token minted during shutdown is live")
+	}
+}
+
+// A token whose revoke fails at shutdown counts once.
+func TestShutdownCountsDistinctTokens(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	r.fake.FailNext(502)
+	if n := r.m.Shutdown(t.Context()); n != 1 {
+		t.Fatalf("Shutdown reported %d, want 1", n)
+	}
+}
+
+// A change mint that commits while a lock is under way is revoked before
+// the lock returns.
+func TestLockCatchesMintInGap(t *testing.T) {
+	r := newRig(t)
+	c := r.addChange("c1", time.Hour)
+	arrived, release := r.fake.BlockCreate()
+	defer release()
+	done := make(chan error, 1)
+	var served ghmint.Served
+	go func() {
+		var err error
+		served, err = r.m.Change(t.Context(), c.ID, project)
+		done <- err
+	}()
+	<-arrived
+	// The lock has chosen the change but not yet ended it: the mint passes
+	// its admit and commits here, and the lock must still revoke it.
+	var mintErr error
+	ghmint.AfterChangeSnapshot(t, func() {
+		release()
+		mintErr = <-done
+	})
+	if err := r.m.LockChange(t.Context(), c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if mintErr != nil {
+		t.Fatalf("the mint in the gap did not commit: %v", mintErr)
+	}
+	if live := r.fake.Live(); len(live) != 0 {
+		t.Fatalf("token minted during the lock is live (served %q)", served.RecordID)
+	}
+	if len(r.tokens()) != 0 {
+		t.Fatal("record left after the lock")
 	}
 }
 

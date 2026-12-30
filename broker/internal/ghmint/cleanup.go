@@ -7,7 +7,6 @@ import (
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/ghbox"
-	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
 
@@ -56,7 +55,7 @@ func (m *Manager) SealOpened(ctx context.Context) {
 		v, err := ghbox.Open(priv, t.Box)
 		if err != nil {
 			m.d.Log(audit.Event{Type: "gh-revoke", Result: "failed", Project: t.Project,
-				Detail: m.label(t) + ": its revocation record could not be opened; GitHub ends it at its expiry"})
+				Detail: label(t) + ": its revocation record could not be opened; GitHub ends it at its expiry"})
 			continue
 		}
 		doomed := t
@@ -74,20 +73,37 @@ func (m *Manager) SealOpened(ctx context.Context) {
 }
 
 // Shutdown revokes every token in memory before a clean stop. From its
-// start nothing more is minted or served; it waits, as long as ctx allows,
-// for each mint in flight to record or revoke its token. It returns how
-// many tokens may still be live: failed revokes, plus mints still in flight
-// when ctx ended. A record from an earlier run, whose value is not in
-// memory, is left for the next SealOpened.
+// start nothing more is minted or served. It first revokes what is already
+// recorded, so waiting on a slow mint cannot use up ctx before that; then
+// it waits, as long as ctx allows, for each mint in flight to record or
+// revoke its token, and revokes whatever else is left. It returns how many
+// distinct tokens may still be live: those whose revoke failed, plus mints
+// still in flight when ctx ended. A record from an earlier run, whose value
+// is not in memory, is left for the next SealOpened.
 func (m *Manager) Shutdown(ctx context.Context) int {
 	m.mu.Lock()
 	m.stopped = true
 	m.mu.Unlock()
+	m.revokeInMemory(ctx, true)
 	drained := m.drain(ctx)
 	if drained {
 		defer m.gate.Unlock()
+		m.revokeInMemory(ctx, false)
 	}
-	toks := m.d.Store.GH().Tokens
+	m.mu.Lock()
+	left := len(m.values) + len(m.revoking)
+	m.mu.Unlock()
+	if !drained {
+		left += int(m.inflight.Load())
+	}
+	return left
+}
+
+// revokeInMemory ends every servable token and revokes it, once. With
+// retry it also retries every token already waiting to be revoked;
+// without, a revoke that just failed is not tried again.
+func (m *Manager) revokeInMemory(ctx context.Context, retry bool) {
+	toks := m.d.Store.GH().Tokens // never read under m.mu
 	var live []store.GHToken
 	m.mu.Lock()
 	for _, t := range toks {
@@ -98,12 +114,15 @@ func (m *Manager) Shutdown(ctx context.Context) int {
 	m.mu.Unlock()
 	m.pass.Lock()
 	defer m.pass.Unlock()
-	failed, _ := m.revokeAll(ctx, live, func(store.GHToken) string { return "opgate is stopping" }, true)
-	failed += m.retryPending(ctx, true)
-	if !drained {
-		failed += int(m.inflight.Load())
+	m.doomMem(live)
+	m.markRevoking(live)
+	if retry {
+		m.retryPending(ctx, true, "opgate is stopping")
+		return
 	}
-	return failed
+	for _, t := range live {
+		m.revoke(ctx, t, "opgate is stopping")
+	}
 }
 
 // drain takes the gate exclusively, which waits out every mint in flight,
@@ -218,7 +237,7 @@ func (m *Manager) revoke(ctx context.Context, t store.GHToken, why string) (ok, 
 // no longer accepts the token, the record and the value go; on failure
 // both stay and the failure is audited. The caller holds m.pass.
 func (m *Manager) revokeValue(ctx context.Context, t store.GHToken, v, why string) bool {
-	event := audit.Event{Type: "gh-revoke", Result: "ok", Project: t.Project, Detail: m.label(t) + ": " + why}
+	event := audit.Event{Type: "gh-revoke", Result: "ok", Project: t.Project, Detail: label(t) + ": " + why}
 	err := m.d.API.Revoke(ctx, v)
 	if err != nil && !tokenGone(err) {
 		event.Result, event.Detail = "failed", event.Detail+"; revoke failed: "+scrub(err.Error(), v)
@@ -234,35 +253,13 @@ func (m *Manager) revokeValue(ctx context.Context, t store.GHToken, v, why strin
 	return true
 }
 
-// label names a token for the audit log with its scope: from memory for a
-// token this run minted, else from the approval or change it was minted
-// from while that still has its digest. Never the value.
-func (m *Manager) label(t store.GHToken) string {
-	m.mu.Lock()
-	sum, ok := m.summaries[t.ID]
-	m.mu.Unlock()
-	if !ok {
-		sum = recordedSummary(m.d.Store.GH(), t)
+// label names a token for the audit log with its scope, never its value.
+func label(t store.GHToken) string {
+	sum := t.Scope
+	if sum == "" {
+		sum = "not recorded"
 	}
 	return describe(t) + "; scope " + sum
-}
-
-func recordedSummary(st store.GHState, t store.GHToken) string {
-	var raw []byte
-	switch t.Mode {
-	case ModeDaily:
-		if i := slices.IndexFunc(st.Scopes, func(a store.GHScopeApproval) bool { return a.Project == t.Project }); i >= 0 && st.Scopes[i].Digest == t.Digest {
-			raw = st.Scopes[i].Scope
-		}
-	case ModeChange:
-		if i := slices.IndexFunc(st.Changes, func(c store.GHChange) bool { return c.ID == t.Change }); i >= 0 && st.Changes[i].Digest == t.Digest {
-			raw = st.Changes[i].Scope
-		}
-	}
-	if s, err := ghscope.Parse(raw); raw != nil && err == nil {
-		return ghscope.Summary(ghscope.Lines(s))
-	}
-	return "no longer on record (digest " + t.Digest + ")"
 }
 
 // forget drops a revoked token's record and value. If the record cannot
@@ -281,7 +278,6 @@ func (m *Manager) forget(id string) {
 	m.mu.Lock()
 	delete(m.values, id)
 	delete(m.revoking, id)
-	delete(m.summaries, id)
 	m.mu.Unlock()
 	delete(m.retry, id)
 }
@@ -306,10 +302,9 @@ func (m *Manager) dropExpired(recs []store.GHToken) {
 	}
 	for _, t := range recs {
 		m.d.Log(audit.Event{Type: "gh-revoke", Result: "dropped", Project: t.Project,
-			Detail: m.label(t) + ": expired at GitHub; record dropped with no revoke sent"})
+			Detail: label(t) + ": expired at GitHub; record dropped with no revoke sent"})
 		m.mu.Lock()
 		delete(m.revoking, t.ID)
-		delete(m.summaries, t.ID)
 		m.mu.Unlock()
 		delete(m.retry, t.ID)
 	}
@@ -318,7 +313,7 @@ func (m *Manager) dropExpired(recs []store.GHToken) {
 // retryPending retries every token waiting in revoking, until it is
 // revoked or expires. It returns how many are still live. The caller holds
 // m.pass.
-func (m *Manager) retryPending(ctx context.Context, force bool) (failed int) {
+func (m *Manager) retryPending(ctx context.Context, force bool, why string) (failed int) {
 	m.mu.Lock()
 	recs := make([]store.GHToken, 0, len(m.revoking))
 	for _, p := range m.revoking {
@@ -333,7 +328,7 @@ func (m *Manager) retryPending(ctx context.Context, force bool) (failed int) {
 		case !force && now.Before(m.retry[t.ID]):
 			failed++
 		default:
-			if ok, _ := m.revoke(ctx, t, "retried"); !ok {
+			if ok, _ := m.revoke(ctx, t, why); !ok {
 				failed++
 			}
 		}

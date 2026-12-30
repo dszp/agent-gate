@@ -94,6 +94,36 @@ func TestSealOpenedRecoveredNeverServed(t *testing.T) {
 	}
 }
 
+// After a crash, a token whose approval is gone is still audited with
+// the scope it granted.
+func TestRecoveryAuditAfterApprovalRemoved(t *testing.T) {
+	r := newRig(t)
+	a := r.approve(projectScope)
+	s := must[ghmint.Served](t)(r.m.Daily(t.Context(), a))
+	if rec, _ := r.record(s.RecordID); !strings.Contains(rec.Scope, "repository example-repo") {
+		t.Fatalf("record scope = %q", rec.Scope)
+	}
+	r.build() // crash
+	if err := r.st.UpdateGH(func(g *ghStateAlias) error { g.Scopes = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r.m.SealOpened(t.Context())
+	if r.isLive(s.Token) {
+		t.Fatal("token not revoked")
+	}
+	var detail string
+	for _, e := range r.eventsCopy() {
+		if e.Type == "gh-revoke" && e.Result == "ok" {
+			detail = e.Detail
+		}
+	}
+	for _, want := range []string{"repository example-repo", "contents: write", "expires 2026-12-30T", s.RecordID} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("recovery revoke event lacks %q: %s", want, detail)
+		}
+	}
+}
+
 func TestAuditNoTokenValue(t *testing.T) {
 	r := newRig(t)
 	a := r.approve(projectScope)

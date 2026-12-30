@@ -178,14 +178,14 @@ type mintReq struct {
 // ended window overtook while it was minted, is revoked and not served.
 func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	rec := r.rec
-	label := fmt.Sprintf("minter %s, %s token", rec.Minter, rec.Mode)
+	what := fmt.Sprintf("minter %s, %s token", rec.Minter, rec.Mode)
 	if rec.Change != "" {
-		label += ", change " + rec.Change
+		what += ", change " + rec.Change
 	}
 	summary := ghscope.Summary(ghscope.Lines(r.scope))
 	event := audit.Event{Type: "gh-mint", Project: rec.Project}
 	fail := func(e *Error) (Served, error) {
-		event.Result, event.Word, event.Detail = "failed", e.Word, label+" ("+summary+"): "+e.Detail
+		event.Result, event.Word, event.Detail = "failed", e.Word, what+" ("+summary+"): "+e.Detail
 		m.d.Log(event)
 		return Served{}, e
 	}
@@ -223,12 +223,11 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 		m.setLastMintError(rec.Minter, ge.Word+": "+ge.Detail)
 		return fail(ge)
 	}
-	rec.ID, rec.ExpiresAt = newRecordID(), tok.ExpiresAt
+	rec.ID, rec.ExpiresAt, rec.Scope = newRecordID(), tok.ExpiresAt, summary
 	m.mu.Lock()
 	m.values[rec.ID] = tok.Value
-	m.summaries[rec.ID] = summary
 	m.mu.Unlock()
-	event.Result, event.Detail = "ok", describe(rec)+" ("+summary+")"
+	event.Result, event.Detail = "ok", label(rec)
 	m.d.Log(event)
 
 	box, err := ghbox.Seal(pub, []byte(tok.Value))

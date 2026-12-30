@@ -124,9 +124,7 @@ type Manager struct {
 	// ones whose record could not be written. A pass retries each until it
 	// is revoked and its record removed, or it has expired.
 	revoking map[string]pending
-	// summaries holds each minted token's scope summary, for the audit log.
-	summaries map[string]string
-	turns     map[string]chan struct{} // one mint at a time per project or change
+	turns    map[string]chan struct{} // one mint at a time per project or change
 	// locked holds the arm epoch under which a lock stopped daily mints, by
 	// project; "" is every project. A new arm epoch lifts it.
 	locked map[string]uint64
@@ -155,7 +153,7 @@ func New(d Deps) *Manager {
 	}
 	return &Manager{d: d, loaded: map[string][]byte{}, holds: map[string]map[string]struct{}{},
 		values: map[string]string{}, turns: map[string]chan struct{}{}, locked: map[string]uint64{},
-		revoking: map[string]pending{}, summaries: map[string]string{}, lockedChanges: map[string]bool{},
+		revoking: map[string]pending{}, lockedChanges: map[string]bool{},
 		retry: map[string]time.Time{}}
 }
 

@@ -32,7 +32,11 @@ type GHToken struct {
 	// served.
 	Revoking bool
 	Digest   string
-	Box      []byte
+	// Scope is the non-secret summary of what the token grants
+	// (ghscope.Summary, at most 300 bytes), for the audit log after the
+	// approval or change it came from is gone.
+	Scope string
+	Box   []byte
 }
 
 // GHChange is an approved per-change request: tokens for Scope are minted as
