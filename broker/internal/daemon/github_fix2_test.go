@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dszp/agent-gate/broker/internal/ghapi/ghfake"
 	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/rpc"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -57,9 +58,10 @@ func TestGHRedefinedRemoteLosesDailyApproval(t *testing.T) {
 	})
 }
 
-// A store failure while recording a withdrawal fails the reload: the old
-// remote is not replaced, so no machine under its name can use its change,
-// and the change and token it held are already ended in memory.
+// A store failure while recording a withdrawal rejects the whole reload
+// before any of its effects: the old remote stays configured and keeps its
+// change, and another change in the same config (the arm tier, whose change
+// locks the daily arm) is not applied either.
 func TestGHWithdrawalStoreFailureFailsReload(t *testing.T) {
 	f, fake := ghFixture(t)
 	ghEnrol(t, f)
@@ -73,9 +75,15 @@ func TestGHWithdrawalStoreFailureFailsReload(t *testing.T) {
 		t.Fatalf("remote change token: %+v", got)
 	}
 	tok := got.Values["token"]
+	f.arm()
+	cfg, err := os.ReadFile(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, f.cfg, string(cfg)+"\n[tier.arm]\ndefault = \"2h\"\nmax = \"24h\"\n", 0600)
 	old := ghUpdate
 	ghUpdate = func(*store.Store, func(*store.GHState) error) error { return errors.New("disk full") }
-	err := redefineRemote(t, f)
+	err = redefineRemote(t, f)
 	ghUpdate = old
 	if err == nil {
 		t.Fatal("the reload succeeded though the withdrawal was not recorded")
@@ -85,16 +93,64 @@ func TestGHWithdrawalStoreFailureFailsReload(t *testing.T) {
 	for _, x := range f.b.cfg.Remotes {
 		labels = append(labels, x.Label)
 	}
+	until, _, _ := f.b.grants.ArmState()
 	f.b.mu.Unlock()
 	if !slices.Equal(labels, []string{"Mac (Xcode)"}) {
 		t.Fatalf("remotes after the failed reload: %v", labels)
 	}
+	if until.IsZero() {
+		t.Fatal("the rejected config's arm tier change locked the daily arm")
+	}
+	again := ghCallAs(t, f, uid, rpc.Req{Op: "gh-token", Args: []string{"change", r.RequestID}}, false)
+	if !again.OK || again.Values["token"] != tok || !live(fake, tok) {
+		t.Fatalf("the rejected reload ended the still-configured remote's change: %+v", again)
+	}
+	if c := f.b.store.GH().Changes; len(c) != 1 || c[0].Locked {
+		t.Fatalf("the rejected reload locked the change: %+v", c)
+	}
+}
+
+// A remote re-defined while the broker was stopped (no reload to compare
+// against) inherits nothing: its approval and change are bound to the old
+// entry, so gh-token asks again, the change is locked, and nothing mints.
+func TestGHRemoteRedefinedAcrossRestart(t *testing.T) {
+	f, fake := ghScopeFixture(t, ghProjectScope)
+	mapRemote(t, f)
+	uid := os.Getuid()
+	wantWord(t, ghCallAs(t, f, uid, rpc.Req{Op: "gh-token"}, true), "not_approved")
+	ghApprove(t, f, ghRows(f, store.KindGHScope)[0])
+	r := ghCallAs(t, f, uid, rpc.Req{Op: "gh-request", Args: []string{"personal", "1"}, Stdin: []byte(`{"repositories":["new-repo"],"permissions":{"contents":"read"}}`)}, false)
+	wantWord(t, r, "not_approved")
+	ghApprove(t, f, ghRows(f, store.KindGHChange)[0])
+	if s, c := f.b.store.GH().Scopes, f.b.store.GH().Changes; len(s) != 1 || s[0].OriginBind == "" || len(c) != 1 || c[0].OriginBind == "" {
+		t.Fatalf("approvals not bound to the remote entry: %+v %+v", s, c)
+	}
+	// The old machine also leaves a change request pending.
+	wantWord(t, ghCallAs(t, f, uid, rpc.Req{Op: "gh-request", Args: []string{"personal", "2"}, Stdin: []byte(`{"repositories":["new-repo"],"permissions":{"contents":"read"}}`)}, false), "not_approved")
+	oldRow := ghRows(f, store.KindGHChange)[0]
+	// Stand in for a restart with the edited config: publish the new entry
+	// without the live-reload withdrawal.
+	f.b.mu.Lock()
+	cfg := *f.b.cfg
+	cfg.Remotes = slices.Clone(cfg.Remotes)
+	cfg.Remotes[0].Label = "Another Mac"
+	f.b.cfg, f.b.remotes = &cfg, remoteMap(cfg.Remotes)
+	f.b.mu.Unlock()
+	f.arm()
+	creates := posts(fake)
+	wantWord(t, ghCallAs(t, f, uid, rpc.Req{Op: "gh-token"}, true), "not_approved")
 	wantWord(t, ghCallAs(t, f, uid, rpc.Req{Op: "gh-token", Args: []string{"change", r.RequestID}}, false), "locked")
-	eventually(t, "the change token stayed live after the failed withdrawal", func() bool { return !live(fake, tok) })
-	eventually(t, "the change's lock was not recorded", func() bool {
-		c := f.b.store.GH().Changes
-		return len(c) == 1 && c[0].Locked
-	})
+	if n := posts(fake); n != creates {
+		t.Fatalf("%d tokens minted for the re-defined remote", n-creates)
+	}
+	// Approving the old machine's pending request is refused, and the
+	// new machine's request does not merge into the old one's.
+	if err := ghApply(f, f.key(), nil, ghDecision(oldRow)); err == nil || !strings.Contains(err.Error(), "must ask again") {
+		t.Fatalf("approving the old machine's request: %v", err)
+	}
+	if rows := ghRows(f, store.KindGHScope); len(rows) != 1 || rows[0].OriginBind == f.b.store.GH().Scopes[0].OriginBind {
+		t.Fatalf("the new machine's request was merged into the old one's: %+v", rows)
+	}
 }
 
 // A refused request audits no more of its caller-chosen scope than the
@@ -134,4 +190,15 @@ func TestGHRefusalAuditBounded(t *testing.T) {
 			}
 		}
 	}
+}
+
+// posts counts the token creates the fake received.
+func posts(fake *ghfake.Server) int {
+	n := 0
+	for _, c := range fake.Calls() {
+		if strings.HasPrefix(c, "POST ") && strings.HasSuffix(c, "/access_tokens") {
+			n++
+		}
+	}
+	return n
 }

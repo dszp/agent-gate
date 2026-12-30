@@ -85,7 +85,7 @@ func (b *broker) ghRequestOp(caller audit.Caller, entry config.Remote, req rpc.R
 	}
 	// Sensitive: a token grant is shown and sorted like a sensitive request.
 	row, err := b.store.AddPending(store.Pending{Kind: store.KindGHChange, Project: key, GHMinter: minter, GHScope: canonical,
-		GHWindow: window, GHNoProject: noProject, Digest: digest, Origin: caller.Remote, Reason: req.Reason, DenyKey: denyKey, Sensitive: true})
+		GHWindow: window, GHNoProject: noProject, Digest: digest, Origin: caller.Remote, OriginBind: originBind(entry), Reason: req.Reason, DenyKey: denyKey, Sensitive: true})
 	if err != nil {
 		if errors.Is(err, store.ErrPendingFull) {
 			return failure("unavailable", "approval queue is full")
@@ -168,6 +168,9 @@ func (b *broker) ghChangeOp(ctx context.Context, caller audit.Caller, entry conf
 	// learns nothing about it, not even from the audit log.
 	ev.GH = &audit.GH{Minter: c.Minter, Change: id, Mode: ghmint.ModeChange}
 	ghmint.ScopeAudit(ev.GH, c.Scope)
+	if c.OriginBind != originBind(entry) {
+		return failure("locked", "the GitHub change "+id+" was approved for another machine configured under this remote's name; request it again")
+	}
 	if repo != "" {
 		s, err := ghscope.Parse(c.Scope)
 		if err != nil {

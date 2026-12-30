@@ -102,6 +102,11 @@ type Pending struct {
 	// request never stands in for a remote one.
 	Origin      string `json:",omitempty"`
 	VerifiedRef bool   `json:",omitempty"`
+	// OriginBind is the digest of the [remote.*] entry (name, UID, label)
+	// Origin had when it asked; "" for a local caller. A remote defined
+	// under the same name with another entry, even while the broker was
+	// stopped, does not match and inherits nothing.
+	OriginBind string `json:",omitempty"`
 	// Facts are broker-built, labelled values describing what an action
 	// does (a git tag's name, object, tagger and message), shown apart
 	// from the agent's Reason.
@@ -619,7 +624,7 @@ func (s *Store) AdminRequests() []Pending {
 }
 
 func samePending(a, b Pending) bool {
-	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin || a.CFMinter != b.CFMinter ||
+	if a.Admin != nil || b.Admin != nil || a.Kind != b.Kind || a.Project != b.Project || a.Account != b.Account || a.Digest != b.Digest || a.Origin != b.Origin || a.OriginBind != b.OriginBind || a.CFMinter != b.CFMinter ||
 		a.GHMinter != b.GHMinter || a.GHNoProject != b.GHNoProject || a.GHWindow != b.GHWindow {
 		return false
 	}

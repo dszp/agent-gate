@@ -96,7 +96,7 @@ func (m *Manager) staleWhy(st store.GHState, t store.GHToken, arm ArmState, now 
 			return "locked or re-armed since the mint"
 		case m.lockedFor(t.Project, arm):
 			return "locked"
-		case m.approvalMatches(st, t.Project, t.Minter, t.Digest) != nil:
+		case m.approvalMatches(st, t.Project, t.Minter, t.Digest, t.OriginBind) != nil:
 			return "its approved scope was revoked or changed"
 		}
 	case ModeChange:

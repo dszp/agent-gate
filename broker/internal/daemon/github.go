@@ -269,6 +269,9 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 		}
 		ev.GH = ghRequestedAudit(r.scope, ghmint.ModeDaily)
 		approved, found := b.ghApproval(p.Root)
+		// An approval granted to another machine configured under this
+		// remote's name is none of this caller's: it asks as if new.
+		found = found && approved.OriginBind == originBind(entry)
 		// An approval granted against another installation than the minter
 		// points at now is not this scope's approval: it is asked again.
 		if found && approved.Digest == r.digest && b.ghIdentityMatches(approved.Minter, approved.Identity) {
@@ -309,7 +312,7 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 		}
 		// Sensitive: a token grant is shown and sorted like a sensitive request.
 		pending := store.Pending{Kind: store.KindGHScope, Project: p.Root, GHMinter: r.scope.Minter, GHScope: r.canonical,
-			Digest: r.digest, Origin: caller.Remote, Reason: req.Reason, DenyKey: denyKey, Sensitive: true}
+			Digest: r.digest, Origin: caller.Remote, OriginBind: originBind(entry), Reason: req.Reason, DenyKey: denyKey, Sensitive: true}
 		if wait > 0 {
 			pending.Waiting = 1
 		}
@@ -406,13 +409,13 @@ func (b *broker) ghCurrent(recordID string) (store.GHToken, bool) {
 // ghStatus lists the live GitHub tokens minted for origin (a remote's name,
 // "" for this host): a caller sees its own, never another's. Values are
 // never in the records. configured is false when no minter is set up.
-func (b *broker) ghStatus(origin string) (configured bool, fallback string, out []rpc.GHStatus) {
+func (b *broker) ghStatus(origin, bind string) (configured bool, fallback string, out []rpc.GHStatus) {
 	cfg := b.ghCfg.Load()
 	if !cfg.Active() {
 		return false, "", nil
 	}
 	for _, t := range b.gh.Snapshot().Tokens {
-		if t.Origin != origin {
+		if t.Origin != origin || t.OriginBind != bind {
 			continue
 		}
 		out = append(out, rpc.GHStatus{Kind: t.Mode, Project: strings.TrimPrefix(t.Project, "remote:"+origin+":"), Change: t.Change,

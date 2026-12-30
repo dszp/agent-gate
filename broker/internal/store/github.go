@@ -18,6 +18,11 @@ type GHScopeApproval struct {
 	ApprovedAt                      time.Time
 	Passkey                         string
 	Identity                        GHIdentity
+	// OriginBind is the digest of the [remote.*] entry (name, UID, label)
+	// Origin had when it asked; "" for a local caller. A remote defined
+	// under the same name with another entry, even while the broker was
+	// stopped, does not match and inherits nothing.
+	OriginBind string `json:",omitempty"`
 }
 
 // GHToken is an installation token the broker still tracks. The token value
@@ -43,6 +48,9 @@ type GHToken struct {
 	// repository and permission even when Scope is cut short.
 	Canonical json.RawMessage `json:",omitempty"`
 	Box       []byte
+	// OriginBind is the OriginBind of the approval or change the token
+	// was minted from.
+	OriginBind string `json:",omitempty"`
 }
 
 // GHIdentity is the minter identity an approval or a change was granted
@@ -75,6 +83,8 @@ type GHChange struct {
 	Locked                              bool
 	MintError                           string
 	Identity                            GHIdentity
+	// OriginBind is as for GHScopeApproval.
+	OriginBind string `json:",omitempty"`
 }
 
 // GHMinterStatus is the last verification result for one configured minter,

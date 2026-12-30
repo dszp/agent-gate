@@ -281,7 +281,7 @@ func (b *broker) Handle(ctx context.Context, caller audit.Caller, req rpc.Req, m
 		resp := rpc.Resp{OK: true, Status: &s, ItemKinds: kinds, ItemModes: modes, PageURL: page}
 		// Reads the store and the clock only: no network, no b.mu.
 		resp.CFConfigured, resp.CF = b.cfStatus(caller.Remote)
-		resp.GHConfigured, resp.GHFallback, resp.GH = b.ghStatus(caller.Remote)
+		resp.GHConfigured, resp.GHFallback, resp.GH = b.ghStatus(caller.Remote, originBind(entry))
 		if resp.CFConfigured && caller.Remote == "" {
 			// Like the page, which shows the count on this host's tab only.
 			resp.CFCleanup = b.cf.AwaitingCleanup()

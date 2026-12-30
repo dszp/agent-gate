@@ -55,11 +55,11 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval, withdr
 	}
 	// The caller's copy of the approval may be stale: a cached token is
 	// served only while the stored approval is still the one it was made for.
-	if e := m.approvalMatches(m.d.Store.GH(), a.Project, a.Minter, a.Digest); e != nil {
+	if e := m.approvalMatches(m.d.Store.GH(), a.Project, a.Minter, a.Digest, a.OriginBind); e != nil {
 		return Served{}, e
 	}
 	cur, s, found, fresh := m.current(func(t store.GHToken) bool {
-		return t.Mode == ModeDaily && t.Project == a.Project && t.Minter == a.Minter && t.Digest == a.Digest &&
+		return t.Mode == ModeDaily && t.Project == a.Project && t.Minter == a.Minter && t.Digest == a.Digest && t.OriginBind == a.OriginBind &&
 			t.ArmEpoch == arm.Epoch && t.AllEpoch == arm.AllEpoch
 	}, arm.Until)
 	if fresh {
@@ -74,7 +74,7 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval, withdr
 	}
 	req := mintReq{
 		rec: store.GHToken{Minter: a.Minter, Project: a.Project, Origin: a.Origin, Mode: ModeDaily,
-			WindowEnd: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, Digest: a.Digest},
+			WindowEnd: arm.Until, ArmEpoch: arm.Epoch, AllEpoch: arm.AllEpoch, Digest: a.Digest, OriginBind: a.OriginBind},
 		scope:      scope,
 		withdrawal: withdrawal,
 		admit: func(s *store.GHState) *Error {
@@ -83,7 +83,7 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval, withdr
 				!m.d.Now().Before(now.Until) || m.lockedFor(a.Project, now) {
 				return &Error{"locked", "the daily arm ended or GitHub tokens were locked while the token was minted"}
 			}
-			return m.approvalMatches(*s, a.Project, a.Minter, a.Digest)
+			return m.approvalMatches(*s, a.Project, a.Minter, a.Digest, a.OriginBind)
 		},
 	}
 	if found {
@@ -102,10 +102,12 @@ var afterValueStored = func() {}
 // one a token was minted, or is about to be, from. Serving, minting and the
 // passes all ask it, so the three cannot disagree. An approval granted
 // against another installation than the minter is configured as now is no
-// longer the one approved.
-func (m *Manager) approvalMatches(st store.GHState, project, minter, digest string) *Error {
+// longer the one approved, nor is one granted to another remote entry than
+// the token's or the caller's (originBind; the daemon checks the caller's
+// current entry before it asks).
+func (m *Manager) approvalMatches(st store.GHState, project, minter, digest, originBind string) *Error {
 	i := slices.IndexFunc(st.Scopes, func(x store.GHScopeApproval) bool { return x.Project == project })
-	if i < 0 || st.Scopes[i].Digest != digest || st.Scopes[i].Minter != minter {
+	if i < 0 || st.Scopes[i].Digest != digest || st.Scopes[i].Minter != minter || st.Scopes[i].OriginBind != originBind {
 		return &Error{"scope_changed", "the approved GitHub scope of this project changed or was revoked"}
 	}
 	if !m.identityMatches(minter, st.Scopes[i].Identity) {

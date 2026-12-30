@@ -667,6 +667,20 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	if err != nil {
 		return err
 	}
+	// A remote whose [remote.*] entry is removed or changed is withdrawn,
+	// so a machine later configured under the same name inherits nothing.
+	withdrawn := map[string]bool{}
+	for _, r := range b.cfg.Remotes {
+		if !slices.Contains(cfg.Remotes, r) {
+			withdrawn[r.Name] = true
+		}
+	}
+	// Its GitHub access ends first: the store write can fail, and a failure
+	// must reject the reload before any of its other effects (SSH
+	// reconciliation, the PRF switch, grant locks, cancelled requests).
+	if err := b.withdrawRemoteGH(withdrawn); err != nil {
+		return err
+	}
 	if err = b.reconcileSSH(items, func() error {
 		if cfg.RequirePRF && !b.seal.RequirePRFEnabled() {
 			if err := b.prfTransitionReady(); err != nil {
@@ -717,21 +731,11 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 		}
 	}
 	// A remote window ends when the open tier changes, as this host's does,
-	// and when its [remote.*] entry is removed or changed, so a machine
-	// later configured under the same name does not inherit the window.
-	withdrawn := map[string]bool{}
+	// and when the remote is withdrawn.
 	for _, r := range b.cfg.Remotes {
-		if !slices.Contains(cfg.Remotes, r) {
-			withdrawn[r.Name] = true
-		}
 		if b.cfg.Tiers["open"] != cfg.Tiers["open"] || withdrawn[r.Name] {
 			b.grants.Lock(grants.OpenTier(r.Name))
 		}
-	}
-	// GitHub access of a withdrawn remote ends before the new remote set is
-	// published; a failure to record that fails the reload.
-	if err := b.withdrawRemoteGH(withdrawn); err != nil {
-		return err
 	}
 	if b.cfg.PushoverUser != cfg.PushoverUser || b.cfg.NotifyMax != cfg.NotifyMax || b.cfg.NotifyWindow != cfg.NotifyWindow {
 		b.pusher = b.newPusher(cfg)

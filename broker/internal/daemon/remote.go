@@ -1,10 +1,13 @@
 package daemon
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/user"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,6 +50,29 @@ func (b *broker) remoteFor(uid int) (config.Remote, bool) {
 // merges a row. A zero entry is a local caller and is never revoked.
 func (b *broker) remoteRevoked(entry config.Remote) bool {
 	return entry != (config.Remote{}) && b.remotes[entry.UID] != entry
+}
+
+// originBind is the digest of a caller's remote entry, stored with what
+// GitHub grants it (store.GHScopeApproval.OriginBind and the like) and
+// required to match when serving: a machine configured under a name once
+// used by another, even while the broker was stopped, has another entry
+// and inherits nothing. A local caller (zero entry) binds to "".
+func originBind(entry config.Remote) string {
+	if entry == (config.Remote{}) {
+		return ""
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q\x00%d\x00%q", entry.Name, entry.UID, entry.Label))
+	return hex.EncodeToString(sum[:])
+}
+
+// remoteEntry returns the remote currently configured as name. The caller
+// holds b.mu.
+func (b *broker) remoteEntry(name string) (config.Remote, bool) {
+	i := slices.IndexFunc(b.cfg.Remotes, func(r config.Remote) bool { return r.Name == name })
+	if i < 0 {
+		return config.Remote{}, false
+	}
+	return b.cfg.Remotes[i], true
 }
 
 // errRemoteRevoked is the refusal for remoteRevoked.

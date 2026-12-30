@@ -91,6 +91,15 @@ func (b *broker) prepareGH(ctx context.Context, plan *applyPlan) error {
 		if err != nil {
 			return err
 		}
+		// The machine that asked must still be the one configured under
+		// its remote name.
+		if row.Origin != "" {
+			if e, ok := b.remoteEntry(row.Origin); !ok || originBind(e) != row.OriginBind {
+				return fmt.Errorf("remote %s is no longer configured as the machine that asked; it must ask again", row.Origin)
+			}
+		} else if row.OriginBind != "" {
+			return errGHChanged
+		}
 		if _, ok := held[d.Minter]; !ok {
 			// Hold reasons are a set: the row ID keeps this one ours.
 			reason := "approve " + d.ID
@@ -184,7 +193,8 @@ func (b *broker) commitGH(plan *applyPlan) error {
 			if a.d.Kind == "change" {
 				c := store.GHChange{ID: a.d.ID, Project: a.d.Project, Origin: a.row.Origin, Minter: a.d.Minter, Digest: a.d.Digest,
 					Scope: a.scope, Window: a.d.Window, ApprovedAt: now, Until: now.Add(a.d.Window).Truncate(time.Second),
-					Passkey: plan.pk.ID, NoProject: a.row.GHNoProject, AllEpoch: allEpoch, Identity: a.identity}
+					Passkey: plan.pk.ID, NoProject: a.row.GHNoProject, AllEpoch: allEpoch, Identity: a.identity,
+					OriginBind: a.row.OriginBind}
 				s.Changes = append(s.Changes, c)
 				changes = append(changes, c)
 				events = append(events, audit.Event{Type: "gh-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
@@ -193,7 +203,8 @@ func (b *broker) commitGH(plan *applyPlan) error {
 			}
 			s.Scopes = slices.DeleteFunc(s.Scopes, func(x store.GHScopeApproval) bool { return x.Project == a.d.Project })
 			s.Scopes = append(s.Scopes, store.GHScopeApproval{Project: a.d.Project, Origin: a.row.Origin, Minter: a.d.Minter,
-				Digest: a.d.Digest, Scope: a.scope, ApprovedAt: now, Passkey: plan.pk.ID, Identity: a.identity})
+				Digest: a.d.Digest, Scope: a.scope, ApprovedAt: now, Passkey: plan.pk.ID, Identity: a.identity,
+				OriginBind: a.row.OriginBind})
 			events = append(events, audit.Event{Type: "gh-scope-approve", Result: "ok", Passkey: plan.pk.ID, Project: a.d.Project,
 				Detail: a.d.ID, GH: a.audit(&audit.GH{Minter: a.d.Minter, Scope: a.summary, Mode: ghmint.ModeDaily})})
 		}

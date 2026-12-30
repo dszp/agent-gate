@@ -285,22 +285,23 @@ func ghStatusLine(st store.GHMinterStatus) string {
 // withdrawRemoteGH ends everything GitHub granted each remote the config
 // withdrew or re-defined: its scope approvals, tokens and changes, so a
 // machine later defined under the same name inherits none of them. The
-// caller holds b.mu and calls it before it publishes the new remote set.
+// caller holds b.mu and calls it before the reload has any other effect,
+// and so before it publishes the new remote set. (A remote re-defined while
+// the broker was stopped is caught at serve time instead: ghRemoteBound.)
 //
-// Serving and minting stop first, in memory (WithdrawOrigin: no I/O, cannot
-// fail), which also refuses a mint already in flight. One store write then
-// removes the approvals, marks the tokens Revoking and locks the changes.
-// If that write fails the error fails the reload, so the remote is never
-// replaced while its approvals stand; what WithdrawOrigin ended stays ended
-// (fail closed), and the passes record the locks and revoke the tokens.
+// One store write removes the approvals, marks the tokens Revoking and
+// locks the changes. If it fails, nothing has changed and the error rejects
+// the whole reload. Only then does WithdrawOrigin end the same in memory
+// (no I/O, cannot fail), which also refuses a mint still in flight. In
+// between, a mint is refused by the write itself: a daily one finds no
+// approval, a change one finds its change locked, and current() serves no
+// Revoking record. The revokes run in the worker's pass, outside b.mu. If a
+// later step of the reload fails, the withdrawal stands: it only removes
+// access the rejected config also removed.
 func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) error {
 	if len(withdrawn) == 0 {
 		return nil
 	}
-	for _, name := range slices.Sorted(maps.Keys(withdrawn)) {
-		b.gh.WithdrawOrigin(name)
-	}
-	defer b.kickGH() // the revokes run in the worker's pass, outside b.mu
 	var events []audit.Event
 	err := ghUpdate(b.store, func(s *store.GHState) error {
 		events = nil
@@ -330,8 +331,12 @@ func (b *broker) withdrawRemoteGH(withdrawn map[string]bool) error {
 		b.log(audit.Event{Type: "gh-revoke", Result: "failed", Detail: "a withdrawn remote's GitHub access could not be recorded: " + err.Error()})
 		return fmt.Errorf("a withdrawn remote's GitHub approvals could not be removed, so the config was not applied: %w", err)
 	}
+	for _, name := range slices.Sorted(maps.Keys(withdrawn)) {
+		b.gh.WithdrawOrigin(name)
+	}
 	for _, e := range events {
 		b.log(e)
 	}
+	b.kickGH()
 	return nil
 }

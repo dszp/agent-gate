@@ -98,7 +98,7 @@ func (m *Manager) changeHeld(ctx context.Context, id string, withdrawal uint64) 
 	}
 	req := mintReq{
 		rec: store.GHToken{Minter: c.Minter, Project: c.Project, Origin: c.Origin, Change: c.ID, Mode: ModeChange,
-			WindowEnd: c.Until, AllEpoch: arm.AllEpoch, Digest: c.Digest},
+			WindowEnd: c.Until, AllEpoch: arm.AllEpoch, Digest: c.Digest, OriginBind: c.OriginBind},
 		scope:      scope,
 		withdrawal: withdrawal,
 		admit: func(s *store.GHState) *Error {
