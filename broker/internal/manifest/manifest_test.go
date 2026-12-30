@@ -353,3 +353,154 @@ func TestManifestNeitherRefused(t *testing.T) {
 		}
 	}
 }
+
+// A manifest may ask only for GitHub access; like the Cloudflare entry, it is
+// kept as written.
+func TestManifestGitHubOnly(t *testing.T) {
+	p, err := loadBody(t, `{"github":{"minter":"main","repositories":["example-repo"]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Refs) != 0 || p.Cloudflare != nil {
+		t.Errorf("project %+v, want only github", p)
+	}
+	if string(p.GitHub) != `{"minter":"main","repositories":["example-repo"]}` {
+		t.Errorf("github entry = %s", p.GitHub)
+	}
+	plain, err := loadBody(t, `{"secrets":[]}`)
+	if err != nil || plain.GitHub != nil {
+		t.Errorf("secrets only: github = %s, %v", plain.GitHub, err)
+	}
+	_, err = loadBody(t, `{"github":null}`)
+	if err == nil || wordOf(t, err) != "unsupported" || !strings.Contains(err.Error(), `"github"`) {
+		t.Errorf("null github: %v", err)
+	}
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// linkedWorktree lays out what "git worktree add" writes: a checkout at main
+// and a worktree elsewhere whose .git file names main/.git/worktrees/wt.
+func linkedWorktree(t *testing.T) (main, wt string) {
+	t.Helper()
+	main, _ = filepath.EvalSymlinks(t.TempDir())
+	wt, _ = filepath.EvalSymlinks(t.TempDir())
+	admin := filepath.Join(main, ".git", "worktrees", "wt")
+	writeFile(t, filepath.Join(admin, "commondir"), "../..\n")
+	writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
+	return main, wt
+}
+
+func TestFindRootLinkedWorktree(t *testing.T) {
+	main, wt := linkedWorktree(t)
+	writeManifest(t, main, `{"secrets":[]}`, 0o600)
+	deep := filepath.Join(wt, "a", "b")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, cwd := range []string{wt, deep} {
+		if got, err := FindRoot(cwd); err != nil || got != main {
+			t.Errorf("FindRoot(%s) = %q, %v; want %q", cwd, got, err, main)
+		}
+	}
+
+	// git also accepts relative paths in both files.
+	rel, err := filepath.Rel(wt, filepath.Join(main, ".git", "worktrees", "wt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+rel+"\n")
+	if got, err := FindRoot(deep); err != nil || got != main {
+		t.Errorf("relative gitdir: %q, %v; want %q", got, err, main)
+	}
+}
+
+func TestFindRootWorktreeOwnManifestWins(t *testing.T) {
+	main, wt := linkedWorktree(t)
+	writeManifest(t, main, `{"secrets":[]}`, 0o600)
+	writeManifest(t, wt, `{"secrets":[]}`, 0o600)
+	if got, err := FindRoot(wt); err != nil || got != wt {
+		t.Errorf("FindRoot = %q, %v; want %q", got, err, wt)
+	}
+}
+
+func TestFindRootWorktreeBadGitdir(t *testing.T) {
+	cases := map[string]func(t *testing.T, main, wt string){
+		"relative nowhere": func(t *testing.T, _, wt string) {
+			writeFile(t, filepath.Join(wt, ".git"), "gitdir: relative/garbage\n")
+		},
+		"empty":      func(t *testing.T, _, wt string) { writeFile(t, filepath.Join(wt, ".git"), "") },
+		"no path":    func(t *testing.T, _, wt string) { writeFile(t, filepath.Join(wt, ".git"), "gitdir: \n") },
+		"not gitdir": func(t *testing.T, main, wt string) { writeFile(t, filepath.Join(wt, ".git"), main+"\n") },
+		"NUL":        func(t *testing.T, _, wt string) { writeFile(t, filepath.Join(wt, ".git"), "gitdir: a\x00b\n") },
+		"fifo": func(t *testing.T, _, wt string) {
+			p := filepath.Join(wt, ".git")
+			os.Remove(p)
+			if err := syscall.Mkfifo(p, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no commondir": func(t *testing.T, main, _ string) {
+			os.Remove(filepath.Join(main, ".git", "worktrees", "wt", "commondir"))
+		},
+		"empty commondir": func(t *testing.T, main, _ string) {
+			writeFile(t, filepath.Join(main, ".git", "worktrees", "wt", "commondir"), "\n")
+		},
+		"bare repository": func(t *testing.T, main, wt string) {
+			admin := filepath.Join(main, "repo.git", "worktrees", "wt")
+			writeFile(t, filepath.Join(admin, "commondir"), "../..\n")
+			writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+admin+"\n")
+		},
+		// A directory that only claims another checkout's .git as its common
+		// dir is not one of that checkout's worktrees.
+		"forged commondir": func(t *testing.T, main, wt string) {
+			writeFile(t, filepath.Join(wt, "fake", "commondir"), filepath.Join(main, ".git")+"\n")
+			writeFile(t, filepath.Join(wt, ".git"), "gitdir: fake\n")
+		},
+		// The nearest .git decides: a repository nested in a worktree is not it.
+		"nested repository": func(t *testing.T, _, wt string) {
+			if err := os.MkdirAll(filepath.Join(wt, "cwd", ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, breakIt := range cases {
+		t.Run(name, func(t *testing.T) {
+			main, wt := linkedWorktree(t)
+			writeManifest(t, main, `{"secrets":[]}`, 0o600)
+			cwd := filepath.Join(wt, "cwd")
+			if err := os.MkdirAll(cwd, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			breakIt(t, main, wt)
+			got, err := FindRoot(cwd)
+			if err == nil {
+				t.Fatalf("FindRoot = %q, want not found", got)
+			}
+			if w := wordOf(t, err); w != "no_manifest" {
+				t.Errorf("word %q: %v", w, err)
+			}
+		})
+	}
+}
+
+func TestGitCommonDir(t *testing.T) {
+	main, wt := linkedWorktree(t)
+	want := filepath.Join(main, ".git")
+	for _, dir := range []string{main, wt} {
+		if got, ok := GitCommonDir(dir); !ok || got != want {
+			t.Errorf("GitCommonDir(%s) = %q, %v; want %q", dir, got, ok, want)
+		}
+	}
+	if got, ok := GitCommonDir(t.TempDir()); ok {
+		t.Errorf("no repository: %q", got)
+	}
+}

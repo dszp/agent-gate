@@ -47,7 +47,9 @@ func (s *session) cfDraft(args []string) error {
 		return fail("unsupported", "%s", cfDraftUsage)
 	}
 	dir := s.Cwd
-	if root, err := manifest.FindRoot(s.Cwd); err == nil {
+	// A linked worktree can resolve to its main checkout, which is not above
+	// cwd; the config to read is the one in the tree being worked in.
+	if root, err := manifest.FindRoot(s.Cwd); err == nil && within(s.Cwd, root) {
 		dir = root
 	}
 	w, err := readWrangler(dir)
@@ -65,6 +67,16 @@ func (s *session) cfDraft(args []string) error {
 	out.WriteByte('\n')
 	_, err = s.Stdout.Write(out.Bytes())
 	return err
+}
+
+// within reports whether dir is root or lies below it.
+func within(dir, root string) bool {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, real)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 // readWrangler reads wrangler.jsonc, wrangler.json or wrangler.toml from dir,

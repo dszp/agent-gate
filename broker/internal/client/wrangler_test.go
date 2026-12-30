@@ -64,6 +64,35 @@ func draftIn(t *testing.T, files map[string]string, args ...string) cfRun {
 	return r
 }
 
+// In a linked worktree without a manifest the project is the main checkout,
+// but the draft still describes the wrangler config of the tree being worked in.
+func TestDraftLinkedWorktreeReadsOwnConfig(t *testing.T) {
+	main, wt := t.TempDir(), t.TempDir()
+	admin := filepath.Join(main, ".git", "worktrees", "wt")
+	for path, body := range map[string]string{
+		filepath.Join(admin, "commondir"):            "../..\n",
+		filepath.Join(wt, ".git"):                    "gitdir: " + admin + "\n",
+		filepath.Join(main, ".agents", "vault.json"): `{"secrets":[]}`,
+		filepath.Join(main, "wrangler.toml"):         "name = \"main-checkout\"\n",
+		filepath.Join(wt, "wrangler.toml"):           "name = \"worktree\"\n[[r2_buckets]]\nbinding = \"B\"\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errb bytes.Buffer
+	code := Run([]string{"cf", "draft", "--minter", "main"}, Env{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errb, Cwd: wt,
+		Getenv: func(string) string { return "" },
+	})
+	if code != 0 || !strings.Contains(errb.String(), "r2_buckets B") {
+		t.Errorf("code %d, stderr %s", code, errb.String())
+	}
+}
+
 func TestDraftTOML(t *testing.T) {
 	r := draftIn(t, map[string]string{"wrangler.toml": tomlCfg})
 	if r.code != 0 {
