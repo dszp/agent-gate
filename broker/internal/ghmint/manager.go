@@ -174,24 +174,51 @@ func (m *Manager) Load(minter, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.loaded[minter]; !ok {
-		key, err := m.d.Sealed(SealName(minter))
+		key, err := m.readKey(minter)
 		if err != nil {
-			switch {
-			case errors.Is(err, seal.ErrLocked):
-				return &Error{"locked", "the seal is closed; the GitHub App key cannot be read"}
-			case errors.Is(err, seal.ErrNotFound), errors.Is(err, os.ErrNotExist):
-				return &Error{"not_enrolled", "no GitHub App key is enrolled under " + minter}
-			}
-			return &Error{"mint_failed", "the GitHub App key could not be read"}
-		}
-		if len(bytes.TrimSpace(key)) == 0 {
-			clear(key)
-			return &Error{"not_enrolled", "no GitHub App key is enrolled under " + minter}
+			return err
 		}
 		m.loaded[minter] = key
 	}
 	m.addHold(minter, reason)
 	return nil
+}
+
+// Reload is Load for a key just enrolled: it always reads the seal and
+// replaces any copy in memory, so a hold taken on the earlier key does not
+// keep minting with it. The old copy is zeroed; on failure it stays.
+func (m *Manager) Reload(minter, reason string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key, err := m.readKey(minter)
+	if err != nil {
+		return err
+	}
+	if old, ok := m.loaded[minter]; ok {
+		clear(old)
+	}
+	m.loaded[minter] = key
+	m.addHold(minter, reason)
+	return nil
+}
+
+// readKey reads a minter's key from the seal. Needs m.mu.
+func (m *Manager) readKey(minter string) ([]byte, error) {
+	key, err := m.d.Sealed(SealName(minter))
+	if err != nil {
+		switch {
+		case errors.Is(err, seal.ErrLocked):
+			return nil, &Error{"locked", "the seal is closed; the GitHub App key cannot be read"}
+		case errors.Is(err, seal.ErrNotFound), errors.Is(err, os.ErrNotExist):
+			return nil, &Error{"not_enrolled", "no GitHub App key is enrolled under " + minter}
+		}
+		return nil, &Error{"mint_failed", "the GitHub App key could not be read"}
+	}
+	if len(bytes.TrimSpace(key)) == 0 {
+		clear(key)
+		return nil, &Error{"not_enrolled", "no GitHub App key is enrolled under " + minter}
+	}
+	return key, nil
 }
 
 // addHold records reason for a minter. Needs m.mu.
@@ -311,7 +338,7 @@ func (m *Manager) Verify(ctx context.Context, minter string) (store.GHMinterStat
 	if err == nil {
 		what += fmt.Sprintf(" (%s %s, %s repositories, permissions %s)", st.AccountType, st.Account, st.Selection, permSummary(st.Permissions))
 	}
-	ev := audit.Event{Type: "gh-minter-verify", Result: "ok", Detail: what + ": verified"}
+	ev := audit.Event{Type: "gh-minter-verify", Result: "ok", Detail: what + ": verified", GH: &audit.GH{Minter: minter}}
 	if fail != nil {
 		ev.Result, ev.Word, ev.Detail = "failed", fail.Word, what+": "+fail.Detail
 		m.d.Log(ev)
@@ -391,6 +418,11 @@ func describe(t store.GHToken) string {
 		s += ", change " + t.Change
 	}
 	return s
+}
+
+// auditGH is the audit form of a token record: what it is, never its value.
+func auditGH(t store.GHToken) *audit.GH {
+	return &audit.GH{TokenID: t.ID, Minter: t.Minter, Scope: t.Scope, Change: t.Change, Mode: t.Mode, Expires: t.ExpiresAt}
 }
 
 // permSummary is "contents: write, metadata: read", sorted by name.

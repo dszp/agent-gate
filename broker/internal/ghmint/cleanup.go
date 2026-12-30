@@ -2,6 +2,7 @@ package ghmint
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -17,6 +18,24 @@ import (
 // nothing about who wrote it, so an opened value goes only to revoking,
 // never among the servable values, and only to GitHub's revoke.
 func (m *Manager) SealOpened(ctx context.Context) {
+	m.sealOpened(ctx, func() ([]byte, error) { return m.d.Sealed(RevokeKeyName) })
+}
+
+// SealOpenedWith is SealOpened with the revocation private key already
+// read. It is for a caller that reads the key while the seal is open but
+// revokes later, outside its own lock, when the seal may have closed again.
+// It takes priv and zeroes it before returning.
+func (m *Manager) SealOpenedWith(ctx context.Context, priv []byte) {
+	defer clear(priv)
+	m.sealOpened(ctx, func() ([]byte, error) {
+		if len(priv) == 0 {
+			return nil, errors.New("no revocation key")
+		}
+		return slices.Clone(priv), nil
+	})
+}
+
+func (m *Manager) sealOpened(ctx context.Context, revokeKey func() ([]byte, error)) {
 	// Waits for every mint in flight to put its value in memory, so a
 	// token this run is about to serve never looks like a leftover.
 	m.gate.Lock()
@@ -43,7 +62,7 @@ func (m *Manager) SealOpened(ctx context.Context) {
 	if len(left) == 0 {
 		return
 	}
-	priv, err := m.d.Sealed(RevokeKeyName)
+	priv, err := revokeKey()
 	if err != nil {
 		m.d.Log(audit.Event{Type: "gh-revoke", Result: "failed",
 			Detail: fmt.Sprintf("%s from an earlier run waiting: the revocation key could not be read", tokensWord(len(left)))})
@@ -54,7 +73,7 @@ func (m *Manager) SealOpened(ctx context.Context) {
 	for _, t := range left {
 		v, err := ghbox.Open(priv, t.Box)
 		if err != nil {
-			m.d.Log(audit.Event{Type: "gh-revoke", Result: "failed", Project: t.Project,
+			m.d.Log(audit.Event{Type: "gh-revoke", Result: "failed", Project: t.Project, GH: auditGH(t),
 				Detail: label(t) + ": its revocation record could not be opened; GitHub ends it at its expiry"})
 			continue
 		}
@@ -239,7 +258,7 @@ func (m *Manager) revoke(ctx context.Context, t store.GHToken, why string) (ok, 
 // no longer accepts the token, the record and the value go; on failure
 // both stay and the failure is audited. The caller holds m.pass.
 func (m *Manager) revokeValue(ctx context.Context, t store.GHToken, v, why string) bool {
-	event := audit.Event{Type: "gh-revoke", Result: "ok", Project: t.Project, Detail: label(t) + ": " + why}
+	event := audit.Event{Type: "gh-revoke", Result: "ok", Project: t.Project, Detail: label(t) + ": " + why, GH: auditGH(t)}
 	err := m.d.API.Revoke(ctx, v)
 	if err != nil && !tokenGone(err) {
 		event.Result, event.Detail = "failed", event.Detail+"; revoke failed: "+scrub(err.Error(), v)
@@ -303,7 +322,7 @@ func (m *Manager) dropExpired(recs []store.GHToken) {
 		return
 	}
 	for _, t := range recs {
-		m.d.Log(audit.Event{Type: "gh-revoke", Result: "dropped", Project: t.Project,
+		m.d.Log(audit.Event{Type: "gh-revoke", Result: "dropped", Project: t.Project, GH: auditGH(t),
 			Detail: label(t) + ": expired at GitHub; record dropped with no revoke sent"})
 		m.mu.Lock()
 		delete(m.revoking, t.ID)

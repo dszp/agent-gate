@@ -28,6 +28,8 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfapi"
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/ghapi"
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/notify"
@@ -130,6 +132,13 @@ type broker struct {
 	cfCfg atomic.Pointer[config.Cloudflare]
 	// cfKick wakes cfWorker for a pass.
 	cfKick chan struct{}
+	// gh manages GitHub App installation tokens, as cf does Cloudflare's:
+	// ghAPI is read at call time, ghCfg is the [github] section republished
+	// on every reload, and ghKick wakes ghWorker.
+	gh     *ghmint.Manager
+	ghAPI  ghapi.Client
+	ghCfg  atomic.Pointer[config.GitHub]
+	ghKick chan struct{}
 }
 
 func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir string, checkBin func(string) error) (*broker, error) {
@@ -214,6 +223,7 @@ func newBroker(ctx context.Context, cfgPath, itemsPath, stateDir, auditDir strin
 	}
 	b.pusher = b.newPusher(cfg)
 	b.initCF(items)
+	b.initGH(items)
 	go b.displayWorker()
 	return b, nil
 }
@@ -228,6 +238,7 @@ func validateOpBin(path string) error {
 
 func (b *broker) wake() {
 	b.kickCF()
+	b.kickGH()
 	b.events.Notify()
 	select {
 	case b.changed <- struct{}{}:
@@ -254,6 +265,7 @@ func (b *broker) maintenance() {
 			if target == grants.Tier("arm") {
 				// The arm's daily tokens go now, not at the hourly pass.
 				b.kickCF()
+				b.kickGH()
 			}
 			e := audit.Event{Type: "grant-expire", Result: "expired"}
 			if target.Kind == "tier" {
@@ -477,6 +489,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	}
 	wg.Go(b.maintenance)
 	wg.Go(b.cfWorker)
+	wg.Go(b.ghWorker)
 	start(func() error {
 		return rpc.Serve(ctx, client, b, rpc.Limits{WaitMax: maxRPCWait, MaxConns: 64, MaxPerUID: 16})
 	})
@@ -487,6 +500,7 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 	start(func() error { return httpServer.Serve(pageListener) })
 	// The listeners are up: deal with what the last run left at Cloudflare.
 	b.cfStartupCleanup()
+	b.ghStartupCleanup()
 	defer func() {
 		cancel()
 		if admin != nil {
@@ -512,6 +526,14 @@ func run(ctx context.Context, cfgPath, itemsPath, stateDir, runDir string, liste
 			cfCtx, cfCancel := context.WithTimeout(context.Background(), cfShutdownTimeout)
 			_ = b.cf.Lock(cfCtx, "")
 			cfCancel()
+			b.mu.Lock()
+		}
+		if b.ghCfg.Load().Active() {
+			// GitHub tokens end with the broker too, revoked from memory
+			// without the seal and without b.mu (network calls). One left
+			// live has a revocation record the next start opens.
+			b.mu.Unlock()
+			b.ghShutdown()
 			b.mu.Lock()
 		}
 		b.seal.Lock()
@@ -697,6 +719,7 @@ func (b *broker) reloadChecked(cfgPath, itemsPath string, check func(string) err
 	b.clearOnce()
 	b.cfg, b.items, b.page, b.remotes = cfg, items, h, remoteMap(cfg.Remotes)
 	b.cfCfg.Store(items.Cloudflare)
+	b.ghCfg.Store(items.GitHub)
 	b.userNames = nil
 	b.withdrawRemoteRequests(cfg.Remotes, withdrawn)
 	// Open streams were admitted by the old page; pages reconnect and are
@@ -719,6 +742,9 @@ func (b *broker) validateReload(cfg *config.Config, items *config.Items, check f
 		return err
 	}
 	if err := checkCFMinters(b.items.Cloudflare, items.Cloudflare, b.store.CF(), time.Now()); err != nil {
+		return err
+	}
+	if err := checkGHMinters(b.items.GitHub, items.GitHub, b.store.GH()); err != nil {
 		return err
 	}
 	for _, item := range items.Items {

@@ -635,3 +635,13 @@ func TestLockTargetCF(t *testing.T) {
 		t.Fatal("a cf target changed the grants")
 	}
 }
+
+func TestLockTargetGH(t *testing.T) {
+	if got := LockTarget("gh"); got != (Target{Kind: "gh"}) {
+		t.Fatalf("LockTarget(gh) = %+v", got)
+	}
+	s, _, _ := newState()
+	if s.Lock(LockTarget("gh")) {
+		t.Fatal("a gh target changed the grants")
+	}
+}

@@ -187,7 +187,8 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 		what += ", change " + rec.Change
 	}
 	summary := ghscope.Summary(ghscope.Lines(r.scope))
-	event := audit.Event{Type: "gh-mint", Project: rec.Project}
+	event := audit.Event{Type: "gh-mint", Project: rec.Project,
+		GH: &audit.GH{Minter: rec.Minter, Scope: summary, Change: rec.Change, Mode: rec.Mode}}
 	fail := func(e *Error) (Served, error) {
 		event.Result, event.Word, event.Detail = "failed", e.Word, what+" ("+summary+"): "+e.Detail
 		m.d.Log(event)
@@ -242,7 +243,7 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	counted = false
 	m.mu.Unlock()
 	afterValueStored()
-	event.Result, event.Detail = "ok", label(rec)
+	event.Result, event.Detail, event.GH = "ok", label(rec), auditGH(rec)
 	m.d.Log(event)
 
 	box, err := ghbox.Seal(pub, []byte(tok.Value))

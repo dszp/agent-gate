@@ -194,3 +194,33 @@ func (b *broker) withdrawRemoteRequests(remotes []config.Remote, changed map[str
 		b.scheduleDisplay(false)
 	}
 }
+
+// hostname is a test hook: the machine's host name.
+var hostname = os.Hostname
+
+// ghNoProjectKey is the project key a GitHub per-change request made
+// outside any project is bound to: "user:<uid>@<host>" for a caller on this
+// host, "remote:<name>:user" for a remote machine. Only the same caller
+// gets the token: another local user has another UID, and a remote machine,
+// though its relay runs under a local UID, is keyed by its name instead.
+// The host label is the first label of the host name, reduced to
+// [a-z0-9-]; it only makes the key readable on the page.
+func ghNoProjectKey(caller audit.Caller) string {
+	if caller.Remote != "" {
+		return "remote:" + caller.Remote + ":user"
+	}
+	label := "local"
+	if h, err := hostname(); err == nil {
+		h, _, _ = strings.Cut(strings.ToLower(h), ".")
+		h = strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
+				return r
+			}
+			return -1
+		}, h)
+		if h != "" {
+			label = h
+		}
+	}
+	return "user:" + strconv.Itoa(caller.UID) + "@" + label
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/approve"
 	"github.com/dszp/agent-gate/broker/internal/audit"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/manifest"
 	"github.com/dszp/agent-gate/broker/internal/opcli"
@@ -181,6 +182,8 @@ type applyPlan struct {
 	committed bool
 	// cf holds the Cloudflare decisions prepareCF checked and resolved.
 	cf []cfApproved
+	// gh holds the GitHub decisions prepareGH checked.
+	gh []ghApproved
 }
 
 type rowIdentity struct {
@@ -189,11 +192,13 @@ type rowIdentity struct {
 	// CFMinter pins a Cloudflare row's minter; its scope is pinned by
 	// Digest (ruling F7).
 	CFMinter string
+	// GHMinter does the same for a GitHub row.
+	GHMinter string
 }
 
 func pendingIdentity(p store.Pending) rowIdentity {
 	return rowIdentity{ID: p.ID, Kind: p.Kind, Project: p.Project, Ref: p.Ref, Action: p.Action, Account: p.Account, Digest: p.Digest, Origin: p.Origin, Sensitive: p.Sensitive,
-		CFMinter: p.CFMinter}
+		CFMinter: p.CFMinter, GHMinter: p.GHMinter}
 }
 
 // apply holds b.mu for the whole decision (Ruling AS): lookups, routing,
@@ -295,13 +300,16 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		if err := b.checkCFRevoke(p.CFRevoke); err != nil {
 			return nil, err
 		}
+		if err := b.checkGHRevoke(p.GHRevoke); err != nil {
+			return nil, err
+		}
 		if err := b.store.RevokeApprovals(p.Approvals); err != nil {
 			return nil, err
 		}
 		for _, a := range p.Approvals {
 			b.log(audit.Event{Type: "revoke", Passkey: pk.ID, Project: a.Project, Ref: a.Ref, Account: a.Account, Result: "ok"})
 		}
-		if len(p.CFRevoke) == 0 {
+		if len(p.CFRevoke) == 0 && len(p.GHRevoke) == 0 {
 			return nil, nil
 		}
 		plan := &applyPlan{p: p, pk: pk, rows: map[string]store.Pending{}, outcomes: map[string]refOutcome{}}
@@ -334,9 +342,12 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		plan.rows[row.ID] = row
 	}
 	unverified := false
-	decided := map[string]bool{}
+	decided, ghDecided := map[string]bool{}, map[string]bool{}
 	for _, d := range p.CF {
 		decided[d.ID] = true
+	}
+	for _, d := range p.GH {
+		ghDecided[d.ID] = true
 	}
 	for _, id := range plan.ids {
 		row := plan.rows[id]
@@ -347,6 +358,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		// carries the digest the owner saw.
 		if (row.Kind == store.KindCFScope || row.Kind == store.KindCFChange) != decided[id] {
 			return nil, errCFChanged
+		}
+		if (row.Kind == store.KindGHScope || row.Kind == store.KindGHChange) != ghDecided[id] {
+			return nil, errGHChanged
 		}
 		if row.Ref != "" && row.VerifiedRef {
 			ref, err := manifest.ParseRef(row.Ref)
@@ -362,8 +376,8 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 	}
 	// Verifying a deferred row needs its token, so the assertion loads the
 	// key when the seal is closed. lockIdle re-seals afterwards.
-	// A Cloudflare decision reads the sealed minter.
-	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked()) || len(p.CF) > 0
+	// A Cloudflare or GitHub decision reads the sealed minter.
+	needKey := p.Unlock != nil || (unverified && !b.seal.Unlocked()) || len(p.CF) > 0 || len(p.GH) > 0
 	for _, id := range p.Once {
 		row := plan.rows[id]
 		if row.Account != "" && p.OnceTargets[id] != (store.Approval{Project: row.Project, Ref: row.Ref, Account: row.Account}) {
@@ -419,6 +433,9 @@ func (b *broker) prepareApply(ctx context.Context, p approve.Payload, pk store.P
 		}
 	}
 	if err := b.prepareCF(ctx, plan); err != nil {
+		return nil, err
+	}
+	if err := b.prepareGH(ctx, plan); err != nil {
 		return nil, err
 	}
 	b.planLookups(plan)
@@ -542,7 +559,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	}
 	if plan.p.Action == "revoke" {
 		plan.committed = true
-		return b.commitCF(plan)
+		return errors.Join(b.commitCF(plan), b.commitGH(plan))
 	}
 	if plan.requirePRF {
 		// Ruling AR: the transition is resumable; a failure here leaves the
@@ -555,8 +572,9 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	plan.committed = true
 	if plan.needKey && b.seal.Unlocked() {
 		// The seal is open: a chance to clean up what an earlier run left
-		// at Cloudflare (deferred under require_prf until now).
+		// at Cloudflare or GitHub (deferred under require_prf until now).
 		b.cfSealOpened()
+		b.ghSealOpened()
 	}
 	var verified, absent, unchecked, noncanonical []string
 	for _, id := range plan.ids {
@@ -589,13 +607,14 @@ func (b *broker) commitApply(plan *applyPlan) error {
 	// cfErr is a Cloudflare record that could not be written after the rows
 	// were resolved. The rest of the commit still runs (unlock, ref
 	// approvals, waiters), so only the Cloudflare decisions fail.
-	var cfErr error
+	var cfErr, ghErr error
 	if !failed {
 		if err := b.store.ResolvePending(plan.ids, p.Approvals, 0); err != nil {
 			return err
 		}
 		// Before the waiters are answered, so a woken agent finds the scope.
 		cfErr = b.commitCF(plan)
+		ghErr = b.commitGH(plan)
 	}
 	if p.Unlock != nil {
 		if err := b.grants.Apply(*p.Unlock, b.cfg.Tiers, b.items.Items); err != nil {
@@ -610,6 +629,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		b.clearUnlockRequests(answered, pk.ID)
 		if p.Unlock.Arm > 0 {
 			b.cfVerifyAtArm()
+			b.ghVerifyAtArm()
 		}
 	}
 	if failed {
@@ -625,6 +645,17 @@ func (b *broker) commitApply(plan *applyPlan) error {
 			cfFailed[d.ID] = true
 			b.log(audit.Event{Type: "cf-scope-approve", Result: "failed", Passkey: pk.ID, Project: d.Project,
 				Detail: d.ID + ": the approval could not be recorded", CF: &audit.CF{Minter: d.Minter, Mode: d.Mode}})
+		}
+	}
+	if ghErr != nil {
+		for _, d := range p.GH {
+			cfFailed[d.ID] = true
+			g := &audit.GH{Minter: d.Minter, Mode: ghmint.ModeDaily}
+			if d.Kind == "change" {
+				g.Change, g.Mode = d.ID, ghmint.ModeChange
+			}
+			b.log(audit.Event{Type: "gh-scope-approve", Result: "failed", Passkey: pk.ID, Project: d.Project,
+				Detail: d.ID + ": the approval could not be recorded", GH: g})
 		}
 	}
 	for _, id := range p.Pending {
@@ -652,7 +683,7 @@ func (b *broker) commitApply(plan *applyPlan) error {
 		b.scheduleDisplay(true)
 	}
 	b.wake()
-	return cfErr
+	return errors.Join(cfErr, ghErr)
 }
 
 // checkRemoteOpen refuses an open window for a machine the current config

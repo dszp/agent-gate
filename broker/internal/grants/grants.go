@@ -368,6 +368,9 @@ func LockTarget(name string) Target {
 	case "cf":
 		// Cloudflare tokens: the daemon deletes them; grants are untouched.
 		return Target{Kind: "cf"}
+	case "gh":
+		// GitHub tokens: the daemon revokes them; grants are untouched.
+		return Target{Kind: "gh"}
 	default:
 		return Item(name)
 	}

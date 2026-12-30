@@ -248,7 +248,7 @@ func (b *broker) handleAdmin(req AdminRequest) (resp AdminResponse) {
 			b.dropAdmin(id)
 		}
 		return AdminResponse{}
-	case "enroll-code", "enroll-token", "enroll-cf-minter", "enroll-pushover", "ssh-import", "ssh-new":
+	case "enroll-code", "enroll-token", "enroll-cf-minter", "enroll-gh-minter", "enroll-pushover", "ssh-import", "ssh-new":
 		target, ok := enrollmentTarget(req.Op, req.Args)
 		if !ok || len(req.Input) > adminMaxSecret {
 			return adminError(64, "invalid enrollment arguments")
@@ -269,7 +269,7 @@ func (b *broker) handleAdmin(req AdminRequest) (resp AdminResponse) {
 }
 
 func validAdminPayload(p approve.Payload) bool {
-	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce)+len(p.CF)+len(p.CFRevoke) != 0 ||
+	if p.Validate() != nil || len(p.Pending)+len(p.Once)+len(p.OnceTargets)+len(p.Approvals)+len(p.Deny)+len(p.Nonce)+len(p.CF)+len(p.CFRevoke)+len(p.GH)+len(p.GHRevoke) != 0 ||
 		p.Unlock != nil || p.NewPasskey != nil || p.PRFRequested || !p.Exp.IsZero() {
 		return false
 	}
@@ -418,7 +418,7 @@ func adminDetail(p approve.Payload, id string) string {
 }
 
 func enrollmentTarget(op string, args []string) (string, bool) {
-	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-cf-minter": 1, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
+	count, ok := map[string]int{"enroll-code": 0, "enroll-token": 2, "enroll-cf-minter": 1, "enroll-gh-minter": 1, "enroll-pushover": 0, "ssh-import": 1, "ssh-new": 1}[op]
 	if !ok || len(args) != count || slices.ContainsFunc(args, func(s string) bool { return !enrollmentName.MatchString(s) }) {
 		return "", false
 	}
@@ -568,6 +568,12 @@ func (b *broker) enroll(req AdminRequest, redeem func() AdminResponse) AdminResp
 		if refused != nil {
 			return *refused
 		}
+	case "enroll-gh-minter":
+		var refused *AdminResponse
+		out, refused, err = b.enrollGHMinter(req, redeem)
+		if refused != nil {
+			return *refused
+		}
 	case "ssh-import", "ssh-new":
 		out, err = b.enrollSSH(req, func() error {
 			r := redeem()
@@ -659,6 +665,7 @@ func (b *broker) enrollmentKey(req AdminRequest) error {
 	}
 	b.log(audit.Event{Type: "seal", Passkey: passkey, Result: "ok", Detail: "open-for " + target})
 	b.cfSealOpened()
+	b.ghSealOpened()
 	return nil
 }
 

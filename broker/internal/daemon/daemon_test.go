@@ -130,6 +130,8 @@ func (f *fixture) start() {
 	go func() { defer close(done); _ = rpc.Serve(ctx, l, b, rpc.Limits{}) }()
 	workerDone := make(chan struct{})
 	go func() { defer close(workerDone); b.cfWorker() }()
+	ghWorkerDone := make(chan struct{})
+	go func() { defer close(ghWorkerDone); b.ghWorker() }()
 	var stopped bool
 	f.stop = func() {
 		if !stopped {
@@ -137,6 +139,7 @@ func (f *fixture) start() {
 			cancel()
 			<-done
 			<-workerDone
+			<-ghWorkerDone
 			<-b.displayDone
 			b.bg.Wait()
 			if err := b.audit.Close(); err != nil {
