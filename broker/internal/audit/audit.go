@@ -34,12 +34,14 @@ const (
 // decisionTypes are the event types copied to decisions.jsonl when their
 // result is not "refused": what the owner, root or opgate itself decided.
 // No agent can write one at will: a lock that changes nothing is logged as
-// lock-noop instead.
+// lock-noop instead, and admin-request is left out because anyone with the
+// deploy key can queue an admin request. Its approval (approve) and what ran
+// (admin-consume, admin-operation) are decisions.
 var decisionTypes = map[string]bool{
 	"grant": true, "grant-expire": true,
 	"unlock": true, "approve": true, "revoke": true, "deny": true, "lock": true,
 	"web-approve": true, "web-deny": true, "web-lock": true,
-	"admin-request": true, "admin-consume": true, "admin-operation": true,
+	"admin-consume": true, "admin-operation": true,
 	"passkey-add": true, "passkey-enroll": true, "passkey-remove": true,
 	"prf-wrap-add": true, "prf-wrap-remove": true, "require-prf": true, "wrap-sweep-deferred": true, "seal": true,
 	"config-reload": true, "startup": true, "shutdown": true,

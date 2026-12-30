@@ -4,6 +4,15 @@ This file records notable changes to agent-gate and opgate. Versions follow [Sem
 
 Each release is a signed annotated tag, `vX.Y.Z`, made with opgate's own git tag signing. To check a tag, run `git tag -v vX.Y.Z`. To install a release, pass the commit the tag points to: `git rev-parse vX.Y.Z^{commit}`.
 
+## Unreleased
+
+### Security fixes
+
+- **A queued admin request no longer goes to `decisions.jsonl`.** Anyone with the `deploy` key can queue admin requests, and each one was copied there, so an agent holding that key could rotate the owner's decisions off disk at up to 30 events a minute. Queued requests now stay in `audit.jsonl` only. Approving a request and the operation that runs are still decisions.
+
+**Before upgrading:**
+- The page's Activity section no longer lists queued admin requests; the Pending section still shows them while they wait. Scripts that read `admin-request` events from `decisions.jsonl` must read `audit.jsonl`.
+
 ## 0.2.1 — 2026-12-28
 
 This release lets opgate serve fields in the 1Password app's default "add more" section. Read **Before upgrading**.

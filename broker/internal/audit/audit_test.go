@@ -524,3 +524,17 @@ func TestFailedAgentMintsAreServes(t *testing.T) {
 		}
 	}
 }
+
+// A queued admin request is not a decision: anyone with the deploy key can
+// queue one, so it stays in audit.jsonl only. Its approval (approve) and
+// what ran (admin-consume, admin-operation) are decisions.
+func TestAdminRequestIsNotADecision(t *testing.T) {
+	if IsDecision(Event{Type: "admin-request", Result: "pending"}) {
+		t.Error("admin-request is copied to decisions.jsonl")
+	}
+	for _, ty := range []string{"admin-consume", "admin-operation", "approve"} {
+		if !IsDecision(Event{Type: ty, Result: "ok"}) {
+			t.Errorf("%s with result ok is not a decision", ty)
+		}
+	}
+}
