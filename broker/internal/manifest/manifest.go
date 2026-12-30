@@ -191,11 +191,12 @@ func mainCheckout(dir string) (string, bool) {
 // file leads to. It reads git's files and never runs git. So that a directory
 // cannot join a repository just by pointing at it, a linked worktree's git
 // directory must sit in <common>/worktrees and its "gitdir" file must name this
-// very .git file, which must not be a symlink. A submodule has no "commondir"
+// very .git file. A .git that is a symlink, to a file or a directory, is refused:
+// it would claim another checkout's repository. A submodule has no "commondir"
 // and is not reported.
 func GitCommonDir(dir string) (string, bool) {
 	dotGit := filepath.Join(dir, ".git")
-	fi, err := os.Stat(dotGit)
+	fi, err := os.Lstat(dotGit)
 	if err != nil {
 		return "", false
 	}
@@ -203,7 +204,7 @@ func GitCommonDir(dir string) (string, bool) {
 		common, err := filepath.EvalSymlinks(dotGit)
 		return common, err == nil
 	}
-	if li, err := os.Lstat(dotGit); err != nil || !li.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() {
 		return "", false
 	}
 	line, ok := readGitLine(dotGit)

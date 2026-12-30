@@ -468,6 +468,12 @@ func TestFindRootWorktreeMismatchedMembership(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"symlink to the main .git directory": func(t *testing.T, wt, other, admin string) {
+			// admin is <main>/.git/worktrees/wt.
+			if err := os.Symlink(filepath.Dir(filepath.Dir(admin)), filepath.Join(other, ".git")); err != nil {
+				t.Fatal(err)
+			}
+		},
 	}
 	for name, borrow := range cases {
 		t.Run(name, func(t *testing.T) {
