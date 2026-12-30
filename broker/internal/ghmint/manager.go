@@ -309,7 +309,7 @@ func (m *Manager) Verify(ctx context.Context, minter string) (store.GHMinterStat
 	if err != nil {
 		return store.GHMinterStatus{}, err
 	}
-	st := store.GHMinterStatus{Checked: m.d.Now().UTC()}
+	st := store.GHMinterStatus{Checked: m.d.Now().UTC(), Verified: IdentityOf(mc)}
 	var fail *Error
 	inst, err := m.d.API.Installation(ctx, am)
 	if err != nil {
@@ -366,6 +366,8 @@ func (m *Manager) mintAllowed(minter string) (config.GHMinter, *Error) {
 	switch {
 	case st.Checked.IsZero():
 		return mc, &Error{"mint_failed", "the GitHub minter " + minter + " has not been verified"}
+	case !VerifiedAs(st, mc):
+		return mc, &Error{"mint_failed", "the GitHub minter " + minter + " was re-pointed since it was verified; verify it again"}
 	case !st.OK:
 		word, detail, ok := strings.Cut(st.Error, ": ")
 		if !ok || (word != "scope_unsupported" && word != "mint_failed") {
@@ -460,6 +462,15 @@ func scopeAudit(g *audit.GH, s ghscope.Scope) {
 // bound to.
 func IdentityOf(mc config.GHMinter) store.GHIdentity {
 	return store.GHIdentity{Account: mc.Account, ClientID: mc.ClientID, InstallationID: mc.InstallationID}
+}
+
+// VerifiedAs reports whether st, a minter's last verification, was made
+// against the minter as mc configures it now: the same app, installation
+// and account. A status from before a re-point counts as no verification
+// at all, whatever it found. (Whether the installation reported the
+// configured account type is part of what the verification found.)
+func VerifiedAs(st store.GHMinterStatus, mc config.GHMinter) bool {
+	return !st.Checked.IsZero() && st.Verified.Matches(IdentityOf(mc))
 }
 
 // identityMatches reports whether the minter is still configured as the

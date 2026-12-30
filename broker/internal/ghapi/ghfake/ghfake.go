@@ -53,6 +53,10 @@ type Server struct {
 	failStatus int
 	now        time.Time // zero means the real clock
 	block      *blocker  // holds the next token create, once
+	// widenRepos and widenPerms are added to the next created token's
+	// answer, once, as a misbehaving GitHub would.
+	widenRepos []string
+	widenPerms map[string]string
 }
 
 type blocker struct {
@@ -97,6 +101,14 @@ func (s *Server) FailNext(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failStatus = status
+}
+
+// WidenNext makes the next token create answer with these repositories
+// and permissions beyond what was requested (the token still issues).
+func (s *Server) WidenNext(repos []string, perms map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.widenRepos, s.widenPerms = slices.Clone(repos), maps.Clone(perms)
 }
 
 // SetNow freezes the fake's clock, which sets token expiry and judges JWTs.
@@ -292,16 +304,20 @@ func (s *Server) createToken(w http.ResponseWriter, req *http.Request, a app) {
 		expires: s.clock().Add(tokenLifetime).UTC().Truncate(time.Second),
 	}
 	s.tokens = append(s.tokens, t)
+	perms = maps.Clone(perms)
+	maps.Copy(perms, s.widenPerms)
+	names := append(slices.Clone(in.Repositories), s.widenRepos...)
+	s.widenRepos, s.widenPerms = nil, nil
 	out := map[string]any{
 		"token":                t.value,
 		"expires_at":           t.expires.Format(time.RFC3339),
 		"permissions":          perms,
 		"repository_selection": a.inst.RepositorySelection,
 	}
-	if len(in.Repositories) > 0 {
+	if len(names) > 0 {
 		out["repository_selection"] = "selected"
 		var repos []map[string]any
-		for i, r := range in.Repositories {
+		for i, r := range names {
 			repos = append(repos, repository(i+1, a.inst, r))
 		}
 		out["repositories"] = repos

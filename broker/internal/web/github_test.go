@@ -186,7 +186,8 @@ func (l *ghLive) seedState() {
 		},
 		Changes: []store.GHChange{{ID: "chg-1", Minter: "main", Until: end}, {ID: "chg-2", Minter: "main", Until: end, MintError: "mint_failed: refused"}},
 		Minters: map[string]store.GHMinterStatus{"main": {OK: true, Account: "example-org", Checked: t0, Selection: "selected",
-			Permissions: map[string]string{"metadata": "read", "contents": "write"}, LastMintError: "mint_failed: refused"}},
+			Permissions: map[string]string{"metadata": "read", "contents": "write"}, LastMintError: "mint_failed: refused",
+			Verified: store.GHIdentity{Account: "example-org", ClientID: "client-1", InstallationID: 12345678}}},
 		AwaitingRevoke: 1,
 	}
 }
@@ -219,6 +220,15 @@ func TestGHStateView(t *testing.T) {
 		!slices.Equal(m.Permissions, []string{"contents: write", "metadata: read"}) {
 		t.Fatalf("minter = %+v", m)
 	}
+	// A verification of another installation is none for the minter now.
+	mc := l.cfg.Minters["main"]
+	mc.InstallationID++
+	l.cfg.Minters["main"] = mc
+	if m := l.ghState().GitHub.Minters[0]; m.Status != "not verified" {
+		t.Fatalf("re-pointed minter status = %q", m.Status)
+	}
+	mc.InstallationID--
+	l.cfg.Minters["main"] = mc
 	if s := g.Scopes[0]; s.Project != "/work/site" || s.Account != "example-org" || len(s.Lines) != 3 {
 		t.Fatalf("scope = %+v", s)
 	}

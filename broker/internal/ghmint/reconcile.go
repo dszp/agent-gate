@@ -162,7 +162,7 @@ func (m *Manager) dropIdle() {
 	}
 }
 
-// Lock revokes the token recordID. Locking a daily token also stops its
+// Lock revokes the token recordID and any predecessor it replaced. Locking a daily token also stops its
 // project's daily mints until the next arm epoch; locking a change token
 // ends its change for good. Serving stops before any network call: the
 // record is marked Revoking first. A revoke GitHub refuses is kept and
@@ -174,8 +174,16 @@ func (m *Manager) Lock(ctx context.Context, recordID string) error {
 		return &Error{"not_found", "no GitHub token " + recordID}
 	}
 	t := toks[i]
+	// The token's predecessor, still in its replace grace, goes too: the
+	// project's daily tokens, or the change's tokens. Either is ended by
+	// this lock anyway, and would otherwise stay live until a pass.
 	_, err := m.lock(ctx, t.Mode == ModeDaily, t.Project,
-		func(x store.GHToken) bool { return x.ID == recordID },
+		func(x store.GHToken) bool {
+			if t.Mode == ModeChange {
+				return x.Mode == ModeChange && x.Change == t.Change
+			}
+			return x.ID == recordID || x.Mode == ModeDaily && x.Project == t.Project
+		},
 		func(c store.GHChange) bool { return t.Mode == ModeChange && c.ID == t.Change && !c.Locked })
 	return err
 }

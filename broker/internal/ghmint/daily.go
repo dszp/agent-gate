@@ -3,10 +3,13 @@ package ghmint
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dszp/agent-gate/broker/internal/audit"
+	"github.com/dszp/agent-gate/broker/internal/ghapi"
 	"github.com/dszp/agent-gate/broker/internal/ghbox"
 	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/store"
@@ -92,6 +95,32 @@ func (m *Manager) dailyHeld(ctx context.Context, a store.GHScopeApproval, withdr
 	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MintTimeout)
 	defer cancel()
 	return m.mint(mctx, req)
+}
+
+// permRank orders permission levels; an unknown level ranks above all.
+var permRank = map[string]int{"read": 1, "write": 2, "admin": 3}
+
+// beyondRequest says how tok, as GitHub described it, reaches beyond spec:
+// a repository not requested, no repository list at all (an all-repository
+// token), a permission not requested or at a higher level. "" when it is
+// within the request.
+func beyondRequest(tok ghapi.Token, spec ghapi.TokenSpec) string {
+	if len(tok.Repositories) == 0 {
+		return "no repository list"
+	}
+	for _, r := range tok.Repositories {
+		if !slices.ContainsFunc(spec.Repositories, func(w string) bool { return strings.EqualFold(w, r) }) {
+			return "repository " + r
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(tok.Permissions)) {
+		got, want := tok.Permissions[name], spec.Permissions[name]
+		gr, ok := permRank[got]
+		if want == "" || !ok || gr > permRank[want] {
+			return "permission " + name + ": " + got
+		}
+	}
+	return ""
 }
 
 // afterValueStored runs in mint once the new token's value is in memory,
@@ -245,7 +274,8 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 		return fail(errStopped)
 	}
 
-	tok, err := m.d.API.CreateToken(ctx, am, r.scope.Spec())
+	spec := r.scope.Spec()
+	tok, err := m.d.API.CreateToken(ctx, am, spec)
 	if err != nil {
 		ge := ghError(err, "the token")
 		m.setLastMintError(rec.Minter, ge.Word+": "+ge.Detail)
@@ -258,6 +288,16 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 	counted = false
 	m.mu.Unlock()
 	afterValueStored()
+	// GitHub's answer says what the token reaches. One that reaches more
+	// than was asked for is revoked, never served.
+	if why := beyondRequest(tok, spec); why != "" {
+		e := &Error{"mint_failed", "GitHub returned a token wider than requested (" + why + "); it was revoked"}
+		m.setLastMintError(rec.Minter, e.Word+": "+e.Detail)
+		event.Result, event.Word, event.Detail, event.GH = "failed", e.Word, what+" ("+summary+"): "+e.Detail, auditGH(rec)
+		m.d.Log(event)
+		m.discard(ctx, rec, "it reached beyond its request")
+		return Served{}, e
+	}
 	event.Result, event.Detail, event.GH = "ok", label(rec), auditGH(rec)
 	m.d.Log(event)
 

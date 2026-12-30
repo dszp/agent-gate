@@ -319,7 +319,8 @@ func (s *server) ghState() *GHStateView {
 			v := ghMinterView{Name: visible(name), Label: visible(m.Label), Account: visible(m.Account), AccountType: m.AccountType,
 				Status: "not verified", Error: visible(got.Error), Selection: visible(got.Selection), Suspended: got.Suspended,
 				LastMintError: visible(got.LastMintError)}
-			if !got.Checked.IsZero() {
+			// A status made before the minter was re-pointed is none.
+			if ghmint.VerifiedAs(got, m) {
 				v.Status = "failed"
 				if got.OK {
 					v.Status = "verified"

@@ -108,7 +108,8 @@ func (b *broker) prepareGH(ctx context.Context, plan *applyPlan) error {
 			}
 			held[d.Minter] = reason
 		}
-		if st := b.store.GH().Minters[d.Minter]; st.Checked.IsZero() || !st.OK {
+		// A status from before a re-point of the minter is no verification.
+		if st := b.store.GH().Minters[d.Minter]; !st.OK || !ghmint.VerifiedAs(st, cfg.Minters[d.Minter]) {
 			if _, err := b.gh.Verify(ctx, d.Minter); err != nil {
 				if ctx.Err() != nil {
 					return errBudget

@@ -96,6 +96,11 @@ type GHMinterStatus struct {
 	Suspended                       bool
 	Checked                         time.Time
 	Error, LastMintError            string
+	// Verified is the minter's configured identity (app, installation,
+	// account) when it was checked. A status whose Verified differs from
+	// the minter's identity now says nothing about the minter as
+	// configured: it counts as not verified.
+	Verified GHIdentity `json:",omitzero"`
 }
 
 // GHState is everything github.json holds.

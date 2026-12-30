@@ -268,6 +268,14 @@ func (b *broker) ghTokenOp(ctx context.Context, caller audit.Caller, entry confi
 			return res
 		}
 		ev.GH = ghRequestedAudit(r.scope, ghmint.ModeDaily)
+		// The credential helper names a repository: a scope that cannot
+		// reach it is not asked for, since approving it would not serve.
+		if repo != "" {
+			if res := b.ghRepoCheck(r.scope.Minter, r.scope, repo); res.Word != "" {
+				b.mu.Unlock()
+				return res
+			}
+		}
 		approved, found := b.ghApproval(p.Root)
 		// An approval granted to another machine configured under this
 		// remote's name is none of this caller's: it asks as if new.
