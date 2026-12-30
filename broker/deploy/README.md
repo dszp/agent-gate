@@ -103,7 +103,7 @@ Leave out a set you don't use yet. You can [add the shared set later](#add-the-s
 
    Configure the effective `sshd` policy for `deploy` with `AuthenticationMethods publickey` and only this root-controlled key file. Disable password and keyboard-interactive authentication, additional `AuthorizedKeysFile` paths, `AuthorizedKeysCommand`, and trusted user CAs for this account. Keep user-controlled login environments and SSH rc files disabled. If `sshd` uses `AllowUsers` or `AllowGroups`, include `deploy`.
 
-6. Bootstrap from a root terminal with `opgate-admin install <commit>`. `deploy` cannot bootstrap: while opgate is not running, `opgate-admin` refuses requests that come through `deploy`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`. The installed `items.toml` starts with the sealed SSH example. Its vault references and their preset are commented out so the daemon can start with an empty vault inventory.
+6. Bootstrap from a root terminal with `opgate-admin install <commit>`. `deploy` cannot bootstrap: while opgate is not running, `opgate-admin` refuses requests that come through `deploy`. The script displays the commit, subject, diff stat and SHA-256 and asks you to confirm with `yes`. This step requires the owner because the agent controls the SSH client for `deploy`. The installed `items.toml` starts with a sealed SSH group and a `git-sign` item. Its vault references and their preset are commented out so the daemon can start with an empty vault inventory.
 
 ## 3. Join the tailnet and register the first passkey
 
@@ -143,13 +143,13 @@ In PRF-only mode (step 7), approve an enrolment with a passkey that has a PRF wr
 
 ## 5. Add sensitive items, SSH groups and presets
 
-`/etc/opgate/items.toml` defines what can be unlocked one item at a time. Each item has a kind, a label, a default and maximum duration, and for `op-ref` items the projects it serves. A preset unlocks several items with one tick. [`../examples/items.toml`](../examples/items.toml) has one of each.
+`/etc/opgate/items.toml` defines what can be unlocked one item at a time. Each item has a kind and a label. SSH groups and `op-ref` items also have a default and maximum duration, and `op-ref` items list the projects they serve; a `git-sign` item takes none of these. A preset unlocks several items with one tick. [`../examples/items.toml`](../examples/items.toml) has examples, with the `op-ref` items and the preset commented out.
 
-- **`op-ref`:** one ref in a `sensitive` vault, such as a vault password or an API token. The vault, item and any section must be IDs; the field may be its ID or its name. Enrol the account's `sensitive` token first (step 4): the item's vault must be in the vault list that enrolment builds. List the projects that may read it in `projects`, or `["*"]` for any project that has the ref in its manifest and approved. Optional `mode = "budget"` with `uses = N` locks the item after N reads; `mode = "per-use"` needs an approval for every read.
+- **`op-ref`:** one ref in a `sensitive` vault, such as a vault password or an API token. The vault, item and any section must be IDs; the field may be its ID or its name. Enrol the account's `sensitive` token first (step 4): the item's vault must be in the vault list that enrolment builds. List the projects that may read it in `projects`, or `["*"]` for any project on this host that has the ref in its manifest and approved. Optional `mode = "budget"` with `uses = N` locks the item after N reads; `mode = "per-use"` needs an approval for every read.
 - **`ssh-group` with `storage = "sealed"`, and `git-sign` items:** opgate keeps the key in its sealed store. Add the group or item to `items.toml` first, then, as root on a terminal, either import an existing key with `opgate-admin ssh-import <SSH group or git-sign item>` (the private key on stdin, the passphrase from the terminal) or create one with `opgate-admin ssh-new <SSH group or git-sign item>`, which prints the public key. Each needs a page approval. For the rest of git signing setup, see [Git tag signing](../../README.md#git-tag-signing).
-- **`ssh-group` with `storage = "vault"`:** the key stays in a `sensitive` vault item. For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request. Item and group names reserve `arm`, `open` and `all`.
+- **`ssh-group` with `storage = "vault"`:** the key stays in a `sensitive` vault item. For a vault-backed SSH group, configure `public_key` with the corresponding OpenSSH public key. The broker uses it to advertise the group and reads the private key only for an authorized signing request.
 
-Item and group names can't be `arm`, `open` or `all`.
+Item and group names can't be `arm`, `open`, `all` or `cf`.
 
 To apply the file, edit a copy and install the complete file with a page approval:
 
@@ -198,7 +198,7 @@ A project that should read secrets under the daily arm, without open access, nee
 
 A remote machine, such as a Mac you develop on, uses this opgate over SSH. Each remote machine gets its own system user and key on the opgate host. The key runs `opgate relay` and nothing else, so the machine can ask opgate for things but can't get a shell, a port forward or an agent forward. [Remote clients](../../docs/security-model.md#remote-clients) explains what this does and doesn't protect against.
 
-The examples use the machine name `mac-dev`, the user `opgate-r-mac-dev` and UID 981. Pick your own name: lowercase letters, digits and hyphens only.
+The examples use the machine name `mac-dev`, the user `opgate-r-mac-dev` and UID 981. Pick your own name: up to 32 lowercase letters, digits and hyphens, starting with a letter or digit. `this-host` is reserved.
 
 ### On the opgate host
 
@@ -324,7 +324,7 @@ opgate is built with CGO disabled, so it looks up a caller's UID in `/etc/passwd
 
 A minter is a Cloudflare token that opgate uses only to create other tokens. Cloudflare support stays off until `items.toml` configures one. Each minter bounds what opgate can grant: Cloudflare refuses a token that has more permission than the token that creates it.
 
-If you are upgrading an existing install, `opgate-admin install <commit>` replaces only the Go binary, and this release adds the admin verb `enroll-cf-minter`. After you install, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout. Until you do, the admin tool answers `unknown command: enroll-cf-minter`.
+If you are upgrading from a version before 0.2.0, `opgate-admin install <commit>` replaces only the Go binary, and 0.2.0 added the admin verb `enroll-cf-minter`. After you install, run `broker/deploy/install.sh --owner <owner>` as root from the reviewed checkout. Until you do, the admin tool answers `unknown command: enroll-cf-minter`.
 
 ### Create the minter
 
@@ -360,13 +360,13 @@ The `[cloudflare]` section also takes `change_default` (2h) and `change_max` (12
 
 Enrol the minter's token the way you enrol a service-account token. It needs a page approval that names the minter, and in PRF-only mode a passkey with a PRF wrap.
 
-Enrolment as root runs only on a terminal, and takes a token only when you type it there:
+As root on a terminal, run the command. It asks for the token without echoing it; you can also pipe it in on stdin:
 
 ```bash
 opgate-admin enroll-cf-minter main
 ```
 
-To pipe the token instead, for example from a password manager, enrol over deploy SSH:
+An agent that holds the token can enrol it over deploy SSH instead:
 
 ```bash
 <command that prints the token> | ssh deploy@<host> enroll-cf-minter main
@@ -505,7 +505,7 @@ Installs and config updates share a lock. The install reads `build_source` after
 
 | Op | Input | Result |
 |---|---|---|
-| `status [--json]` | | Daemon status on stdout, one line each: `Arm: until <local time>` or `Arm: off`, the same for `Open` with its sets, one `Item <name>: until <time>` line per active item (with uses left for budget items), then `pending:` lines naming setup that is still needed, such as any configured token that is not enrolled. `--json` prints the daemon's raw answer instead. `opgate-admin status` accepts the same flag. |
+| `status [--json]` | | Daemon status on stdout, one line each: `Arm: until <local time>` or `Arm: off`, the same for `Open` with its sets, an `Open for <machine>:` line for each remote machine with open access, one `Item <name>: until <time>` line per active item (with uses left for budget items), then `pending:` lines naming setup that is still needed, such as any configured token that is not enrolled. `--json` prints the daemon's raw answer instead. `opgate-admin status` accepts the same flag. |
 | `request install --commit <40hex> --subject-file <f> --diffstat-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the install payload, including the commit and binary SHA-256. |
 | `request config --file opgate\|items --diff-file <f> --sha256 <64hex>` | | `<id> <redeem-token>` on stdout. Binds the approval to the config kind, diff and config SHA-256. |
 | `request admin --op <name> [target args]` | | `<id> <redeem-token>` on stdout, or `not-required` for the first passkey enrolment. Binds the approval to the requested operation. |
@@ -531,7 +531,7 @@ The ID matches `[A-Za-z0-9_-]{1,64}`. The redeem token contains 32 random bytes 
 
 If one token's listing fails, the unlock still applies. That token keeps its earlier inventory, and `opgate-admin status` shows a `pending: vault discovery failed` entry until a later unlock lists it. A vault never stops counting as sensitive because a listing failed. If the sensitive token's listing fails and there is no earlier inventory for it, none of that account's vaults is served through the shared or project sets, and the daily arm and open access are refused until the listing succeeds. The refused unlock closes the seal again. To re-enrol the sensitive token, run `opgate-admin enroll-token`: its page approval opens the seal for that enrolment alone (in PRF-only mode, approve with a passkey that has a PRF wrap).
 
-`require_id_refs` defaults to `true`. An ID reference eligible for approval can queue and trigger a notification while its token is sealed if its vault is in the persisted inventory. The pending list and the approval summary in the page's bottom bar mark it as “not yet verified.” Include the section ID for a field in a section so the broker can verify the exact reference shown in the summary. Approving such a request asks for PRF output and loads the key for the check, with or without an unlock in the same selection. The check uses the persisted vault routes; only a selected unlock refreshes the full inventory first. The broker looks up each item once, with a 10-second limit per item. The whole approval must finish within 35 seconds of the request arriving, or it is refused: nothing is approved, unlocked or switched to PRF-only, and the page names anything saved before the refusal, such as PRF results for the passkey or the refreshed vault inventory. A request that waits more than 40 seconds behind a reload or another approval is refused with nothing changed. Other clients, Lock, reload and enrolment wait while an approval runs. If any reference is not approved, the broker leaves all approvals in the batch pending and reports the request IDs in groups. "Not found" means 1Password answered that the item or field does not exist. "Not checked" means the broker could not reach 1Password or the token, and nothing was changed for that request. "Request again" means the item and field exist but the reference is not in canonical form, for example a field in a section named without its section ID; have the agent request the reference again. Requests that passed stay verified for the next attempt. Any unlock selected in that assertion still applies. The broker remembers a reference 1Password reported missing for 10 minutes and answers repeat requests for it without a lookup.
+`require_id_refs` defaults to `true`. An ID reference eligible for approval can queue and trigger a notification while its token is sealed if its vault is in the persisted inventory. The pending list and the approval summary in the page's bottom bar mark it as “not yet verified.” Include the section ID for a field in a section that has a generated (26-character) ID, and leave the section out otherwise, so the broker can verify the exact reference shown in the summary. Approving such a request asks for PRF output and loads the key for the check, with or without an unlock in the same selection. The check uses the persisted vault routes; only a selected unlock refreshes the full inventory first. The broker looks up each item once, with a 10-second limit per item. The whole approval must finish within 35 seconds of the request arriving, or it is refused: nothing is approved, unlocked or switched to PRF-only, and the page names anything saved before the refusal, such as PRF results for the passkey or the refreshed vault inventory. A request that waits more than 40 seconds behind a reload or another approval is refused with nothing changed. Other clients, Lock, reload and enrolment wait while an approval runs. If any reference is not approved, the broker leaves all approvals in the batch pending and reports the request IDs in groups. "Not found" means 1Password answered that the item or field does not exist. "Not checked" means the broker could not reach 1Password or the token, and nothing was changed for that request. "Request again" means the item and field exist but the reference is not in canonical form, for example a field in a section with a generated ID, named without that ID; have the agent request the reference again. Requests that passed stay verified for the next attempt. Any unlock selected in that assertion still applies. The broker remembers a reference 1Password reported missing for 10 minutes and answers repeat requests for it without a lookup.
 
 Named references return `locked` while the broker is sealed. With `require_id_refs = false`, the broker can resolve names while the daily arm is active for project requests or while the corresponding set is open for open-access requests. Requests can reveal through their status whether a name exists before it is approved. Resolution failures use the fixed detail `could not verify the 1Password reference`, except that a field whose ID 1Password returns in a form a reference can't hold (with a space, for example) answers `unsupported`.
 

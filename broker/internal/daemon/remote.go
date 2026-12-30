@@ -121,7 +121,7 @@ var errRelativeLabel = errors.New("project label must be an absolute path")
 // projectKey is the identity a project carries through approvals, items and
 // pending rows. A remote's labels are paths on another machine, so its key
 // is prefixed with the remote's name and cannot collide with a local path or
-// another remote's. It applies after the wire's 64-rune cap on the label, so
+// another remote's. It applies after the wire's 256-rune cap on the label, so
 // the key may be longer than that.
 func projectKey(caller audit.Caller, label string) (string, error) {
 	if !strings.HasPrefix(label, "/") {
