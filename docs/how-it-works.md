@@ -1,6 +1,6 @@
 # How opgate works
 
-opgate lets an AI coding agent use 1Password secrets and SSH keys without ever holding a token or a private key. The agent asks opgate for one thing at a time, and you approve on a web page with a passkey.
+opgate lets an AI coding agent use 1Password secrets and SSH keys without ever holding a 1Password service-account token or an SSH private key. The agent asks opgate for one thing at a time, and you approve on a web page with a passkey.
 
 The screenshots on this page come from the real approval page running against made-up data. Every account, vault, item, project and ID in them is fictional.
 
@@ -20,7 +20,7 @@ You need all of the following:
 
 ### Passkey PRF needs an iPhone or iPad and a Mac
 
-`require_prf` makes the sealed store open only with your passkey, so root or a copy of the VM can't decrypt the tokens. opgate accepts `require_prf = true` only after a passkey has unlocked with PRF from both iOS and macOS. Approvals have been tested with 1Password passkeys in Safari on iOS (in a tab and as a Home Screen app) and on macOS, and in a Chromium browser on macOS.
+`require_prf` makes the sealed store open only with your passkey, so root or a copy of the VM can't decrypt the tokens. opgate switches to `require_prf = true` only after every registered passkey has unlocked with PRF, and PRF unlocks have succeeded from both iOS and macOS. Approvals have been tested with 1Password passkeys in Safari on iOS (in a tab and as a Home Screen app) and on macOS, and in a Chromium browser on macOS.
 
 If you approve only from Windows, Android or Linux, opgate runs, but you can't turn on `require_prf`. A machine key on the host then stays able to open the sealed store.
 
@@ -38,12 +38,13 @@ opgate hasn't been tested on any other distribution. Expect these differences:
 
 opgate is a small daemon that runs on the same host as your agents, under its own Unix user, `opgate`. It holds the 1Password service-account tokens and the SSH private keys. No file that your agents' Unix user can read contains them.
 
-An agent never gets a token or a key. Through the `opgate` command (or `1p` and `gate-ssh`, which forward to it), it asks for exactly one of these:
+An agent never gets a service-account token or a private key. Through the `opgate` command (or `1p`, which forwards to it while opgate is running, and `gate-ssh`, if you point it at an SSH group), it asks for one of these:
 
 - one secret value, such as `op://<vault-id>/<item-id>/password`
 - one SSH signature, to log in to a host with a key that stays inside opgate
 - one signature on a git release tag, approved tag by tag
 - one allowed 1Password operation, such as listing or creating an item
+- a scoped Cloudflare API token, for a scope you approved (see [Cloudflare tokens](#cloudflare-tokens))
 
 opgate answers only within what you have approved. You approve on a page that opgate serves on its own tailnet name, for example `https://opgate.example.ts.net`, and only to the devices you list. Each approval is one passkey assertion that covers exactly what the page showed you. Locking never needs a passkey, and restarting opgate locks everything.
 
@@ -61,7 +62,7 @@ Each 1Password account that opgate serves has up to three sets of vaults. Each s
 
 | Unlock | Serves | Default / maximum |
 |---|---|---|
-| **Daily arm** | Project refs you have already approved, read-only, from the `shared` and `project` sets. | 10h / 24h |
+| **Daily arm** | Project refs you have already approved, read-only, from the `shared` and `project` sets. Also needed to mint or refresh approved Cloudflare tokens and to run `opgate ref-id`. | 10h / 24h |
 | **Open access** | Reads and writes in the `shared` set, the `project` set or both, for any agent, without a project. | 2h / 12h |
 | **Sensitive items** | One named item each, such as an Ansible vault password, and only for the projects that item lists. A preset unlocks several at once. | Set per item |
 | **SSH groups** | One SSH key per group. opgate signs logins while the group is unlocked. | Set per group |
@@ -72,7 +73,7 @@ Every unlock happens on the page, with your passkey. An agent that finds the dai
 
 ### Signing git tags
 
-A `git-sign` item holds an SSH key that signs annotated git tags. git runs opgate as its signing program (`gpg.ssh.program`), so `git tag -s` sends the tag to opgate and waits. opgate checks that the data is a tag object, queues a request, and shows you the tag name, the full ID of the commit it points to, the tagger and the first line of the message. Each tag gets its own request and needs its own approval; nothing unlocks git signing for a while. When you approve, opgate signs that one tag and git writes it. If you deny it, or the wait passes 5 minutes, the tag isn't created.
+A `git-sign` item holds an SSH key that signs annotated git tags. git runs opgate as its signing program (`gpg.ssh.program`), so `git tag -s` sends the tag to opgate and waits. opgate checks that the data is a tag object, queues a request, and shows you the tag name, the type and full ID of the object it points to (normally a commit), the tagger and the first line of the message. Each tag gets its own request and needs its own approval; nothing unlocks git signing for a while. When you approve, opgate signs that one tag and git writes it. If you deny it, or the wait passes 5 minutes, the tag isn't created.
 
 opgate signs only tags, and only in git's namespace. It refuses commits, so leave `commit.gpgsign` off. The setup is in the [README](../README.md#git-tag-signing).
 
@@ -84,7 +85,7 @@ A project is a directory with a manifest, `.agents/vault.json`, that lists the r
 { "secrets": ["op://demovaultprojects000000001/demoitemstagingdb000000001/password"] }
 ```
 
-Refs in a manifest use 1Password IDs, so a committed manifest names no account, vault or item. The first time a project asks for a ref, opgate refuses and queues a request for you. You approve each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, without asking again.
+Refs in a manifest name the vault, item and any section by 1Password ID, so a committed manifest names no account, vault or item; the field may be a name. `opgate ref-id` converts a name ref to its ID form, and needs the daily arm or open access. The first time a project asks for a ref, opgate refuses and queues a request for you. You approve each (project, ref) pair once. After that, opgate serves the ref whenever the daily arm is on, without asking again. A ref in a sensitive item follows that item's rule instead: the item must be unlocked, and a per-use item needs an approval every time.
 
 Every agent on the host runs as the same Unix user, so any agent can claim to be any project. Approve a ref for a project only if you would let every agent on the host read it while the daily arm is on.
 
@@ -94,7 +95,7 @@ Your agents need to know how to work with opgate, and they learn it from [`broke
 
 - which `opgate` and `1p` commands exist, and which work only under open access
 - to pass a reason with each request, so the page shows you why it asked
-- how to write ID-only refs and a project's `.agents/vault.json` manifest
+- how to write ID-only refs, convert name refs with `opgate ref-id`, and write a project's `.agents/vault.json` manifest
 - when to wait for your approval, and what to tell you while it waits
 - which refusals queue a request for you on their own, and how to request the daily arm or an unlock for a locked item or SSH group with `opgate request-unlock`, and how to wait for your decision with `opgate wait`
 - to give you the request's link, or the page address, on a line of its own whenever it needs you to approve or unlock something
@@ -160,23 +161,23 @@ Agents get tokens through `opgate cf` in two ways:
 
 `opgate cf draft` reads the project's `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and prints a proposed `cloudflare` entry, so the agent doesn't have to guess permission group names. It grants nothing.
 
-A built-in deny list refuses permission groups for API tokens, account membership and roles, billing and user identity, in every scope and mode. If a deny entry matches no group in Cloudflare's current list, opgate refuses to mint for that minter until you look into it. A scope that names a denied group is refused with `scope_denied` before anything is queued. opgate checks again at every mint, so a deny entry you add later stops the next mint for a scope you approved before it. A token already minted runs until it ends; lock or revoke it to stop it sooner. If the minter check at arm fails, even on a timeout, opgate mints nothing for that minter until you arm again.
+A built-in deny list refuses permission groups for API tokens, account membership and roles, billing and user identity, in every scope and mode. If a deny entry matches no group in Cloudflare's current list, opgate refuses to mint for that minter until you look into it. A scope that names a denied group is refused with `scope_denied` before anything is queued. opgate checks again at every mint, so a deny entry you add later stops the next mint for a scope you approved before it. A token already minted runs until it ends; lock or revoke it to stop it sooner. If the minter check fails, even on a timeout, opgate mints nothing for that minter until a later check passes, at the next daily arm or when you enrol the minter again.
 
 Every minted token is named `opgate <host-label> <project> daily <date>`, `opgate <host-label> change <request-id>` or, for stored mode, `opgate <host-label> <project> stored <date>`, so you can spot it in the Cloudflare dashboard. Every mint, expiry change, delete and serve is in the audit log, which never holds a token value.
 
 ### Choose where tokens may be used
 
-Each minter's `minted_ip` setting puts a client IP filter on the tokens it mints. `"none"` (the default) sets no filter. A list of CIDRs is always applied. `"egress"` filters to this host's public address, which opgate learns from Cloudflare's trace endpoint and re-checks every 5 minutes: a daily token is replaced when the address changes, and a per-change token is deleted and answers `mint_failed`, so the agent requests a new change. Callers on a remote machine leave from another address, so `"egress"` doesn't filter their tokens; configure CIDRs for them.
+Each minter's `minted_ip` setting puts a client IP filter on the tokens it mints. `"none"` (the default) sets no filter. A list of CIDRs is always applied. `"egress"` filters to this host's public address, which opgate learns from Cloudflare's trace endpoint and trusts for 5 minutes before the next mint or serve checks it again: a daily token is replaced when the address changes, and a per-change token is deleted and answers `mint_failed`, so the agent requests a new change. Callers on a remote machine leave from another address, so `"egress"` doesn't filter their tokens; configure CIDRs for them.
 
 When you arm again while a daily token is live, opgate moves the token's expiry to the new arm's end. Cloudflare's update replaces the whole token, so opgate sends the policies you approved and the filter it recorded at mint, never what Cloudflare returned. If the token read back afterwards doesn't show the new expiry and the recorded filter, opgate mints a replacement and deletes the old token after a short grace period.
 
-On a host with both IPv4 and IPv6, the address the probe sees may belong to the other family from the one the client tool uses. A `/128` filter then refuses a token that a `/32` would accept. Use CIDRs that cover both families.
+On a host with both IPv4 and IPv6, the address the probe sees may belong to the other family from the one the client tool uses. The `/32` or `/128` filter that `"egress"` sets then refuses the token. Use CIDRs that cover both families.
 
 ### Locking and restarts
 
 opgate accepts 16 connections at a time from one Unix user. Agents run as your user, so up to four connections past that limit are still read, for a quarter of a second each, and served only if they ask for a lock. That lets `opgate lock` through when an agent holds every slot. The socket can't tell your shell from an agent, though, so an agent that keeps opening connections can still crowd a lock out; the page's Lock buttons don't use the socket and always work.
 
-`opgate lock cf` and `opgate lock all` delete every daily and per-change token at Cloudflare before they return. If a delete fails, or a token can't be deleted yet, the command exits `unavailable` and says how many tokens are left; opgate has already stopped serving them. Every other lock that ends daily tokens, such as `opgate lock arm` or a lock on the page, stops serving them at once and deletes them in the background; the page's Cloudflare section lists a token until Cloudflare has confirmed the delete. Stored-mode tokens survive every lock: revoke the approval to end one. Restarting opgate also ends them: it keeps no unlock in memory, so it deletes the leftover tokens as soon as the sealed store can open. Under `require_prf` the store opens only with a passkey, so the tokens wait for the next arm, unlock or approval, and Cloudflare's own expiry ends them first if that comes sooner. Until they are gone, the page shows "N Cloudflare tokens awaiting cleanup", `opgate status` shows the same count, and `lock cf` exits `unavailable` with it. opgate also sweeps expired tokens every hour.
+`opgate lock cf` and `opgate lock all` delete every daily and per-change token at Cloudflare before they return. If a delete fails, or a token can't be deleted yet, the command exits `unavailable` and says how many tokens are left; opgate has already stopped serving them. Every other lock that ends daily tokens, such as `opgate lock arm` or a lock on the page, stops serving them at once and deletes them in the background; the page's Cloudflare section lists a token until Cloudflare has confirmed the delete. Stored-mode tokens survive every lock: revoke the approval to end one. Restarting opgate ends daily and per-change tokens: it keeps no unlock in memory, so it deletes the leftover tokens as soon as the sealed store can open. Under `require_prf` the store opens only with a passkey, so the tokens wait for the next arm, unlock or approval, and Cloudflare's own expiry ends them first if that comes sooner. Until they are gone, the page shows "N Cloudflare tokens awaiting cleanup", `opgate status` shows the same count, and `lock cf` exits `unavailable` with it. opgate also sweeps expired tokens every hour.
 
 opgate deletes tokens through the minter that minted them, so it refuses a config reload that removes a minter, or changes its kind or account, while an approval, an unlocked change, a token or a stored item still uses it. Revoke or lock those first.
 
@@ -235,7 +236,7 @@ The passkey signs a challenge for the exact payload opgate built when the page a
 
 ## Walkthrough: approving a request
 
-The example below follows an agent working in `/home/alex/projects/webshop`. Its manifest lists two refs, `staging-db / password` and `smtp-relay / credential`, in the `Agents-Projects` vault of the `example-org` account. Nothing is approved yet, and the daily arm is off.
+The example below follows an agent working in `/home/alex/projects/webshop`. Its manifest lists two refs, `staging-db / password` and `smtp-relay / credential`, in the `Agents-Projects` vault of the `example-org` account. Nothing is approved yet, and the daily arm is off. [Approval page examples](client-approval-examples.md) shows more kinds of request, such as git tags, Cloudflare scopes and remote machines, in the dark theme.
 
 ### 1. The agent asks and is refused
 
@@ -257,7 +258,7 @@ If Pushover is enrolled, opgate sends a notification that links straight to the 
 
 ### 2. Review the pending requests
 
-Open the page. Each pending request shows the project, the readable name of the ref, the raw ID-only ref and the agent's reason. Every pending request is already ticked. Untick any you don't want, one at a time or with **Untick all**.
+Open the page. Each pending request shows the project, the readable name of the ref, the raw ID-only ref and the agent's reason. Pending requests are already ticked; while an admin request is pending, only the newest admin request is. Untick any you don't want, one at a time or with **Untick all**.
 
 ![The opgate page on a desktop browser. Status says everything is locked. Two pending requests from /home/alex/projects/webshop are ticked: smtp-relay / credential and staging-db / password in Agents-Projects, each with the agent's reason. The Unlock section starts below them, and a sticky bar at the bottom reads "2 items to approve" with Deny selected (2) and Approve (2) buttons.](images/how-it-works/desktop-pending.png)
 
@@ -267,7 +268,7 @@ On a phone the same page stacks into one column, with the sticky bar at the bott
 
 ### 3. Choose any unlocks
 
-An approved project ref is served only while the daily arm is on. If the arm is off, tick **Daily arm** in the Unlock section and pick a duration. Unlocks are never ticked for you.
+An approved project ref from the `shared` or `project` set is served only while the daily arm is on. If the arm is off, tick **Daily arm** in the Unlock section and pick a duration. Unlocks are never ticked for you.
 
 ![The Unlock section. Daily arm is ticked with 10h selected. Below it are Open access with Shared, Project and Both scopes, the sensitive items "Ansible vault password" and "Deploy SSH key", and an "Ops" preset, each unticked with duration chips.](images/how-it-works/desktop-unlock.png)
 
@@ -315,7 +316,7 @@ $ OPGATE_REASON="run the staging migration: needs the staging database password"
 <the secret value>
 ```
 
-From now on, this project gets this ref whenever the daily arm is on, with no new request. opgate records the approval and every value it serves in `/var/log/opgate/`. The page's Activity section lists the decisions and serves from the last 3 days.
+From now on, this project gets this ref whenever the daily arm is on, with no new request. opgate records the approval and every value it serves in `/var/log/opgate/`: `audit.jsonl` has every event, and decisions and serves are also copied to `decisions.jsonl` and `serves.jsonl`. The page's Activity section lists the decisions and serves from the last 3 days.
 
 ## What you set up
 
