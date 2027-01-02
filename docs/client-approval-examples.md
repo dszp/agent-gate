@@ -9,7 +9,7 @@ cd broker
 OPGATE_SCREENSHOTS=127.0.0.1:8765 go test -count=1 -timeout 0 -run TestServeScreenshots ./internal/web
 ```
 
-It serves the real page with the made-up data in [`broker/internal/web/screenshots_test.go`](../broker/internal/web/screenshots_test.go) for 15 minutes, or for `OPGATE_SCREENSHOTS_FOR`. Passkey approval doesn't work against it.
+It serves the real page with the made-up data in [`broker/internal/web/screenshots_test.go`](../broker/internal/web/screenshots_test.go) for 15 minutes, or for `OPGATE_SCREENSHOTS_FOR`. Passkey approval doesn't work against it. Add `OPGATE_SCREENSHOTS_GITHUB=1` to include the GitHub data used in [GitHub](#github).
 
 ## Pending requests
 
@@ -48,6 +48,36 @@ Each unlock is unticked until you choose it. The highlighted chip is its default
 Each approved ref shows its project, account, names and ID ref, when it was approved, and whether opgate would serve it now.
 
 ![The Approved refs section. /home/alex/projects/infra has Agents-Shared / monitoring-api / credential, and /home/alex/projects/webshop has Agents-Projects / payment-sandbox / credential, both in account example-org. Each shows its approval date, "Served now · Daily arm until 09:09" and a Revoke button.](images/approval-examples/approved.png)
+
+## GitHub
+
+These screenshots come from the screenshot server with `OPGATE_SCREENSHOTS_GITHUB=1`. The minter is a GitHub App installed on the organization example-co.
+
+### A project scope request
+
+A project asks for the repositories and permissions in the `github` entry of its `.agents/vault.json`. After you approve it, opgate mints a token for that scope whenever the daily arm is on.
+
+![A sensitive pending request from /home/alex/projects/site. Minter "GitHub: Example Co (example)", account example-co. It asks for contents: write and pull_requests: write on repository marketing-site, with the reason "push the landing page changes and open a pull request". The footer reads "GitHub token scope".](images/approval-examples/gh-scope-request.png)
+
+### A per-change request
+
+A per-change token is for one piece of work outside the project scope. It ends when its window does. Permissions that opgate grants only per change, such as `workflows: write`, carry a PER-CHANGE mark. The chips set the window, up to what the agent asked for.
+
+![A sensitive pending request from /home/alex/projects/webshop. Minter "GitHub: Example Co (example)", account example-co, window 2h. It asks for contents: write and workflows: write, marked PER-CHANGE, on repository webshop, with the reason "push a change to the release workflow". The footer reads "GitHub change token", and the window chips are 1h and 2h, with 2h selected.](images/approval-examples/gh-change-request.png)
+
+### Live tokens in Status
+
+Status lists each live GitHub token with its project, minter and end time. Lock revokes the token at GitHub.
+
+![The Status section. Daily arm until 12:57 PM with a Lock button. Under GitHub, /home/alex/projects/webshop · GitHub: Example Co · until 12:57 PM, with a Lock button. Below: "Lock revokes a project token at GitHub. The project gets a new one after the next daily arm." and Lock all.](images/approval-examples/gh-status.png)
+
+### Approved scopes and minters
+
+Approved GitHub scopes lists each project's approved scope, with a Revoke button. GitHub minters shows each app installation: whether opgate verified it, the account, the repository selection and the app's permissions. A minter line turns red when its installation is suspended or its last mint failed, and the card then says why.
+
+![The Approved GitHub scopes section, opened, with a count of 1. /home/alex/projects/webshop, minter "GitHub: Example Co (example)", account example-co, with contents: write, pull_requests: write and repository webshop, and a Revoke button.](images/approval-examples/gh-approved.png)
+
+![The GitHub minters section. "GitHub: Example Co · verified". Account example-co (Organization) · Repositories: selected. Permissions: actions: read, checks: read, contents: write, issues: write, metadata: read, pull_requests: write, statuses: read, workflows: write.](images/approval-examples/gh-minter.png)
 
 ## On a phone
 

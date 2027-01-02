@@ -11,6 +11,8 @@ import (
 	"github.com/dszp/agent-gate/broker/internal/cfmint"
 	"github.com/dszp/agent-gate/broker/internal/cfscope"
 	"github.com/dszp/agent-gate/broker/internal/config"
+	"github.com/dszp/agent-gate/broker/internal/ghmint"
+	"github.com/dszp/agent-gate/broker/internal/ghscope"
 	"github.com/dszp/agent-gate/broker/internal/grants"
 	"github.com/dszp/agent-gate/broker/internal/store"
 )
@@ -21,6 +23,10 @@ import (
 // (default 15m) passes:
 //
 //	OPGATE_SCREENSHOTS=127.0.0.1:8765 go test -count=1 -timeout 0 -run TestServeScreenshots ./internal/web
+//
+// OPGATE_SCREENSHOTS_GITHUB=1 adds a GitHub minter, an approved scope, a live
+// token and two pending GitHub requests, for the GitHub screenshots. It is a
+// separate switch so the other screenshots stay reproducible as they are.
 //
 // Every name, path and ID here is invented, so the images identify no one.
 // Passkey approval doesn't work against it: the page is for looking at.
@@ -48,6 +54,8 @@ func TestServeScreenshots(t *testing.T) {
 	)
 	opRef := func(vault, item, field string) string { return "op://" + vault + "/" + item + "/" + field }
 
+	withGH := os.Getenv("OPGATE_SCREENSHOTS_GITHUB") != ""
+	var ghSnap ghmint.Snapshot
 	var e *env
 	e = newEnvWith(t, func(d *Deps) {
 		d.Config.Remotes = []config.Remote{{Name: "mac", UID: 981, Label: "Dev Mac"}}
@@ -72,6 +80,14 @@ func TestServeScreenshots(t *testing.T) {
 		}
 		d.CFLock = func(string) error { return nil }
 		d.CFLockChange = func(string) error { return nil }
+		if withGH {
+			d.Items.GitHub = &config.GitHub{ChangeDefault: 2 * time.Hour, ChangeMax: 12 * time.Hour, HelperFallback: "quit",
+				Minters: map[string]config.GHMinter{"example": {Name: "example", Label: "GitHub: Example Co",
+					ClientID: "Iv23liEXAMPLE", InstallationID: 12345678, Account: "example-co", AccountType: "Organization"}}}
+			d.GitHub = func() ghmint.Snapshot { return ghSnap }
+			d.GHLock = func(string) error { return nil }
+			d.GHLockChange = func(string) error { return nil }
+		}
 	})
 	e.denyFn = func([]string) error { return nil }
 	e.clk.now = time.Now()
@@ -146,6 +162,42 @@ func TestServeScreenshots(t *testing.T) {
 			{Label: "Tagger", Value: "Alex Example <alex@example.com>"},
 			{Label: "Message", Value: "Release 2.4.0 (4 lines)"},
 		}})
+
+	if withGH {
+		ghParse := func(js string) ghscope.Scope {
+			sc, err := ghscope.Parse([]byte(js))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sc
+		}
+		approved := ghParse(`{"minter":"example","repositories":["webshop"],"permissions":{"contents":"write","pull_requests":"write"}}`)
+		id := store.GHIdentity{Account: "example-co", ClientID: "Iv23liEXAMPLE", InstallationID: 12345678}
+		if err := e.st.UpdateGH(func(s *store.GHState) error {
+			s.Scopes = []store.GHScopeApproval{{Project: "/home/alex/projects/webshop", Minter: "example",
+				Scope: approved.Canonical(), Digest: approved.Digest(), ApprovedAt: e.clk.now.Add(-50 * time.Hour),
+				Passkey: pk.ID, Identity: id}}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ghSnap = ghmint.Snapshot{
+			Tokens: []store.GHToken{{ID: "ght_1", Minter: "example", Project: "/home/alex/projects/webshop",
+				Mode: ghmint.ModeDaily, WindowEnd: e.clk.now.Add(10 * time.Hour)}},
+			Minters: map[string]store.GHMinterStatus{"example": {OK: true, Account: "example-co", AccountType: "Organization",
+				Selection: "selected", Checked: e.clk.now.Add(-time.Hour), Verified: id,
+				Permissions: map[string]string{"metadata": "read", "contents": "write", "pull_requests": "write",
+					"issues": "write", "workflows": "write", "actions": "read", "checks": "read", "statuses": "read"}}},
+		}
+		site := ghParse(`{"minter":"example","repositories":["marketing-site"],"permissions":{"contents":"write","pull_requests":"write"}}`)
+		e.addPending(store.Pending{Kind: store.KindGHScope, Project: "/home/alex/projects/site", GHMinter: site.Minter,
+			GHScope: site.Canonical(), Digest: site.Digest(), Reason: "push the landing page changes and open a pull request",
+			DenyKey: "gh:/home/alex/projects/site", Sensitive: true})
+		wf := ghParse(`{"minter":"example","repositories":["webshop"],"permissions":{"contents":"write","workflows":"write"}}`)
+		e.addPending(store.Pending{Kind: store.KindGHChange, Project: "/home/alex/projects/webshop", GHMinter: wf.Minter,
+			GHScope: wf.Canonical(), GHWindow: 2 * time.Hour, Digest: ghscope.ChangeDigest(wf.Canonical(), wf.Minter, 2*time.Hour),
+			Reason: "push a change to the release workflow", DenyKey: "ghc:/home/alex/projects/webshop", Sensitive: true})
+	}
 
 	e.gr.Apply(grants.Unlock{Arm: 10 * time.Hour},
 		map[string]config.Tier{"arm": {Max: 24 * time.Hour}, "open": {Max: 12 * time.Hour}}, nil)

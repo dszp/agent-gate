@@ -183,7 +183,7 @@ opgate can replace `gh auth login`, stored git credentials and SSH keys for GitH
 
 #### The approval page
 
-[Approval page examples](docs/client-approval-examples.md) has screenshots. The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.
+[Approval page examples](docs/client-approval-examples.md) has screenshots. The page shows what is unlocked, the pending requests, the unlocks, the approved refs per project, the approved Cloudflare and GitHub scopes and their minters, recent activity and the registered passkeys. It opens only on the tailnet devices listed in opgate's configuration.
 
 - Every pending request on the open tab is pre-ticked, including requests to unlock an item or turn on the daily arm, which carry their default duration. Untick what you don't want, one by one or with **Untick all**. The manual unlock controls (arm, open access, items) start off. An admin request is approved on its own: while one is pending, only the newest admin request is ticked.
 - A sticky bar at the bottom shows a summary, built by opgate, of exactly what the passkey will sign. **Approve** (or Return when no field has focus) approves everything ticked with one passkey assertion.
