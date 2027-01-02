@@ -329,6 +329,13 @@ func (m *Manager) mint(ctx context.Context, r mintReq) (Served, error) {
 			}
 		}
 		s.Tokens = append(s.Tokens, rec)
+		// A good mint ends the minter's failure: the page shows
+		// LastMintError as a live problem, so one that has stopped
+		// happening must not stay red.
+		if st, ok := s.Minters[rec.Minter]; ok && st.LastMintError != "" {
+			st.LastMintError = ""
+			s.Minters[rec.Minter] = st
+		}
 		return nil
 	})
 	switch {

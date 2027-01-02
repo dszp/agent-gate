@@ -81,6 +81,9 @@ func TestChangeMintFailureRecorded(t *testing.T) {
 	if got := r.change(c.ID).MintError; got != "" {
 		t.Fatalf("MintError %q kept after a good mint", got)
 	}
+	if got := r.st.GH().Minters["main"].LastMintError; got != "" {
+		t.Fatalf("minter LastMintError %q kept after a good mint", got)
+	}
 }
 
 // A change outlives the seal: its key hold keeps it mintable while
