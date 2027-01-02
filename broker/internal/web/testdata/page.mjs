@@ -5,7 +5,7 @@
 // It speaks line-delimited JSON on stdout. Commands arrive on stdin, one per
 // line: "wait <ms>" sleeps, "refresh" runs the page's refresh(), "bar" prints
 // what the sticky bar shows, "section <id>" prints a section's text and whether
-// it is hidden, "click <id> <label>" clicks that section's first button with
+// it is hidden, "text <id>" prints one element's text, "click <id> <label>" clicks that section's first button with
 // that text, "quit" exits. Errors thrown inside the page are
 // collected and reported with every "bar" line.
 import fs from 'node:fs';
@@ -133,6 +133,7 @@ for await (const line of rl) {
   if (cmd === 'wait') await sleep(Number(arg));
   else if (cmd === 'refresh') await vm.runInContext('refresh()', ctx);
   else if (cmd === 'section') out({ hidden: document.getElementById(arg).hidden, text: body(arg).textContent, errors: errors.splice(0) });
+  else if (cmd === 'text') out({ text: document.getElementById(arg).textContent, errors: errors.splice(0) });
   else if (cmd === 'click') {
     const b = button(body(arg), rest.join(' '));
     if (b) for (const fn of b.listeners.click) fn();
