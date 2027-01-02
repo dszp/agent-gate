@@ -15,6 +15,7 @@ This release adds minted GitHub App tokens and a security fix for admin requests
 - **Per-change tokens.** `opgate gh request --minter <name> --hours <n> -i scope.json` asks for a token of its own, for other repositories or for `workflows`, `environments` or `actions` write. It also works outside a project.
 - **git and gh.** `opgate gh git-credential` is a git credential helper for `https://github.com`. `opgate gh run -- <command>` and `opgate gh token` serve `gh` and other tools.
 - **Revocation.** `opgate lock gh`, `lock all`, the end of an arm or window, and a clean stop revoke tokens at GitHub. After a crash, opgate revokes them the next time its sealed store opens.
+- A minter's "Last mint failure" clears at its next good mint, so the page shows it red only while minting is failing.
 - Administration, organization-level permissions, `secrets`, and any permission opgate doesn't list are refused with `scope_denied`.
 - `opgate status` and the page gain a GitHub section. Failure words are the Cloudflare ones.
 - **Linked worktrees.** A project command run in a git worktree with no manifest above it now uses the main checkout's manifest. `opgate cf draft` still reads the wrangler config of the tree you are in.
