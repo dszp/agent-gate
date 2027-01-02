@@ -213,6 +213,10 @@ git gets its token from `opgate gh git-credential`, a credential helper for `htt
 
 **Custody and revocation.** GitHub revokes a token only when the call is made with that token, so opgate keeps each live token in memory, and an encrypted copy on disk for revoking after a crash. The copy is encrypted to a public key; the private key is in the sealed store, so the copies can be read only while the store is open. `opgate lock gh`, `lock all`, the end of an arm or a change window, and a clean stop revoke the tokens. After a crash, opgate revokes what is left the next time the store opens, and GitHub ends each token within the hour regardless. A revoke that fails is retried.
 
+**On the page.** A GitHub request shows the project, the minter and account, the agent's reason, and one line per permission and repository. A permission that only a per-change token can hold carries a PER-CHANGE mark, and a scope over many repositories is marked too. A per-change request adds chips for its window. Status lists each live token with a Lock button, Approved GitHub scopes lists each approval with Revoke, and GitHub minters shows each installation's verification, account, repository selection and permissions. A minter's line turns red when GitHub has suspended the installation or its last mint failed, and the card says why. [Approval page examples](client-approval-examples.md#github) has screenshots.
+
+**A renamed or moved repository.** An approval names repositories, not GitHub's repository IDs, so it doesn't follow a rename or a transfer. The next mint for the approved scope fails, and the minter shows "Last mint failure: scope_unsupported", with GitHub's message that a repository does not exist or is not accessible to the installation. Update the project's `github` entry to the new name and approve the new scope, then revoke the old one.
+
 [`broker/deploy/README.md`](../broker/deploy/README.md#12-add-github-minters-optional) has the setup, and [GitHub tokens](security-model.md#github-tokens) in the security model covers the limits.
 
 ## One request, start to finish

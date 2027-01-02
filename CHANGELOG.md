@@ -31,6 +31,7 @@ This release adds minted GitHub App tokens and a security fix for admin requests
 - Approved refs, Approved Cloudflare scopes and Approved GitHub scopes start folded, with the count in the heading. The page polls without closing a section you opened.
 - In Status, the Cloudflare and GitHub groups fold behind one line ("8 live tokens") once they have more than five rows; the line counts any rows that need attention, and an opened group stays open across refreshes.
 - Presets are listed above Sensitive items.
+- [Approval page examples](docs/client-approval-examples.md#github) has GitHub screenshots, made with the screenshot server and `OPGATE_SCREENSHOTS_GITHUB=1`.
 
 ### Security fixes
 
